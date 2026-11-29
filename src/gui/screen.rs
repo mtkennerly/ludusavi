@@ -321,6 +321,7 @@ pub fn other<'a>(
     operation: &Operation,
     histories: &'a TextHistories,
     modifiers: &keyboard::Modifiers,
+    #[cfg(windows)] automatic_backup: Element<'a>,
 ) -> Element<'a> {
     let is_rclone_valid = config.apps.rclone.is_valid();
     let is_cloud_configured = config.cloud.remote.is_some();
@@ -733,8 +734,72 @@ pub fn other<'a>(
                         .push(text(TRANSLATOR.redirects_label()))
                         .push(editor::redirect(config, histories, modifiers).padding(padding::top(10))),
                 );
+            #[cfg(windows)]
+            let content = content.push(automatic_backup);
             ScrollSubject::Other.into_widget(content)
         });
 
     template(content)
+}
+
+#[cfg(windows)]
+pub fn automatic_backup<'a>(
+    config: &'a config::AutomaticBackup,
+    mut games: Vec<String>,
+    selected: Option<&'a String>,
+) -> Element<'a> {
+    use super::automatic_backup::Event;
+
+    games.sort();
+    games.dedup();
+    let selected = selected.filter(|game| games.contains(game));
+    let mut content = Column::new().padding(5).spacing(5).push(
+        checkbox(TRANSLATOR.automatic_backup_enabled(), config.enabled, |enabled| {
+            Message::AutomaticBackup(Event::Enable(enabled))
+        })
+        .class(style::Checkbox),
+    );
+    if games.is_empty() {
+        content = content.push(text(TRANSLATOR.automatic_backup_no_games()));
+    } else {
+        content = content.push(
+            Row::new()
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .push(
+                    pick_list(games, selected, |game| {
+                        Message::AutomaticBackup(Event::SelectGame(game))
+                    })
+                    .placeholder(TRANSLATOR.automatic_backup_choose_game())
+                    .class(style::PickList::Primary),
+                )
+                .push(
+                    Button::new(text(TRANSLATOR.automatic_backup_add_executable()))
+                        .on_press_maybe(selected.map(|game| Message::AutomaticBackup(Event::Browse(game.clone()))))
+                        .class(style::Button::Primary)
+                        .padding(5),
+                ),
+        );
+    }
+    for (game, executables) in &config.games {
+        content = content.push(text(game.as_str()));
+        for (index, executable) in executables.iter().enumerate() {
+            content = content.push(
+                Row::new()
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                    .push(button::remove(
+                        |_| Message::AutomaticBackup(Event::RemoveExecutable(game.clone(), executable.clone())),
+                        index,
+                    ))
+                    .push(text(executable.raw())),
+            );
+        }
+    }
+
+    Column::new()
+        .spacing(5)
+        .push(text(TRANSLATOR.automatic_backup_label()))
+        .push(Container::new(content).class(style::Container::GameListEntry))
+        .into()
 }

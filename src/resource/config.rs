@@ -1130,6 +1130,21 @@ pub struct BackupConfig {
     pub format: BackupFormats,
     /// Don't create a new backup if there are only removed saves and no new/edited ones.
     pub only_constructive: bool,
+    #[serde(skip_serializing_if = "AutomaticBackup::is_default")]
+    pub automatic: AutomaticBackup,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AutomaticBackup {
+    pub enabled: bool,
+    pub games: BTreeMap<String, Vec<StrictPath>>,
+}
+
+impl AutomaticBackup {
+    fn is_default(&self) -> bool {
+        !self.enabled && self.games.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -1370,6 +1385,7 @@ impl Default for BackupConfig {
             retention: Retention::default(),
             format: Default::default(),
             only_constructive: Default::default(),
+            automatic: Default::default(),
         }
     }
 }
@@ -2145,6 +2161,7 @@ mod tests {
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: false,
+                    automatic: Default::default(),
                 },
                 restore: RestoreConfig {
                     path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().render())),
@@ -2276,6 +2293,7 @@ mod tests {
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: true,
+                    automatic: Default::default(),
                 },
                 restore: RestoreConfig {
                     path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().render())),
@@ -2497,6 +2515,7 @@ customGames:
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: false,
+                    automatic: Default::default(),
                 },
                 restore: RestoreConfig {
                     path: StrictPath::new(s("~/restore")),

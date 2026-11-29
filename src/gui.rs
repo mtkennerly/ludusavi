@@ -1,4 +1,6 @@
 mod app;
+#[cfg(windows)]
+mod automatic_backup;
 mod badge;
 mod button;
 mod common;

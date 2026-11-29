@@ -8,6 +8,12 @@ file-location = Location
 overall = Overall
 status = Status
 
+automatic-backup = Automatic backup
+automatic-backup-enabled = Back up selected games when they close while Ludusavi is running
+automatic-backup-no-games = Preview backups to find games to monitor.
+automatic-backup-choose-game = Choose a game
+automatic-backup-add-executable = Add executable
+
 cli-unrecognized-games = No info for these games:
 cli-unable-to-request-confirmation = Unable to request confirmation.
     .winpty-workaround = If you are using a Bash emulator (like Git Bash), try running winpty.

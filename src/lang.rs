@@ -533,6 +533,31 @@ impl Translator {
         self.field(&translate("theme"))
     }
 
+    #[cfg(all(windows, feature = "app"))]
+    pub fn automatic_backup_label(&self) -> String {
+        translate("automatic-backup")
+    }
+
+    #[cfg(all(windows, feature = "app"))]
+    pub fn automatic_backup_enabled(&self) -> String {
+        translate("automatic-backup-enabled")
+    }
+
+    #[cfg(all(windows, feature = "app"))]
+    pub fn automatic_backup_no_games(&self) -> String {
+        translate("automatic-backup-no-games")
+    }
+
+    #[cfg(all(windows, feature = "app"))]
+    pub fn automatic_backup_choose_game(&self) -> String {
+        translate("automatic-backup-choose-game")
+    }
+
+    #[cfg(all(windows, feature = "app"))]
+    pub fn automatic_backup_add_executable(&self) -> String {
+        translate("automatic-backup-add-executable")
+    }
+
     pub fn badge_failed(&self) -> String {
         translate("badge-failed")
     }
