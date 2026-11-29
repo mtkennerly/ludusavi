@@ -303,12 +303,8 @@ pub fn toggle_all_custom_games<'a>(all_enabled: bool, filtered: bool) -> Element
     }
 }
 
-pub fn add_game<'a>() -> Element<'a> {
-    template(
-        text(TRANSLATOR.add_game_button()).width(WIDTH),
-        Some(config::Event::CustomGame(EditAction::Add).into()),
-        None,
-    )
+pub fn add_game<'a>(action: Option<Message>) -> Element<'a> {
+    template(text(TRANSLATOR.add_game_button()).width(WIDTH), action, None)
 }
 
 pub fn open_url<'a>(label: String, url: String) -> Element<'a> {

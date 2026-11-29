@@ -122,7 +122,11 @@ pub struct App {
     #[cfg(windows)]
     automatic_backup: automatic_backup::Monitor,
     #[cfg(windows)]
-    automatic_backup_game: Option<String>,
+    expanded_automatic_backup_games: HashSet<String>,
+    #[cfg(windows)]
+    adding_automatic_backup_game: bool,
+    #[cfg(windows)]
+    picking_automatic_backup_executable: Option<String>,
 }
 
 impl App {
@@ -185,38 +189,68 @@ impl App {
                 config.enabled = enabled;
                 self.automatic_backup.reset(None);
             }
-            AutomaticBackupEvent::SelectGame(game) => {
-                self.automatic_backup_game = Some(game);
+            AutomaticBackupEvent::SetAddingGame(adding) => {
+                self.adding_automatic_backup_game = adding;
                 return Task::none();
             }
+            AutomaticBackupEvent::ToggleGame(game) => {
+                if !self.expanded_automatic_backup_games.remove(&game) {
+                    self.expanded_automatic_backup_games.insert(game);
+                }
+                return Task::none();
+            }
+            AutomaticBackupEvent::RemoveGame(game) => {
+                config.games.remove(&game);
+                self.expanded_automatic_backup_games.remove(&game);
+                self.automatic_backup.reset(Some(&game));
+            }
             AutomaticBackupEvent::Browse(game) => {
+                let new_game = !config.games.contains_key(&game);
+                if self.picking_automatic_backup_executable.is_some()
+                    || (new_game && !self.adding_automatic_backup_game)
+                {
+                    return Task::none();
+                }
+                self.picking_automatic_backup_executable = Some(game.clone());
                 return Task::future(async move {
-                    match rfd::AsyncFileDialog::new()
+                    let file = rfd::AsyncFileDialog::new()
+                        .set_title(&game)
                         .add_filter("exe", &["exe"])
                         .pick_file()
-                        .await
-                    {
-                        Some(file) => Message::AutomaticBackup(AutomaticBackupEvent::AddExecutable(
-                            game,
-                            file.path().to_path_buf(),
-                        )),
-                        None => Message::Ignore,
-                    }
+                        .await;
+                    Message::AutomaticBackup(AutomaticBackupEvent::ExecutablePicked {
+                        path: file.map(|file| file.path().to_path_buf()),
+                        new_game,
+                    })
                 });
             }
-            AutomaticBackupEvent::AddExecutable(game, path) => {
-                let executable = StrictPath::from(path);
+            AutomaticBackupEvent::ExecutablePicked { path, new_game } => {
+                let (Some(game), Some(path)) = (self.picking_automatic_backup_executable.take(), path) else {
+                    return Task::none();
+                };
+                if !new_game && !config.games.contains_key(&game) {
+                    return Task::none();
+                }
+                let key = automatic_backup::path_key(&path);
+                if new_game {
+                    self.adding_automatic_backup_game = false;
+                }
                 let executables = config.games.entry(game.clone()).or_default();
-                if !executables.contains(&executable) {
-                    executables.push(executable);
+                if !executables
+                    .iter()
+                    .any(|exe| automatic_backup::path_key(exe.raw().as_ref()) == key)
+                {
+                    executables.push(StrictPath::from(path));
                     self.automatic_backup.reset(Some(&game));
                 }
+                self.expanded_automatic_backup_games.insert(game);
             }
             AutomaticBackupEvent::RemoveExecutable(game, executable) => {
                 if let Some(executables) = config.games.get_mut(&game) {
                     executables.retain(|path| *path != executable);
                     if executables.is_empty() {
                         config.games.remove(&game);
+                        self.expanded_automatic_backup_games.remove(&game);
                     }
                     self.automatic_backup.reset(Some(&game));
                 }
@@ -3210,7 +3244,7 @@ impl App {
                     &self.text_histories,
                     &self.modifiers,
                     #[cfg(windows)]
-                    screen::automatic_backup(
+                    crate::gui::editor::automatic_backup(
                         &self.config.backup.automatic,
                         self.backup_screen
                             .log
@@ -3226,7 +3260,9 @@ impl App {
                             )
                             .filter(|game| !game.trim().is_empty())
                             .collect(),
-                        self.automatic_backup_game.as_ref(),
+                        &self.expanded_automatic_backup_games,
+                        self.adding_automatic_backup_game,
+                        self.picking_automatic_backup_executable.as_ref(),
                     ),
                 ),
             })
@@ -3257,6 +3293,36 @@ mod tests {
         gui::game_list::GameListEntry,
         scan::{Duplication, ScanChange, ScanInfo, ScannedFile},
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn automatic_backup_can_expand_two_games_and_cancel_adding_another() {
+        let mut app = App::default();
+        let games = &mut app.config.backup.automatic.games;
+        games.insert("First".into(), vec![StrictPath::new("C:/First.exe")]);
+        games.insert("Second".into(), vec![StrictPath::new("C:/Second.exe")]);
+        let config = app.config.backup.automatic.clone();
+
+        for game in ["First", "Second"] {
+            let _ = app.handle_automatic_backup(AutomaticBackupEvent::ToggleGame(game.into()));
+        }
+        assert_eq!(app.expanded_automatic_backup_games.len(), 2);
+        let _ = app.handle_automatic_backup(AutomaticBackupEvent::SetAddingGame(true));
+        let _ = app.handle_automatic_backup(AutomaticBackupEvent::Browse("Third".into()));
+        assert_eq!(app.picking_automatic_backup_executable.as_deref(), Some("Third"));
+        let _ = app.handle_automatic_backup(AutomaticBackupEvent::ExecutablePicked {
+            path: None,
+            new_game: true,
+        });
+        assert!(app.picking_automatic_backup_executable.is_none());
+        assert!(app.adding_automatic_backup_game);
+        let _ = app.handle_automatic_backup(AutomaticBackupEvent::SetAddingGame(false));
+        let _ = app.handle_automatic_backup(AutomaticBackupEvent::ToggleGame("First".into()));
+
+        assert!(!app.adding_automatic_backup_game);
+        assert_eq!(app.expanded_automatic_backup_games, HashSet::from(["Second".into()]));
+        assert_eq!(app.config.backup.automatic, config);
+    }
 
     #[cfg(windows)]
     #[test]

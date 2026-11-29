@@ -543,7 +543,7 @@ impl pick_list::Catalog for Theme {
                 PickList::Button => self.text_button.alpha(0.8),
                 _ => self.text,
             },
-            placeholder_color: iced::Color::BLACK,
+            placeholder_color: self.text.alpha(0.7),
             handle_color: match class {
                 PickList::Button => self.text_button.alpha(0.8),
                 _ => self.text,

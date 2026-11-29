@@ -17,9 +17,14 @@ pub enum Event {
         running: Option<BTreeSet<String>>,
     },
     Enable(bool),
-    SelectGame(String),
+    SetAddingGame(bool),
+    ToggleGame(String),
+    RemoveGame(String),
     Browse(String),
-    AddExecutable(String, PathBuf),
+    ExecutablePicked {
+        path: Option<PathBuf>,
+        new_game: bool,
+    },
     RemoveExecutable(String, StrictPath),
 }
 
@@ -68,7 +73,7 @@ impl Monitor {
     }
 }
 
-fn path_key(path: &Path) -> String {
+pub(super) fn path_key(path: &Path) -> String {
     let path = path.to_string_lossy().replace('\\', "/").to_lowercase();
     if let Some(path) = path.strip_prefix("//?/unc/") {
         format!("//{path}")

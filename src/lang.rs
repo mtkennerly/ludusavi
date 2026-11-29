@@ -534,8 +534,8 @@ impl Translator {
     }
 
     #[cfg(all(windows, feature = "app"))]
-    pub fn automatic_backup_label(&self) -> String {
-        translate("automatic-backup")
+    pub fn automatic_backup_field(&self) -> String {
+        self.field(&translate("automatic-backup"))
     }
 
     #[cfg(all(windows, feature = "app"))]
@@ -551,11 +551,6 @@ impl Translator {
     #[cfg(all(windows, feature = "app"))]
     pub fn automatic_backup_choose_game(&self) -> String {
         translate("automatic-backup-choose-game")
-    }
-
-    #[cfg(all(windows, feature = "app"))]
-    pub fn automatic_backup_add_executable(&self) -> String {
-        translate("automatic-backup-add-executable")
     }
 
     pub fn badge_failed(&self) -> String {

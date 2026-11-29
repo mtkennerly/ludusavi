@@ -269,6 +269,13 @@ pub fn redirect<'a>(config: &Config, histories: &TextHistories, modifiers: &keyb
     Container::new(wrapper)
 }
 
+fn game_editor_header<'a>(expanded: bool, toggle: Message) -> Row<'a> {
+    Row::new()
+        .spacing(20)
+        .align_y(Alignment::Center)
+        .push(button::expand(expanded, toggle))
+}
+
 pub fn custom_games<'a>(
     config: &Config,
     manifest: &Manifest,
@@ -291,17 +298,12 @@ pub fn custom_games<'a>(
                 return parent;
             }
             parent.push({
+                let toggle = Message::ToggleCustomGameExpanded {
+                    index: i,
+                    expanded: !x.expanded,
+                };
                 let mut content = Column::new().padding(5).spacing(5).push(
-                    Row::new()
-                        .spacing(20)
-                        .align_y(iced::Alignment::Center)
-                        .push(button::expand(
-                            x.expanded,
-                            Message::ToggleCustomGameExpanded {
-                                index: i,
-                                expanded: !x.expanded,
-                            },
-                        ))
+                    game_editor_header(x.expanded, toggle)
                         .push(
                             Row::new()
                                 .width(110)
@@ -618,6 +620,105 @@ pub fn custom_games<'a>(
     );
 
     Container::new(ScrollSubject::CustomGames.into_widget(content))
+}
+
+#[cfg(windows)]
+pub fn automatic_backup<'a>(
+    config: &'a config::AutomaticBackup,
+    mut games: Vec<String>,
+    expanded_games: &std::collections::HashSet<String>,
+    adding_game: bool,
+    picking_executable: Option<&'a String>,
+) -> super::widget::Element<'a> {
+    use super::{automatic_backup::Event, widget::Scrollable};
+
+    let needs_preview = games.is_empty();
+    games.retain(|game| !config.games.contains_key(game));
+    games.sort();
+    games.dedup();
+
+    let mut content = Column::new()
+        .spacing(5)
+        .push(text(TRANSLATOR.automatic_backup_field()))
+        .push(
+            checkbox(TRANSLATOR.automatic_backup_enabled(), config.enabled, |enabled| {
+                Message::AutomaticBackup(Event::Enable(enabled))
+            })
+            .class(style::Checkbox),
+        );
+    if adding_game && !games.is_empty() {
+        content = content.push(
+            Row::new()
+                .align_y(Alignment::Center)
+                .spacing(20)
+                .push(
+                    pick_list(
+                        games,
+                        picking_executable.filter(|game| !config.games.contains_key(*game)),
+                        |game| Message::AutomaticBackup(Event::Browse(game)),
+                    )
+                    .width(Length::Fill)
+                    .placeholder(TRANSLATOR.automatic_backup_choose_game())
+                    .class(style::PickList::Primary),
+                )
+                .push(button::primary(
+                    TRANSLATOR.cancel_button(),
+                    picking_executable
+                        .is_none()
+                        .then_some(Message::AutomaticBackup(Event::SetAddingGame(false))),
+                )),
+        );
+    } else {
+        let add = Message::AutomaticBackup(Event::SetAddingGame(true));
+        content = content.push(button::add_game((!games.is_empty()).then_some(add)));
+    }
+    if needs_preview {
+        content = content.push(text(TRANSLATOR.automatic_backup_no_games()));
+    }
+
+    if !config.games.is_empty() {
+        let mut list = Column::new().width(Length::Fill).spacing(10);
+        for (index, (game, executables)) in config.games.iter().enumerate() {
+            let expanded = expanded_games.contains(game);
+            let header = game_editor_header(expanded, Message::AutomaticBackup(Event::ToggleGame(game.clone())))
+                .push(text(game.as_str()).width(Length::Fill))
+                .push(button::delete(
+                    |_| Message::AutomaticBackup(Event::RemoveGame(game.clone())),
+                    index,
+                ));
+            let mut entry = Column::new().padding(5).spacing(5).push(header);
+            if expanded {
+                let mut paths = Column::new().spacing(4);
+                for (index, executable) in executables.iter().enumerate() {
+                    paths = paths.push(
+                        Row::new()
+                            .spacing(20)
+                            .align_y(Alignment::Center)
+                            .push(text(executable.raw()).width(Length::Fill))
+                            .push(button::remove(
+                                |_| Message::AutomaticBackup(Event::RemoveExecutable(game.clone(), executable.clone())),
+                                index,
+                            )),
+                    );
+                }
+                entry = entry.push(
+                    Row::new()
+                        .spacing(10)
+                        .push(
+                            Container::new(text(TRANSLATOR.field(&TRANSLATOR.executable_label())))
+                                .width(165)
+                                .padding(padding::top(5)),
+                        )
+                        .push(paths.push(button::add(|_| Message::AutomaticBackup(Event::Browse(game.clone()))))),
+                );
+            }
+            list = list.push(Container::new(entry).class(style::Container::GameListEntry));
+        }
+        content = content.push(
+            Container::new(Scrollable::new(list).height(Length::Shrink).class(style::Scrollable)).max_height(240),
+        );
+    }
+    content.into()
 }
 
 pub fn ignored_items<'a>(config: &Config, histories: &TextHistories, modifiers: &keyboard::Modifiers) -> Container<'a> {
