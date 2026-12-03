@@ -89,19 +89,17 @@ impl Hives {
         if file.is_file() { file.read() } else { None }
     }
 
-    pub fn save(&self, file: &StrictPath) {
+    pub fn save(&self, file: &StrictPath) -> std::io::Result<()> {
         let new_content = self.serialize(Format::Reg);
 
         if let Some(old_content) = Self::load_raw(file)
             && old_content == new_content
         {
-            return;
+            return Ok(());
         }
 
-        if file.create_parent_dir().is_ok() {
-            let format = Format::from(file);
-            let _ = file.write_with_content(&self.serialize(format));
-        }
+        file.create_parent_dir()?;
+        file.write_with_content(&self.serialize(Format::from(file)))
     }
 
     pub fn serialize(&self, format: Format) -> String {
