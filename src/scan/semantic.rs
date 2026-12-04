@@ -2,12 +2,9 @@ use std::collections::HashMap;
 
 use crate::{
     api::{Config, StrictPath},
-    resource::{
-        config::Root,
-        manifest::{Manifest, Store},
-    },
+    resource::{config::Root, manifest::Manifest},
     scan::{
-        Launchers, SteamShortcuts, TitleFinder,
+        Launchers, SteamShortcuts, TitleFinder, detected_game_prefixes,
         layout::{BackupSemantics, SemanticDirKind},
     },
 };
@@ -114,27 +111,10 @@ impl PrefixCandidates {
         }
 
         for game in games {
-            for root in roots {
-                for prefix in launchers.get_game(root, game).filter_map(|x| x.prefix.as_ref()) {
-                    prefixes
-                        .entry(game.clone())
-                        .or_default()
-                        .extend(launcher_prefix_candidates(prefix));
-                }
-            }
-
-            let shortcut = steam_shortcuts.get(game).map(|x| x.id);
-            let ids: Vec<_> = match manifest.0.get(game) {
-                Some(x) => x.all_ids().steam(shortcut).collect(),
-                None => shortcut.into_iter().collect(),
-            };
-            for root in roots.iter().filter(|x| x.store() == Store::Steam) {
-                for id in &ids {
-                    prefixes
-                        .entry(game.clone())
-                        .or_default()
-                        .push(root.path().joined(format!("steamapps/compatdata/{id}/pfx")));
-                }
+            let detected =
+                detected_game_prefixes(game, manifest.0.get(game), roots, launchers, steam_shortcuts.get(game));
+            if !detected.is_empty() {
+                prefixes.insert(game.clone(), detected);
             }
         }
 
@@ -156,19 +136,6 @@ impl PrefixCandidates {
         let detected = self.prefixes.get(game_name).map(Vec::as_slice).unwrap_or_default();
         Wine::for_game(game_name, config, detected)
     }
-}
-
-/// A launcher's prefix may hold the real prefix in `pfx`, so that comes first.
-/// But if `pfx` links back to the prefix (e.g., with umu), then found files are recorded by
-/// their real path, so only the prefix itself is a candidate.
-fn launcher_prefix_candidates(prefix: &StrictPath) -> Vec<StrictPath> {
-    let mut candidates = vec![];
-    let pfx = prefix.joined("pfx");
-    if !pfx.is_symlink() {
-        candidates.push(pfx);
-    }
-    candidates.push(prefix.clone());
-    candidates
 }
 
 /// Generate a redirect for restoring a file from a backup with Wine semantics.
@@ -548,29 +515,8 @@ mod tests {
     }
 
     #[test]
-    fn launcher_prefix_tries_pfx_first() {
-        let tmp = tempfile::tempdir().unwrap();
-        let prefix = StrictPath::from(tmp.path());
-
-        assert_eq!(
-            vec![prefix.joined("pfx"), prefix.clone()],
-            launcher_prefix_candidates(&prefix)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn launcher_prefix_skips_pfx_that_links_back() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(tmp.path(), tmp.path().join("pfx")).unwrap();
-        let prefix = StrictPath::from(tmp.path());
-
-        assert_eq!(vec![prefix.clone()], launcher_prefix_candidates(&prefix));
-    }
-
-    #[test]
     fn restores_into_local_steam_shortcut_prefix() {
-        use crate::scan::steam::SteamShortcut;
+        use crate::{resource::manifest::Store, scan::steam::SteamShortcut};
 
         let tmp = tempfile::tempdir().unwrap();
         make_prefix(&tmp.path().join("steamapps/compatdata/4000000001/pfx"), "steamuser");

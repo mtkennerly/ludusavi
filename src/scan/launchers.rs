@@ -41,6 +41,22 @@ impl LauncherGame {
             platform: self.platform,
         }
     }
+
+    /// A launcher's prefix may hold the real prefix in `pfx`, so that comes first.
+    /// But if `pfx` is a broken symlink or links back to the prefix (e.g., with umu),
+    /// then only the prefix itself is a candidate.
+    pub fn prefix_candidates(&self) -> Vec<StrictPath> {
+        let Some(prefix) = &self.prefix else {
+            return vec![];
+        };
+        let mut candidates = vec![];
+        let pfx = prefix.joined("pfx");
+        if !(pfx.is_symlink() && (!pfx.exists() || pfx.equivalent(prefix))) {
+            candidates.push(pfx);
+        }
+        candidates.push(prefix.clone());
+        candidates
+    }
 }
 
 impl Launchers {
@@ -92,5 +108,56 @@ impl Launchers {
     #[cfg(test)]
     pub fn scan_dirs(roots: &[Root], manifest: &Manifest, subjects: &[String]) -> Self {
         Self::scan(roots, manifest, subjects, &TitleFinder::default(), None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game_with_prefix(prefix: StrictPath) -> LauncherGame {
+        LauncherGame {
+            install_dir: None,
+            prefix: Some(prefix),
+            platform: None,
+        }
+    }
+
+    #[test]
+    fn launcher_prefix_tries_pfx_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = StrictPath::from(tmp.path());
+
+        assert_eq!(
+            vec![prefix.joined("pfx"), prefix.clone()],
+            game_with_prefix(prefix).prefix_candidates()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_prefix_skips_pfx_that_links_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(tmp.path(), tmp.path().join("pfx")).unwrap();
+        let prefix = StrictPath::from(tmp.path());
+
+        assert_eq!(vec![prefix.clone()], game_with_prefix(prefix).prefix_candidates());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_prefix_keeps_pfx_symlink_to_different_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix_dir = tmp.path().join("prefix");
+        let external_pfx = tmp.path().join("external_pfx");
+        std::fs::create_dir(&prefix_dir).unwrap();
+        std::fs::create_dir(&external_pfx).unwrap();
+        std::os::unix::fs::symlink(&external_pfx, prefix_dir.join("pfx")).unwrap();
+        let prefix = StrictPath::from(prefix_dir.as_path());
+
+        assert_eq!(
+            vec![prefix.joined("pfx"), prefix.clone()],
+            game_with_prefix(prefix).prefix_candidates()
+        );
     }
 }

@@ -2,6 +2,10 @@ use std::collections::HashMap;
 
 use crate::{prelude::StrictPath, scan::TitleFinder};
 
+pub fn compatdata_subpath(id: u32) -> String {
+    format!("steamapps/compatdata/{id}/pfx")
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SteamShortcuts(HashMap<String, SteamShortcut>);
 

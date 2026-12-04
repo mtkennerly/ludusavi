@@ -296,7 +296,7 @@ pub fn parse_paths(
                 }
 
                 for id in ids.steam(steam_shortcut.map(|x| x.id)) {
-                    let prefix = format!("{}/steamapps/compatdata/{}/pfx/drive_c", root_globbable, id);
+                    let prefix = format!("{}/{}/drive_c", root_globbable, steam::compatdata_subpath(id));
                     let path2 = path
                         .replace(DRIVE_C, &prefix)
                         .replace(p::ROOT, &root_globbable)
@@ -610,17 +610,16 @@ pub fn scan_game_for_backup(
         scan_game_for_backup_add_prefix(&mut roots_to_check, &mut paths_to_check, wp, !game.registry.is_empty());
     }
     for root in roots {
-        for wp in launchers.get_game(root, name).filter_map(|x| x.prefix.as_ref()) {
-            scan_game_for_backup_add_prefix(&mut roots_to_check, &mut paths_to_check, wp, !game.registry.is_empty());
-
-            let pfx = wp.joined("pfx");
-            if pfx.exists() {
-                scan_game_for_backup_add_prefix(
-                    &mut roots_to_check,
-                    &mut paths_to_check,
-                    &pfx,
-                    !game.registry.is_empty(),
-                );
+        for game_info in launchers.get_game(root, name) {
+            for candidate in game_info.prefix_candidates() {
+                if game_info.prefix.as_ref() == Some(&candidate) || candidate.exists() {
+                    scan_game_for_backup_add_prefix(
+                        &mut roots_to_check,
+                        &mut paths_to_check,
+                        &candidate,
+                        !game.registry.is_empty(),
+                    );
+                }
             }
         }
     }
@@ -716,7 +715,7 @@ pub fn scan_game_for_backup(
 
                 // Registry:
                 if !game.registry.is_empty() {
-                    let prefix = format!("{}/steamapps/compatdata/{}/pfx", root_globbable, id);
+                    let prefix = format!("{}/{}", root_globbable, steam::compatdata_subpath(id));
                     paths_to_check.insert((
                         StrictPath::relative(format!("{prefix}/*.reg"), Some(manifest_dir_globbable.clone())),
                         None,
@@ -997,6 +996,36 @@ pub fn scan_game_for_backup(
     }
 }
 
+/// Detect candidate Wine/Proton prefix paths for a game from launchers and Steam roots.
+pub(crate) fn detected_game_prefixes(
+    game_name: &str,
+    game: Option<&Game>,
+    roots: &[Root],
+    launchers: &Launchers,
+    steam_shortcut: Option<&SteamShortcut>,
+) -> Vec<StrictPath> {
+    let mut prefixes = Vec::new();
+
+    for root in roots {
+        for game_info in launchers.get_game(root, game_name) {
+            prefixes.extend(game_info.prefix_candidates());
+        }
+    }
+
+    let shortcut = steam_shortcut.map(|x| x.id);
+    let steam_ids: Vec<_> = match game {
+        Some(x) => x.all_ids().steam(shortcut).collect(),
+        None => shortcut.into_iter().collect(),
+    };
+    for root in roots.iter().filter(|x| x.store() == Store::Steam) {
+        for id in &steam_ids {
+            prefixes.push(root.path().joined(steam::compatdata_subpath(*id)));
+        }
+    }
+
+    prefixes
+}
+
 fn wine_prefixes_with_included_files(
     game: &Game,
     name: &str,
@@ -1016,20 +1045,13 @@ fn wine_prefixes_with_included_files(
     if let Some(wp) = wine_prefix {
         prefixes.push(wp.clone());
     }
-    for root in roots {
-        for wp in launchers.get_game(root, name).filter_map(|x| x.prefix.as_ref()) {
-            prefixes.push(wp.clone());
-            let pfx = wp.joined("pfx");
-            if pfx.exists() {
-                prefixes.push(pfx);
-            }
-        }
-        if root.store() == Store::Steam {
-            for id in game.all_ids().steam(steam_shortcut.map(|x| x.id)) {
-                prefixes.push(root.path().joined(format!("steamapps/compatdata/{id}/pfx")));
-            }
-        }
-    }
+    prefixes.extend(detected_game_prefixes(
+        name,
+        Some(game),
+        roots,
+        launchers,
+        steam_shortcut,
+    ));
 
     let mut valid = Vec::new();
     for prefix in prefixes {
