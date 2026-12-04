@@ -114,6 +114,7 @@ pub fn game_file_target(
     if scan_kind.is_restore()
         && let Some(ctx) = wine_redirect
         && let Some(result) = semantics.and_then(|sem| semantic::generate_restore_redirect(&redirected, sem, ctx))
+        && result.render() != redirected.render()
     {
         return Some(result);
     }

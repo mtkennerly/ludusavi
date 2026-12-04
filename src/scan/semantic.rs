@@ -200,25 +200,33 @@ pub fn generate_restore_redirect(
             && context.preferred_prefix.is_none()
         {
             let prefix_sp = StrictPath::new(prefix_path.clone());
-            let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path)?;
-            let semantic = convert::wine_physical_to_semantic(stored_path, &prefix_sp, &wine_user)?;
+            let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path);
+            let semantic = convert::wine_physical_to_semantic(stored_path, &prefix_sp, wine_user.as_deref())?;
             return materialize_to_windows(&semantic, kf);
         }
 
-        // Wine backup → Wine restore (different prefix):
+        // Wine backup → Wine restore (same or different prefix):
         // Use semantic conversion to handle username changes correctly.
         if let Some(prefix) = &context.preferred_prefix {
             let prefix_sp = StrictPath::new(prefix_path.clone());
-            // The original prefix still exists, so keep the original path,
-            // unless the user explicitly configured a different prefix for this game.
-            if context.detected && Prefix::validated(&prefix_sp).is_some() {
-                return None;
-            }
-            let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path)?;
-            if let Some(semantic) = convert::wine_physical_to_semantic(stored_path, &prefix_sp, &wine_user)
-                .and_then(|s| materialize_to_wine(&s, prefix))
+            let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path);
+            // If the original prefix still exists, stay in it unless the user
+            // explicitly configured a different prefix for this game.
+            let target_prefix = if context.detected
+                && let Some(existing) = Prefix::validated(&prefix_sp)
             {
-                return Some(semantic);
+                if wine_user.is_none() || wine_user.as_deref() == Some(existing.wine_user.as_str()) {
+                    return None;
+                }
+                existing
+            } else {
+                prefix.clone()
+            };
+            if let Some(target) = convert::wine_physical_to_semantic(stored_path, &prefix_sp, wine_user.as_deref())
+                .and_then(|s| materialize_to_wine(&s, &target_prefix))
+                && target.render() != stored_path.render()
+            {
+                return Some(target);
             }
         }
     }
@@ -371,6 +379,127 @@ mod tests {
                 )),
                 &semantics,
                 &wine,
+            )
+        );
+    }
+
+    #[test]
+    fn remaps_username_when_original_prefix_exists_with_different_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_prefix(tmp.path(), "newuser");
+        make_prefix(&tmp.path().join("pfx"), "steamuser");
+        let prefix = StrictPath::from(tmp.path());
+        let wine = env("game", &prefix).for_game("game", &config()).unwrap();
+
+        let semantics = BackupSemantics {
+            directories: [(
+                prefix.render(),
+                crate::scan::layout::DirectorySemantics {
+                    kind: SemanticDirKind::Wine,
+                },
+            )]
+            .into(),
+        };
+        assert_eq!(
+            Some(StrictPath::new(format!(
+                "{}/drive_c/users/newuser/AppData/Roaming/game/save.dat",
+                prefix.render()
+            ))),
+            generate_restore_redirect(
+                &StrictPath::new(format!(
+                    "{}/drive_c/users/olduser/AppData/Roaming/game/save.dat",
+                    prefix.render()
+                )),
+                &semantics,
+                &wine,
+            )
+        );
+    }
+
+    #[test]
+    fn preserves_public_and_program_data_paths_on_wine_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_prefix(tmp.path(), "deck");
+        let prefix = StrictPath::from(tmp.path());
+        let wine = env("game", &prefix).for_game("game", &config()).unwrap();
+
+        let existing_semantics = BackupSemantics {
+            directories: [(
+                prefix.render(),
+                crate::scan::layout::DirectorySemantics {
+                    kind: SemanticDirKind::Wine,
+                },
+            )]
+            .into(),
+        };
+        assert_eq!(
+            None,
+            generate_restore_redirect(
+                &StrictPath::new(format!(
+                    "{}/drive_c/users/Public/Documents/game/save.dat",
+                    prefix.render()
+                )),
+                &existing_semantics,
+                &wine,
+            )
+        );
+
+        let remote_prefix = "/home/other/prefix";
+        let remote_semantics = BackupSemantics {
+            directories: [(
+                remote_prefix.to_string(),
+                crate::scan::layout::DirectorySemantics {
+                    kind: SemanticDirKind::Wine,
+                },
+            )]
+            .into(),
+        };
+        assert_eq!(
+            Some(StrictPath::new(format!(
+                "{}/drive_c/users/Public/Documents/game/save.dat",
+                prefix.raw()
+            ))),
+            generate_restore_redirect(
+                &StrictPath::new(format!("{remote_prefix}/drive_c/users/Public/Documents/game/save.dat")),
+                &remote_semantics,
+                &wine,
+            )
+        );
+        assert_eq!(
+            Some(StrictPath::new(format!(
+                "{}/drive_c/ProgramData/game/save.dat",
+                prefix.raw()
+            ))),
+            generate_restore_redirect(
+                &StrictPath::new(format!("{remote_prefix}/drive_c/ProgramData/game/save.dat")),
+                &remote_semantics,
+                &wine,
+            )
+        );
+
+        let windows_ctx = Wine {
+            preferred_prefix: None,
+            detected: true,
+            known_folders: Some(KnownFolders {
+                public: Some("C:/Users/Public".to_string()),
+                program_data: Some("C:/ProgramData".to_string()),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            Some(StrictPath::new("C:/Users/Public/Documents/game/save.dat")),
+            generate_restore_redirect(
+                &StrictPath::new(format!("{remote_prefix}/drive_c/users/Public/Documents/game/save.dat")),
+                &remote_semantics,
+                &windows_ctx,
+            )
+        );
+        assert_eq!(
+            Some(StrictPath::new("C:/ProgramData/game/save.dat")),
+            generate_restore_redirect(
+                &StrictPath::new(format!("{remote_prefix}/drive_c/ProgramData/game/save.dat")),
+                &remote_semantics,
+                &windows_ctx,
             )
         );
     }
