@@ -565,40 +565,38 @@ pub struct GameLayout {
 /// When several backed up files would be restored to the same place,
 /// keep only one of them, preferring files that were not redirected
 /// and then files from a Proton prefix (`pfx`).
-fn ignore_restore_collisions(files: &mut HashMap<StrictPath, ScannedFile>) {
-    let mut by_target = HashMap::<&StrictPath, Vec<&StrictPath>>::new();
+fn drop_restore_collisions(files: &mut HashMap<StrictPath, ScannedFile>) {
+    let mut by_target = HashMap::<String, Vec<StrictPath>>::new();
     for (scan_key, file) in files.iter() {
-        by_target.entry(file.effective(scan_key)).or_default().push(scan_key);
+        by_target
+            .entry(file.effective(scan_key).render())
+            .or_default()
+            .push(scan_key.clone());
     }
 
-    let mut losers = vec![];
     for (target, mut scan_keys) in by_target {
         if scan_keys.len() < 2 {
             continue;
         }
         scan_keys.sort_by_key(|scan_key| {
-            let file = &files[*scan_key];
-            let original = file.original_path(scan_key);
+            let file = &files[scan_key];
+            let rendered = file.original_path(scan_key).render();
             (
                 file.redirected.is_some(),
-                !original.raw().contains("/pfx/drive_c/"),
-                original.render(),
+                !rendered.to_ascii_lowercase().contains("/pfx/drive_c/"),
+                rendered,
             )
         });
+        let winner = files[&scan_keys[0]].original_path(&scan_keys[0]).clone();
         for scan_key in &scan_keys[1..] {
-            log::warn!(
-                "Ignoring {:?} because {:?} will also be restored to {:?}",
-                files[*scan_key].original_path(scan_key),
-                files[scan_keys[0]].original_path(scan_keys[0]),
-                target
-            );
-            losers.push((*scan_key).clone());
-        }
-    }
-
-    for scan_key in losers {
-        if let Some(file) = files.get_mut(&scan_key) {
-            file.ignored = true;
+            if let Some(removed) = files.remove(scan_key) {
+                log::warn!(
+                    "Skipping {:?} because {:?} will also be restored to {:?}",
+                    removed.original_path(scan_key),
+                    winner,
+                    target
+                );
+            }
         }
     }
 }
@@ -771,7 +769,7 @@ impl GameLayout {
                     wine_redirect,
                 );
                 // If an inherited file would be restored to the same place as a newer one, skip it.
-                let diff_targets: HashSet<_> = diff_files.iter().map(|(k, v)| v.effective(k).clone()).collect();
+                let diff_targets: HashSet<_> = diff_files.iter().map(|(k, v)| v.effective(k).render()).collect();
                 files.extend(diff_files);
 
                 for (scan_key, full_file) in self.restorable_files_from_full_backup(
@@ -784,7 +782,7 @@ impl GameLayout {
                 ) {
                     let original_path = full_file.original_path.as_ref().unwrap().render();
                     if diff.file(original_path) == BackupInclusion::Inherited
-                        && !diff_targets.contains(full_file.effective(&scan_key))
+                        && !diff_targets.contains(&full_file.effective(&scan_key).render())
                     {
                         files.insert(scan_key, full_file);
                     }
@@ -793,7 +791,7 @@ impl GameLayout {
         }
 
         if scan_kind.is_restore() {
-            ignore_restore_collisions(&mut files);
+            drop_restore_collisions(&mut files);
         }
 
         files
@@ -3531,7 +3529,7 @@ mod tests {
         }
 
         #[test]
-        fn ignores_restore_collisions_from_wine_redirect() {
+        fn drops_restore_collisions_from_wine_redirect() {
             let stale = "/home/deck/prefix/drive_c/users/deck/AppData/Roaming/game/save.dat";
             let live = "/home/deck/prefix/pfx/drive_c/users/steamuser/AppData/Roaming/game/save.dat";
             let layout = GameLayout {
@@ -3573,15 +3571,51 @@ mod tests {
                 Some(&wine_ctx),
             );
 
-            let ignored = |source: &str| {
-                files
-                    .values()
-                    .find(|file| file.original_path.as_ref() == Some(&StrictPath::new(source)))
-                    .unwrap()
-                    .ignored
+            assert_eq!(1, files.len());
+            let file = files.values().next().unwrap();
+            assert_eq!(Some(StrictPath::new(live)), file.original_path);
+            assert!(!file.ignored);
+        }
+
+        #[test]
+        fn drops_redirected_collision_in_favor_of_non_redirected_file() {
+            let direct = "C:/Users/Alice/AppData/Roaming/TestGame/a.dat";
+            let redirected = "C:/Users/Alice/AppData/Roaming/TestGame2/a.dat";
+            let layout = GameLayout {
+                path: StrictPath::new(format!("{}/tests/backup/game1", repo_raw())),
+                mapping: IndividualMapping {
+                    name: "game1".to_string(),
+                    drives: drives_x(),
+                    backups: VecDeque::from(vec![FullBackup {
+                        name: "backup-1".into(),
+                        when: past(),
+                        files: btree_map! {
+                            direct.to_string(): IndividualMappingFile { hash: "direct".into(), size: 1 },
+                            redirected.to_string(): IndividualMappingFile { hash: "redirected".into(), size: 1 },
+                        },
+                        ..Default::default()
+                    }]),
+                },
             };
-            assert!(ignored(stale));
-            assert!(!ignored(live));
+            let redirects = vec![RedirectConfig {
+                kind: crate::resource::config::RedirectKind::Restore,
+                source: StrictPath::new("C:/Users/Alice/AppData/Roaming/TestGame2"),
+                target: StrictPath::new("C:/Users/Alice/AppData/Roaming/TestGame"),
+            }];
+            let files = layout.restorable_files(
+                &BackupId::Latest,
+                ScanKind::Restore,
+                &redirects,
+                false,
+                &Default::default(),
+                None,
+            );
+
+            assert_eq!(1, files.len());
+            let file = files.values().next().unwrap();
+            assert_eq!(Some(StrictPath::new(direct)), file.original_path);
+            assert_eq!(None, file.redirected);
+            assert!(!file.ignored);
         }
 
         #[test]
