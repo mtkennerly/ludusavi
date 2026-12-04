@@ -163,8 +163,9 @@ impl PrefixCandidates {
 /// their real path, so only the prefix itself is a candidate.
 fn launcher_prefix_candidates(prefix: &StrictPath) -> Vec<StrictPath> {
     let mut candidates = vec![];
-    if !std::path::Path::new(prefix.raw()).join("pfx").is_symlink() {
-        candidates.push(prefix.joined("pfx"));
+    let pfx = prefix.joined("pfx");
+    if !pfx.is_symlink() {
+        candidates.push(pfx);
     }
     candidates.push(prefix.clone());
     candidates

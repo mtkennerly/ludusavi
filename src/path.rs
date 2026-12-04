@@ -591,6 +591,14 @@ impl StrictPath {
         self.as_std_path_buf().map(|x| x.is_dir()).unwrap_or_default()
     }
 
+    pub fn is_symlink(&self) -> bool {
+        // Use `access()` instead of `as_std_path_buf()`/`interpret()` because
+        // canonicalization resolves symlinks and would return false for valid links.
+        self.access()
+            .map(|x| std::path::Path::new(&x).is_symlink())
+            .unwrap_or_default()
+    }
+
     pub fn exists(&self) -> bool {
         self.is_file() || self.is_dir()
     }
@@ -1331,6 +1339,34 @@ mod tests {
             assert!(StrictPath::new(repo()).exists());
             assert!(StrictPath::new(format!("{}/README.md", repo())).exists());
             assert!(!StrictPath::new(format!("{}/fake", repo())).exists());
+        }
+
+        #[test]
+        fn can_check_if_it_is_a_symlink() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = StrictPath::from(tmp.path());
+            let file = dir.joined("file.txt");
+            std::fs::File::create(tmp.path().join("file.txt")).unwrap();
+            let missing = dir.joined("missing");
+
+            assert!(!dir.is_symlink());
+            assert!(!file.is_symlink());
+            assert!(!missing.is_symlink());
+
+            #[cfg(unix)]
+            {
+                let target_dir = tmp.path().join("target");
+                std::fs::create_dir(&target_dir).unwrap();
+
+                let valid_link = tmp.path().join("pfx");
+                std::os::unix::fs::symlink(&target_dir, &valid_link).unwrap();
+
+                let broken_link = tmp.path().join("broken");
+                std::os::unix::fs::symlink(tmp.path().join("nonexistent"), &broken_link).unwrap();
+
+                assert!(StrictPath::from(valid_link.as_path()).is_symlink());
+                assert!(StrictPath::from(broken_link.as_path()).is_symlink());
+            }
         }
 
         #[test]
