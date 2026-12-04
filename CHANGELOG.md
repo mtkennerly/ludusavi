@@ -7,11 +7,12 @@
     This is supported for Wine specifically, not any other native Linux paths.
     ([Contributed by thedavidweng](https://github.com/mtkennerly/ludusavi/pull/614))
 
-    For more information, see [the help documentation](/docs/help/transfer-between-operating-systems.md).
-    As it is an experimental feature, it requires some manual configuration and has some caveats.
-
     When restoring into a Wine prefix, Ludusavi can also use prefixes detected from launchers and Steam,
     including non-Steam shortcuts, instead of only prefixes from custom game entries.
+    ([Contributed by matheusfaustino](https://github.com/mtkennerly/ludusavi/pull/654))
+
+    For more information, see [the help documentation](/docs/help/transfer-between-operating-systems.md).
+    As it is an experimental feature, it requires some manual configuration and has some caveats.
   * Ludusavi can now detect saves and Wine prefixes for the Faugus game launcher.
     It will automatically detect the standard Faugus root locations as well.
   * Epic roots now support the new Epic launcher (which is in beta as of this writing).
