@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Write,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use chrono::{Datelike, Timelike};
@@ -25,6 +26,27 @@ use crate::scan::ScannedRegistry;
 
 const SAFE: &str = "_";
 const SOLO: &str = ".";
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a sibling path that does not exist yet.
+///
+/// Staging names are generated instead of using a fixed suffix because the
+/// backup tree mirrors save paths: a save named `foo.partial` would otherwise
+/// collide with the staging file for `foo`.
+fn unique_sibling(target: &StrictPath, tag: &str) -> StrictPath {
+    loop {
+        let candidate = StrictPath::new(format!(
+            "{}.ludusavi-{tag}-{}-{}",
+            target.render(),
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+}
 
 macro_rules! some_or_continue {
     ($maybe:expr) => {
@@ -186,7 +208,11 @@ impl Backup {
             Self::Full(backup) => {
                 let mut failed = vec![];
                 for file in backup.files.keys() {
-                    if backup_info.failed_files.keys().any(|x| x.raw() == file) {
+                    if backup_info
+                        .failed_files
+                        .keys()
+                        .any(|x| x.render() == *file || x.raw() == *file)
+                    {
                         failed.push(file.to_string());
                     }
                 }
@@ -203,7 +229,11 @@ impl Backup {
             Self::Differential(backup) => {
                 let mut failed = vec![];
                 for file in backup.files.keys() {
-                    if backup_info.failed_files.keys().any(|x| x.raw() == file) {
+                    if backup_info
+                        .failed_files
+                        .keys()
+                        .any(|x| x.render() == *file || x.raw() == *file)
+                    {
                         failed.push(file.to_string());
                     }
                 }
@@ -1254,7 +1284,13 @@ impl GameLayout {
     fn execute_backup_as_simple(&mut self, backup: &Backup, scan: &ScanInfo) -> BackupInfo {
         let mut backup_info = BackupInfo::default();
 
+        // Stage every copy beside its target and only move them into place once
+        // all reads finished. If anything fails while a previous backup exists,
+        // the whole staging set is discarded, so the existing backup's bytes and
+        // mapping stay consistent instead of becoming a mix of old and new files
+        // (#666).
         let mut relevant_files = vec![];
+        let mut staged: Vec<(StrictPath, StrictPath, StrictPath)> = vec![];
         for (scan_key, file) in &scan.found_files {
             if !backup.includes_file(file.mapping_key(scan_key)) {
                 log::debug!("[{}] skipped: {}", self.mapping.name, scan_key.raw());
@@ -1274,30 +1310,105 @@ impl GameLayout {
                 relevant_files.push(target_file);
                 continue;
             }
-            if let Err(e) = scan_key.copy_to_path(&self.mapping.name, &target_file) {
-                backup_info
-                    .failed_files
-                    .insert(scan_key.clone(), BackupError::Raw(e.to_string()));
-                continue;
+            let partial_file = unique_sibling(&target_file, "partial");
+            match scan_key.copy_to_path(&self.mapping.name, &partial_file) {
+                Ok(()) => staged.push((partial_file, target_file, scan_key.clone())),
+                Err(e) => {
+                    let _ = partial_file.remove();
+                    backup_info
+                        .failed_files
+                        .insert(scan_key.clone(), BackupError::Raw(e.to_string()));
+                }
             }
-            log::info!("[{}] backed up: {:?} -> {:?}", self.mapping.name, scan_key, target_file);
-            relevant_files.push(target_file);
         }
 
+        #[cfg(target_os = "windows")]
+        let mut staged_registry: Option<(StrictPath, StrictPath)> = None;
         #[cfg(target_os = "windows")]
         {
             if backup.includes_registry() {
                 let target_registry_file = self.path.joined(backup.name()).joined(registry::Format::Reg.filename());
+                let partial_registry_file = unique_sibling(&target_registry_file, "partial");
                 let mut hives = registry::Hives::default();
                 if let Err(failed) = hives.back_up(&scan.game_name, &scan.found_registry_keys) {
                     backup_info.failed_registry.extend(failed);
                 }
-                hives.save(&target_registry_file);
-                relevant_files.push(target_registry_file);
+                if backup_info.failed_registry.is_empty() {
+                    match hives.save(&partial_registry_file) {
+                        Ok(()) => staged_registry = Some((partial_registry_file, target_registry_file)),
+                        Err(e) => {
+                            let _ = partial_registry_file.remove();
+                            for key in scan.found_registry_keys.keys() {
+                                backup_info
+                                    .failed_registry
+                                    .insert(key.clone(), BackupError::Raw(e.to_string()));
+                            }
+                        }
+                    }
+                } else {
+                    let _ = partial_registry_file.remove();
+                }
             }
         }
 
-        if backup.full() && backup.name() == SOLO {
+        let failed = !backup_info.failed_files.is_empty() || !backup_info.failed_registry.is_empty();
+        if failed && !self.mapping.backups.is_empty() {
+            for (partial_file, _, _) in staged {
+                let _ = partial_file.remove();
+            }
+            #[cfg(target_os = "windows")]
+            if let Some((partial_file, _)) = staged_registry.take() {
+                let _ = partial_file.remove();
+            }
+            log::error!(
+                "[{}] backup failed; keeping the previous backup untouched",
+                self.mapping.name
+            );
+            return backup_info;
+        }
+
+        for (partial_file, target_file, scan_key) in staged {
+            // Rename is atomic per entry: a failure leaves this target's
+            // previous copy in place, and the run is still reported as failed.
+            match partial_file.move_to(&target_file) {
+                Ok(()) => {
+                    log::info!("[{}] backed up: {:?} -> {:?}", self.mapping.name, scan_key, target_file);
+                    relevant_files.push(target_file);
+                }
+                Err(e) => {
+                    let _ = partial_file.remove();
+                    backup_info
+                        .failed_files
+                        .insert(scan_key, BackupError::Raw(e.to_string()));
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        if let Some((partial_registry_file, target_registry_file)) = staged_registry {
+            match partial_registry_file.move_to(&target_registry_file) {
+                Ok(()) => relevant_files.push(target_registry_file),
+                Err(e) => {
+                    let _ = partial_registry_file.remove();
+                    log::error!(
+                        "[{}] unable to commit registry backup: {:?} | {e}",
+                        self.mapping.name,
+                        target_registry_file
+                    );
+                    for key in scan.found_registry_keys.keys() {
+                        backup_info
+                            .failed_registry
+                            .insert(key.clone(), BackupError::Raw(e.to_string()));
+                    }
+                }
+            }
+        }
+
+        if backup.full()
+            && backup.name() == SOLO
+            && backup_info.failed_files.is_empty()
+            && backup_info.failed_registry.is_empty()
+        {
             self.remove_irrelevant_backup_files(backup.name(), &relevant_files);
             self.remove_empty_backup_subdirs(backup.name());
         }
@@ -1320,13 +1431,14 @@ impl GameLayout {
         };
 
         let archive_path = self.path.joined(backup.name());
-        let archive_file = match archive_path.create() {
+        let staging_path = unique_sibling(&archive_path, "partial");
+        let archive_file = match staging_path.create() {
             Ok(x) => x,
             Err(e) => {
                 log::error!(
                     "[{}] unable to create zip file: {:?} | {e}",
                     self.mapping.name,
-                    archive_path
+                    staging_path
                 );
                 fail_all(&mut backup_info, e.to_string());
                 return backup_info;
@@ -1450,6 +1562,21 @@ impl GameLayout {
 
         if let Err(e) = zip.finish() {
             fail_all(&mut backup_info, e.to_string());
+        }
+
+        let failed = !backup_info.failed_files.is_empty() || !backup_info.failed_registry.is_empty();
+        if failed && !self.mapping.backups.is_empty() {
+            let _ = staging_path.remove();
+            log::error!(
+                "[{}] backup failed; keeping the previous backup untouched",
+                self.mapping.name
+            );
+            return backup_info;
+        }
+
+        if let Err(e) = staging_path.move_to(&archive_path) {
+            fail_all(&mut backup_info, e.to_string());
+            let _ = staging_path.remove();
         }
 
         backup_info
@@ -1675,9 +1802,18 @@ impl GameLayout {
                 );
                 let backup_info = self.execute_backup(&backup, scan, format);
                 backup.prune_failures(&backup_info);
-                if backup.needed() {
+                let failed = !backup_info.failed_files.is_empty() || !backup_info.failed_registry.is_empty();
+                // A failed backup is missing the files it could not read, so it must
+                // not replace the previous backup: that one may hold the last good
+                // copy. The formats leave the previous backup untouched on failure;
+                // only the mapping is skipped here. The very first backup is still
+                // recorded, so an install with nothing to lose keeps what was readable.
+                let keep_previous = failed && !self.mapping.backups.is_empty();
+                if !keep_previous && backup.needed() {
                     self.insert_backup(backup.clone());
-                    self.forget_excess_backups(retention);
+                    if !failed {
+                        self.forget_excess_backups(retention);
+                    }
                     self.save();
                 }
                 self.prune_irrelevant_parents();
@@ -4351,6 +4487,327 @@ children: []
             let full = FullBackup::default();
             let yaml = serde_yaml::to_string(&full).unwrap();
             assert!(!yaml.contains("semantics"), "default semantics should be skipped");
+        }
+    }
+
+    mod failing_backup {
+        use pretty_assertions::assert_eq;
+        use velcro::hash_map;
+
+        use super::*;
+
+        fn source(dir: &std::path::Path, name: &str) -> StrictPath {
+            StrictPath::new(dir.join(name).display().to_string())
+        }
+
+        fn save_files(dir: &std::path::Path) -> (StrictPath, StrictPath) {
+            let saves = dir.join("saves");
+            std::fs::create_dir_all(&saves).unwrap();
+            std::fs::write(saves.join("good.sav"), b"good").unwrap();
+            std::fs::write(saves.join("bad.sav"), b"bad").unwrap();
+            (source(&saves, "good.sav"), source(&saves, "bad.sav"))
+        }
+
+        /// A directory cannot be copied as a file, so reading this save fails the
+        /// way an unreadable file does.
+        fn make_bad_unreadable(dir: &std::path::Path) {
+            let saves = dir.join("saves");
+            std::fs::remove_file(saves.join("bad.sav")).unwrap();
+            std::fs::create_dir_all(saves.join("bad.sav")).unwrap();
+        }
+
+        fn scan(good: &StrictPath, bad: &StrictPath) -> ScanInfo {
+            ScanInfo {
+                game_name: "game".to_string(),
+                found_files: hash_map! {
+                    good.clone(): ScannedFile::with_change(4, "good", ScanChange::New),
+                    bad.clone(): ScannedFile::with_change(4, "bad", ScanChange::New),
+                },
+                ..Default::default()
+            }
+        }
+
+        fn scan_with_good_content(good: &StrictPath, bad: &StrictPath, content: &str) -> ScanInfo {
+            ScanInfo {
+                game_name: "game".to_string(),
+                found_files: hash_map! {
+                    good.clone(): ScannedFile::with_change(content.len() as u64, content, ScanChange::Different),
+                    bad.clone(): ScannedFile::with_change(3, "bad", ScanChange::New),
+                },
+                ..Default::default()
+            }
+        }
+
+        fn scan_three(good: &StrictPath, bad: &StrictPath, third: &StrictPath) -> ScanInfo {
+            ScanInfo {
+                game_name: "game".to_string(),
+                found_files: hash_map! {
+                    good.clone(): ScannedFile::with_change(4, "good", ScanChange::New),
+                    bad.clone(): ScannedFile::with_change(4, "bad", ScanChange::New),
+                    third.clone(): ScannedFile::with_change(4, "keep", ScanChange::New),
+                },
+                ..Default::default()
+            }
+        }
+
+        fn when(offset: i64) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+                + chrono::Duration::seconds(offset)
+        }
+
+        fn game_layout(dir: &std::path::Path) -> GameLayout {
+            GameLayout {
+                path: StrictPath::new(dir.join("backups/game").display().to_string()),
+                mapping: IndividualMapping::new("game".to_string()),
+            }
+        }
+
+        fn partial_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let mut found = vec![];
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.to_string_lossy().contains(".ludusavi-") {
+                        found.push(path);
+                    }
+                }
+            }
+            found
+        }
+
+        #[test]
+        fn keeps_the_previous_copy_and_mapping_when_a_file_cannot_be_read() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+
+            let mut layout = game_layout(tmp.path());
+            let formats = BackupFormats::default();
+            let retention = Retention::new(1, 0);
+            layout
+                .back_up(&scan(&good, &bad), &when(0), &formats, retention, false)
+                .unwrap();
+            assert_eq!(1, layout.mapping.backups.len());
+
+            let base = layout.path.clone();
+            let target = layout.mapping.game_file(&base, &bad, SOLO);
+            assert_eq!(b"bad", std::fs::read(target.interpret().unwrap()).unwrap().as_slice());
+
+            make_bad_unreadable(tmp.path());
+            let info = layout
+                .back_up(&scan(&good, &bad), &when(1), &formats, retention, false)
+                .unwrap();
+
+            assert_eq!(1, info.failed_files.len());
+            assert!(partial_files(tmp.path()).is_empty(), "staged files were left behind");
+            assert_eq!(
+                1,
+                layout.mapping.backups.len(),
+                "the failed backup replaced the previous one"
+            );
+            assert_eq!(
+                b"bad",
+                std::fs::read(target.interpret().unwrap()).unwrap().as_slice(),
+                "the previous copy was overwritten by the failed backup"
+            );
+            let reloaded = IndividualMapping::load(&GameLayout::mapping_file(&layout.path)).unwrap();
+            assert_eq!(
+                1,
+                reloaded.backups.len(),
+                "the failed backup was persisted in mapping.yaml"
+            );
+
+            // Once the file can be read again, the backup replaces the old copy
+            // and applies retention as usual.
+            std::fs::remove_dir_all(tmp.path().join("saves/bad.sav")).unwrap();
+            std::fs::write(tmp.path().join("saves/bad.sav"), b"bad2").unwrap();
+            layout
+                .back_up(&scan(&good, &bad), &when(2), &formats, retention, false)
+                .unwrap();
+            assert_eq!(1, layout.mapping.backups.len());
+            assert!(
+                layout.mapping.backups[0]
+                    .files
+                    .keys()
+                    .any(|file| file.contains("bad.sav")),
+                "the recovered file was not recorded in the mapping"
+            );
+            assert_eq!(
+                b"bad2",
+                std::fs::read(target.interpret().unwrap()).unwrap().as_slice(),
+                "the recovered file was not copied over the previous one"
+            );
+        }
+
+        #[test]
+        fn keeps_the_previous_bytes_of_other_files_when_a_copy_fails() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+
+            let mut layout = game_layout(tmp.path());
+            let formats = BackupFormats::default();
+            let retention = Retention::new(1, 0);
+            layout
+                .back_up(&scan(&good, &bad), &when(0), &formats, retention, false)
+                .unwrap();
+
+            let base = layout.path.clone();
+            let good_target = layout.mapping.game_file(&base, &good, SOLO);
+            assert_eq!(
+                b"good",
+                std::fs::read(good_target.interpret().unwrap()).unwrap().as_slice()
+            );
+
+            std::fs::write(tmp.path().join("saves/good.sav"), b"good2").unwrap();
+            make_bad_unreadable(tmp.path());
+            let info = layout
+                .back_up(
+                    &scan_with_good_content(&good, &bad, "good2"),
+                    &when(1),
+                    &formats,
+                    retention,
+                    false,
+                )
+                .unwrap();
+
+            assert_eq!(1, info.failed_files.len());
+            assert_eq!(
+                b"good",
+                std::fs::read(good_target.interpret().unwrap()).unwrap().as_slice(),
+                "a changed file was committed even though another file failed"
+            );
+            assert!(partial_files(tmp.path()).is_empty(), "staged files were left behind");
+        }
+
+        #[test]
+        fn keeps_a_save_named_like_the_staging_suffix() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+            let saves = tmp.path().join("saves");
+            std::fs::write(saves.join("bad.sav.partial"), b"keep").unwrap();
+            let third = source(&saves, "bad.sav.partial");
+
+            let mut layout = game_layout(tmp.path());
+            let formats = BackupFormats::default();
+            let retention = Retention::new(1, 0);
+            layout
+                .back_up(&scan_three(&good, &bad, &third), &when(0), &formats, retention, false)
+                .unwrap();
+
+            let base = layout.path.clone();
+            let third_target = layout.mapping.game_file(&base, &third, SOLO);
+            assert_eq!(
+                b"keep",
+                std::fs::read(third_target.interpret().unwrap()).unwrap().as_slice()
+            );
+
+            make_bad_unreadable(tmp.path());
+            let info = layout
+                .back_up(&scan_three(&good, &bad, &third), &when(1), &formats, retention, false)
+                .unwrap();
+
+            assert_eq!(1, info.failed_files.len());
+            assert_eq!(
+                b"keep",
+                std::fs::read(third_target.interpret().unwrap()).unwrap().as_slice(),
+                "staging collided with a real save path"
+            );
+            assert!(partial_files(tmp.path()).is_empty(), "staged files were left behind");
+        }
+
+        #[test]
+        fn keeps_the_previous_zip_and_mapping_when_a_file_cannot_be_read() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+
+            let mut layout = game_layout(tmp.path());
+            let formats = BackupFormats {
+                chosen: BackupFormat::Zip,
+                ..Default::default()
+            };
+            let retention = Retention::new(1, 0);
+            let first = layout
+                .back_up(&scan(&good, &bad), &when(0), &formats, retention, false)
+                .unwrap();
+            assert!(first.failed_files.is_empty());
+            let previous_zip = layout.path.joined(&layout.mapping.backups[0].name);
+            assert!(previous_zip.exists());
+            let previous_zip_bytes = std::fs::read(previous_zip.interpret().unwrap()).unwrap();
+
+            make_bad_unreadable(tmp.path());
+            let second = layout
+                .back_up(&scan(&good, &bad), &when(1), &formats, retention, false)
+                .unwrap();
+
+            assert_eq!(1, second.failed_files.len());
+            assert!(partial_files(tmp.path()).is_empty(), "staged zip was left behind");
+            assert_eq!(
+                1,
+                layout.mapping.backups.len(),
+                "the failed backup replaced the previous zip"
+            );
+            assert!(previous_zip.exists(), "the previous zip was deleted");
+            assert_eq!(
+                previous_zip_bytes,
+                std::fs::read(previous_zip.interpret().unwrap()).unwrap(),
+                "the previous zip was modified"
+            );
+            let reloaded = IndividualMapping::load(&GameLayout::mapping_file(&layout.path)).unwrap();
+            assert_eq!(
+                1,
+                reloaded.backups.len(),
+                "the failed backup was persisted in mapping.yaml"
+            );
+        }
+
+        #[test]
+        fn records_the_first_backup_even_when_a_file_cannot_be_read() {
+            let tmp = tempfile::tempdir().unwrap();
+            let saves = tmp.path().join("saves");
+            std::fs::create_dir_all(&saves).unwrap();
+            std::fs::write(saves.join("good.sav"), b"good").unwrap();
+            std::fs::create_dir_all(saves.join("bad.sav")).unwrap();
+            let good = source(&saves, "good.sav");
+            let bad = source(&saves, "bad.sav");
+
+            let mut layout = game_layout(tmp.path());
+            let info = layout
+                .back_up(
+                    &scan(&good, &bad),
+                    &when(0),
+                    &BackupFormats::default(),
+                    Retention::new(1, 0),
+                    false,
+                )
+                .unwrap();
+
+            assert_eq!(1, info.failed_files.len());
+            assert!(partial_files(tmp.path()).is_empty(), "staged files were left behind");
+            assert_eq!(
+                1,
+                layout.mapping.backups.len(),
+                "the first backup's readable files were not recorded"
+            );
+            let base = layout.path.clone();
+            let good_target = layout.mapping.game_file(&base, &good, SOLO);
+            assert_eq!(
+                b"good",
+                std::fs::read(good_target.interpret().unwrap()).unwrap().as_slice(),
+                "the readable file was not copied"
+            );
+            let reloaded = IndividualMapping::load(&GameLayout::mapping_file(&layout.path)).unwrap();
+            assert!(
+                reloaded.backups[0].files.keys().any(|file| file.contains("good.sav")),
+                "the readable file was not persisted in mapping.yaml"
+            );
+            assert!(
+                !reloaded.backups[0].files.keys().any(|file| file.contains("bad.sav")),
+                "the unreadable file must not be recorded in mapping.yaml"
+            );
         }
     }
 }
