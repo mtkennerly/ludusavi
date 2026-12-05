@@ -271,7 +271,9 @@ impl CustomGames {
                     .padding([0, 20])
                     .spacing(20)
                     .align_y(Alignment::Center)
-                    .push(button::add_game())
+                    .push(button::add_game(Some(
+                        config::Event::CustomGame(crate::prelude::EditAction::Add).into(),
+                    )))
                     .push(button::toggle_all_custom_games(
                         self.all_visible_game_selected(config),
                         self.is_filtered(),
@@ -321,6 +323,7 @@ pub fn other<'a>(
     operation: &Operation,
     histories: &'a TextHistories,
     modifiers: &keyboard::Modifiers,
+    #[cfg(windows)] automatic_backup: Element<'a>,
 ) -> Element<'a> {
     let is_rclone_valid = config.apps.rclone.is_valid();
     let is_cloud_configured = config.cloud.remote.is_some();
@@ -733,6 +736,8 @@ pub fn other<'a>(
                         .push(text(TRANSLATOR.redirects_label()))
                         .push(editor::redirect(config, histories, modifiers).padding(padding::top(10))),
                 );
+            #[cfg(windows)]
+            let content = content.push(automatic_backup);
             ScrollSubject::Other.into_widget(content)
         });
 

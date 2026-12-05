@@ -137,9 +137,24 @@ definitions:
           path: "C:/opt/rclone.exe"
         allOf:
           - $ref: "#/definitions/App"
+  AutomaticBackup:
+    type: object
+    properties:
+      enabled:
+        default: false
+        type: boolean
+      games:
+        default: {}
+        type: object
+        additionalProperties:
+          type: array
+          items:
+            $ref: "#/definitions/FilePath"
   BackupConfig:
     type: object
     properties:
+      automatic:
+        $ref: "#/definitions/AutomaticBackup"
       filter:
         default:
           cloud:

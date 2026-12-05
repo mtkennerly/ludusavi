@@ -5,6 +5,9 @@ use std::{
 
 use iced::{Alignment, Length, Subscription, Task, keyboard, widget::scrollable};
 
+#[cfg(windows)]
+use super::automatic_backup::{self, Event as AutomaticBackupEvent};
+
 use crate::{
     cloud::{Rclone, Remote, rclone_monitor},
     gui::{
@@ -116,9 +119,171 @@ pub struct App {
     pending_save: HashMap<SaveKind, Instant>,
     modifiers: keyboard::Modifiers,
     jump_to_game_after_scan: Option<String>,
+    #[cfg(windows)]
+    automatic_backup: automatic_backup::Monitor,
+    #[cfg(windows)]
+    expanded_automatic_backup_games: HashSet<String>,
+    #[cfg(windows)]
+    adding_automatic_backup_game: bool,
+    #[cfg(windows)]
+    picking_automatic_backup_executable: Option<String>,
 }
 
 impl App {
+    #[cfg(windows)]
+    fn handle_automatic_backup(&mut self, event: AutomaticBackupEvent) -> Task<Message> {
+        let config = &mut self.config.backup.automatic;
+        match event {
+            AutomaticBackupEvent::Tick => {
+                if !config.enabled || config.games.is_empty() || self.automatic_backup.scanning || self.exiting {
+                    return Task::none();
+                }
+                self.automatic_backup.scanning = true;
+                let revision = self.automatic_backup.revision;
+                let games = config.games.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || automatic_backup::running_games(&games))
+                            .await
+                            .unwrap_or_else(|error| {
+                                log::warn!("Unable to check for running games: {error}");
+                                None
+                            })
+                    },
+                    move |running| Message::AutomaticBackup(AutomaticBackupEvent::Scanned { revision, running }),
+                );
+            }
+            AutomaticBackupEvent::Scanned { revision, running } => {
+                self.automatic_backup.scanning = false;
+                if revision != self.automatic_backup.revision || !config.enabled || self.exiting {
+                    return Task::none();
+                }
+                let Some(running) = running else {
+                    return Task::none();
+                };
+                let now = Instant::now();
+                self.automatic_backup.observe(running, now);
+                if !self.operation.idle() || !self.modals.is_empty() {
+                    return Task::none();
+                }
+                let game = self
+                    .automatic_backup
+                    .ready(now)
+                    .find(|game| !self.pending_save.contains_key(&SaveKind::Backup((*game).clone())))
+                    .cloned();
+                let Some(game) = game else {
+                    return Task::none();
+                };
+                self.automatic_backup.consume(&game);
+                if !self.config.is_game_enabled_for_backup(&game) {
+                    return Task::none();
+                }
+                self.invalidate_restore_entry(&game);
+                log::info!("Starting automatic backup: {game}");
+                return self.update(Message::GameAction {
+                    game,
+                    action: GameAction::Backup { confirm: false },
+                });
+            }
+            AutomaticBackupEvent::Enable(enabled) => {
+                config.enabled = enabled;
+                self.automatic_backup.reset(None);
+            }
+            AutomaticBackupEvent::SetAddingGame(adding) => {
+                self.adding_automatic_backup_game = adding;
+                return Task::none();
+            }
+            AutomaticBackupEvent::ToggleGame(game) => {
+                if !self.expanded_automatic_backup_games.remove(&game) {
+                    self.expanded_automatic_backup_games.insert(game);
+                }
+                return Task::none();
+            }
+            AutomaticBackupEvent::RemoveGame(game) => {
+                config.games.remove(&game);
+                self.expanded_automatic_backup_games.remove(&game);
+                self.automatic_backup.reset(Some(&game));
+            }
+            AutomaticBackupEvent::Browse(game) => {
+                let new_game = !config.games.contains_key(&game);
+                if self.picking_automatic_backup_executable.is_some()
+                    || (new_game && !self.adding_automatic_backup_game)
+                {
+                    return Task::none();
+                }
+                self.picking_automatic_backup_executable = Some(game.clone());
+                return Task::future(async move {
+                    let file = rfd::AsyncFileDialog::new()
+                        .set_title(&game)
+                        .add_filter("exe", &["exe"])
+                        .pick_file()
+                        .await;
+                    Message::AutomaticBackup(AutomaticBackupEvent::ExecutablePicked {
+                        path: file.map(|file| file.path().to_path_buf()),
+                        new_game,
+                    })
+                });
+            }
+            AutomaticBackupEvent::ExecutablePicked { path, new_game } => {
+                let (Some(game), Some(path)) = (self.picking_automatic_backup_executable.take(), path) else {
+                    return Task::none();
+                };
+                if !new_game && !config.games.contains_key(&game) {
+                    return Task::none();
+                }
+                let key = automatic_backup::path_key(&path);
+                if new_game {
+                    self.adding_automatic_backup_game = false;
+                }
+                let executables = config.games.entry(game.clone()).or_default();
+                if !executables
+                    .iter()
+                    .any(|exe| automatic_backup::path_key(exe.raw().as_ref()) == key)
+                {
+                    executables.push(StrictPath::from(path));
+                    self.automatic_backup.reset(Some(&game));
+                }
+                self.expanded_automatic_backup_games.insert(game);
+            }
+            AutomaticBackupEvent::RemoveExecutable(game, executable) => {
+                if let Some(executables) = config.games.get_mut(&game) {
+                    executables.retain(|path| *path != executable);
+                    if executables.is_empty() {
+                        config.games.remove(&game);
+                        self.expanded_automatic_backup_games.remove(&game);
+                    }
+                    self.automatic_backup.reset(Some(&game));
+                }
+            }
+        }
+        self.config.save();
+        Task::none()
+    }
+
+    #[cfg(windows)]
+    fn invalidate_restore_entry(&mut self, game: &str) {
+        use crate::{gui::game_list::GameListEntry, scan::ScanInfo};
+
+        let log = &mut self.restore_screen.log;
+        if let Some(index) = log.find_game(game) {
+            log.entries[index] = GameListEntry {
+                scan_info: ScanInfo {
+                    game_name: game.to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            log.collapse_game(game);
+            let duplicates = self.restore_screen.duplicate_detector.remove_game(game);
+            for entry in &mut log.entries {
+                if duplicates.contains(&entry.scan_info.game_name) {
+                    entry.refresh_tree(&self.restore_screen.duplicate_detector, &self.config, ScanKind::Restore);
+                }
+            }
+            self.backups_to_restore.remove(game);
+        }
+    }
+
     fn go_idle(&mut self) {
         if self.exiting {
             self.save();
@@ -1513,6 +1678,8 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Ignore => Task::none(),
+            #[cfg(windows)]
+            Message::AutomaticBackup(event) => self.handle_automatic_backup(event),
             Message::CloseModal => self.close_modal(),
             Message::Exit { user } => {
                 if self.operation.idle() || (user && self.exiting) {
@@ -3032,6 +3199,14 @@ impl App {
             subscriptions.push(iced::time::every(Duration::from_millis(200)).map(|_| Message::Save));
         }
 
+        #[cfg(windows)]
+        if self.config.backup.automatic.enabled && !self.config.backup.automatic.games.is_empty() {
+            subscriptions.push(
+                iced::time::every(automatic_backup::POLL_INTERVAL)
+                    .map(|_| Message::AutomaticBackup(AutomaticBackupEvent::Tick)),
+            );
+        }
+
         if self.flags.update_manifest {
             subscriptions.push(
                 iced::time::every(Duration::from_secs(60 * 60 * 24)).map(|_| Message::UpdateManifest { force: false }),
@@ -3090,6 +3265,27 @@ impl App {
                     &self.operation,
                     &self.text_histories,
                     &self.modifiers,
+                    #[cfg(windows)]
+                    crate::gui::editor::automatic_backup(
+                        &self.config.backup.automatic,
+                        self.backup_screen
+                            .log
+                            .entries
+                            .iter()
+                            .map(|entry| entry.scan_info.game_name.clone())
+                            .chain(
+                                self.config
+                                    .custom_games
+                                    .iter()
+                                    .filter(|game| !game.ignore)
+                                    .map(|game| game.name.clone()),
+                            )
+                            .filter(|game| !game.trim().is_empty())
+                            .collect(),
+                        &self.expanded_automatic_backup_games,
+                        self.adding_automatic_backup_game,
+                        self.picking_automatic_backup_executable.as_ref(),
+                    ),
                 ),
             })
             .push(self.timed_notification.as_ref().map(|x| x.view()))
@@ -3119,6 +3315,101 @@ mod tests {
         gui::game_list::GameListEntry,
         scan::{Duplication, ScanChange, ScanInfo, ScannedFile},
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn automatic_backup_can_expand_two_games_and_cancel_adding_another() {
+        let mut app = App::default();
+        let games = &mut app.config.backup.automatic.games;
+        games.insert("First".into(), vec![StrictPath::new("C:/First.exe")]);
+        games.insert("Second".into(), vec![StrictPath::new("C:/Second.exe")]);
+        let config = app.config.backup.automatic.clone();
+
+        for game in ["First", "Second"] {
+            let _ = app.handle_automatic_backup(AutomaticBackupEvent::ToggleGame(game.into()));
+        }
+        assert_eq!(app.expanded_automatic_backup_games.len(), 2);
+        let _ = app.handle_automatic_backup(AutomaticBackupEvent::SetAddingGame(true));
+        let _ = app.handle_automatic_backup(AutomaticBackupEvent::Browse("Third".into()));
+        assert_eq!(app.picking_automatic_backup_executable.as_deref(), Some("Third"));
+        let _ = app.handle_automatic_backup(AutomaticBackupEvent::ExecutablePicked {
+            path: None,
+            new_game: true,
+        });
+        assert!(app.picking_automatic_backup_executable.is_none());
+        assert!(app.adding_automatic_backup_game);
+        let _ = app.handle_automatic_backup(AutomaticBackupEvent::SetAddingGame(false));
+        let _ = app.handle_automatic_backup(AutomaticBackupEvent::ToggleGame("First".into()));
+
+        assert!(!app.adding_automatic_backup_game);
+        assert_eq!(app.expanded_automatic_backup_games, HashSet::from(["Second".into()]));
+        assert_eq!(app.config.backup.automatic, config);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn automatic_backup_waits_for_operations_and_metadata_edits() {
+        use crate::scan::layout::{Backup, FullBackup, GameLayout, IndividualMapping};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let game = "Example".to_string();
+        let game_path = StrictPath::from(temporary.path().join("backups").join(&game));
+        let backup = FullBackup {
+            name: "backup-1".into(),
+            ..Default::default()
+        };
+        IndividualMapping {
+            name: game.clone(),
+            backups: [backup.clone()].into(),
+            ..Default::default()
+        }
+        .save(&game_path.joined("mapping.yaml"));
+
+        let mut app = App::default();
+        app.config.backup.path = StrictPath::from(temporary.path().join("backups"));
+        app.config.backup.automatic.enabled = true;
+        app.config.cloud.synchronize = false;
+        app.restore_screen.log.entries.push(GameListEntry {
+            scan_info: ScanInfo {
+                game_name: game.clone(),
+                backup: Some(Backup::Full(backup)),
+                ..Default::default()
+            },
+            game_layout: Some(GameLayout::load(game_path.clone()).unwrap()),
+            scanned: true,
+            ..Default::default()
+        });
+
+        let past = Instant::now() - Duration::from_secs(10);
+        app.automatic_backup.observe([game.clone()].into(), past);
+        app.automatic_backup.observe(Default::default(), past);
+        let scanned = Message::AutomaticBackup(AutomaticBackupEvent::Scanned {
+            revision: 0,
+            running: Some(Default::default()),
+        });
+
+        app.operation = Operation::new_backup(Finality::Preview, None);
+        let _ = app.update(scanned.clone());
+        assert!(app.operation.preview());
+        assert!(app.restore_screen.log.entries[0].scanned);
+
+        app.go_idle();
+        assert!(app.restore_screen.log.toggle_locked(&game));
+        app.save_backup(&game);
+        let _ = app.update(scanned.clone());
+        assert!(app.operation.idle());
+        assert!(app.restore_screen.log.entries[0].scanned);
+
+        *app.pending_save.get_mut(&SaveKind::Backup(game.clone())).unwrap() = past;
+        app.save();
+        let saved = GameLayout::load(game_path).unwrap();
+        assert!(saved.restorable_backups_flattened()[0].locked());
+        let _ = app.update(scanned);
+        assert!(app.operation.games().is_some_and(|games| games.contains(&game)));
+        let entry = &app.restore_screen.log.entries[0];
+        assert!(!entry.scanned);
+        assert!(entry.scan_info.backup.is_none());
+    }
 
     #[test]
     fn clearing_duplicates_filter_restores_visible_games_after_disabling_all_matches() {

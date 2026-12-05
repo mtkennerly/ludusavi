@@ -133,6 +133,8 @@ pub enum Message {
     },
     ManifestUpdated(Vec<Result<Option<ManifestUpdate>, Error>>),
     Backup(BackupPhase),
+    #[cfg(windows)]
+    AutomaticBackup(super::automatic_backup::Event),
     Restore(RestorePhase),
     ValidateBackups(ValidatePhase),
     CancelOperation,
