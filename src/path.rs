@@ -871,6 +871,12 @@ impl StrictPath {
             .map(|x| x.to_string_lossy().to_string())
     }
 
+    /// Return the final path component lexically, without accessing the filesystem
+    /// or requiring the path to match the host OS format.
+    pub fn leaf_lexical(&self) -> Option<String> {
+        self.analyze().parts.pop()
+    }
+
     pub fn is_absolute(&self) -> bool {
         use typed_path::{
             Utf8TypedComponent as Component, Utf8TypedPath as TypedPath, Utf8UnixComponent as UComponent,
@@ -1923,6 +1929,24 @@ mod tests {
                 Some(StrictPath::new("C:/foo".to_string())),
                 StrictPath::new("C:/foo/bar".to_string()).parent()
             );
+        }
+
+        #[test]
+        fn leaf_lexical_returns_final_component_cross_platform() {
+            assert_eq!(Some(s("pfx")), StrictPath::new("/home/deck/prefix/pfx").leaf_lexical());
+            assert_eq!(Some(s("pfx")), StrictPath::new("/home/deck/prefix/pfx/").leaf_lexical());
+            assert_eq!(
+                Some(s("pfx")),
+                StrictPath::new("/home/deck/prefix/other/../pfx").leaf_lexical()
+            );
+            assert_eq!(
+                Some(s("save.dat")),
+                StrictPath::new(r"C:\Users\Alice\save.dat").leaf_lexical()
+            );
+            assert_eq!(None, StrictPath::new("/").leaf_lexical());
+            assert_eq!(None, StrictPath::new("C:").leaf_lexical());
+            assert_eq!(None, StrictPath::new("C:/").leaf_lexical());
+            assert_eq!(None, StrictPath::new("").leaf_lexical());
         }
 
         #[test]

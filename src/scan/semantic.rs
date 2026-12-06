@@ -138,6 +138,51 @@ impl PrefixCandidates {
     }
 }
 
+/// Return the most specific recorded Wine prefix containing `stored_path`
+/// along with the remaining tail component count, if any.
+fn matching_wine_prefix<'a>(stored_path: &StrictPath, semantics: &'a BackupSemantics) -> Option<(&'a str, usize)> {
+    semantics
+        .directories
+        .iter()
+        .filter_map(|(dir, semantics)| {
+            if semantics.kind != SemanticDirKind::Wine {
+                return None;
+            }
+            let tail = stored_path.case_insensitive_tail_for(&StrictPath::new(dir.clone()))?;
+            Some((dir.as_str(), tail.len()))
+        })
+        .min_by_key(|(_, tail_len)| *tail_len)
+}
+
+/// Whether `stored_path` belongs to a Proton `pfx` (or nested Wine) prefix rather than
+/// a plain parent Wine prefix, used to break ties when two backed-up files collide on restore.
+pub fn is_proton_prefix_path(stored_path: &StrictPath, semantics: &[&BackupSemantics]) -> bool {
+    let best_match = semantics
+        .iter()
+        .filter_map(|sem| matching_wine_prefix(stored_path, sem).map(|(prefix, tail_len)| (prefix, tail_len, *sem)))
+        .min_by_key(|(_, tail_len, _)| *tail_len);
+
+    if let Some((prefix, _, sem)) = best_match {
+        let prefix_sp = StrictPath::new(prefix);
+        if prefix_sp
+            .leaf_lexical()
+            .is_some_and(|leaf| leaf.eq_ignore_ascii_case("pfx"))
+        {
+            return true;
+        }
+        return sem.directories.iter().any(|(other, other_sem)| {
+            other_sem.kind == SemanticDirKind::Wine
+                && other.as_str() != prefix
+                && prefix_sp
+                    .case_insensitive_tail_for(&StrictPath::new(other.clone()))
+                    .is_some()
+        });
+    }
+
+    // Fallback for backups without recorded semantics (e.g., older backups or user redirects).
+    stored_path.render().to_ascii_lowercase().contains("/pfx/drive_c/")
+}
+
 /// Generate a redirect for restoring a file from a backup with Wine semantics.
 ///
 /// Linux/Wine backup → Windows restore: convert Wine path to Windows known-folder path.
@@ -149,24 +194,12 @@ pub fn generate_restore_redirect(
 ) -> Option<StrictPath> {
     let stored_raw = stored_path.raw();
 
-    // Prefer the most specific prefix, since one may be nested in another (e.g., `<prefix>/pfx`).
-    let wine_match = semantics
-        .directories
-        .iter()
-        .filter(|(dir, semantics)| {
-            semantics.kind == SemanticDirKind::Wine
-                && stored_path
-                    .case_insensitive_tail_for(&StrictPath::new((*dir).clone()))
-                    .is_some()
-        })
-        .max_by_key(|(dir, _)| dir.len());
-
-    if let Some((prefix_path, _)) = wine_match {
+    if let Some((prefix_path, _)) = matching_wine_prefix(stored_path, semantics) {
         // Linux/Wine backup → Windows restore: preferred_prefix is None, known_folders is Some.
         if let Some(kf) = &context.known_folders
             && context.preferred_prefix.is_none()
         {
-            let prefix_sp = StrictPath::new(prefix_path.clone());
+            let prefix_sp = StrictPath::new(prefix_path);
             let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path);
             let semantic = convert::wine_physical_to_semantic(stored_path, &prefix_sp, wine_user.as_deref())?;
             return materialize_to_windows(&semantic, kf);
@@ -175,7 +208,7 @@ pub fn generate_restore_redirect(
         // Wine backup → Wine restore (same or different prefix):
         // Use semantic conversion to handle username changes correctly.
         if let Some(prefix) = &context.preferred_prefix {
-            let prefix_sp = StrictPath::new(prefix_path.clone());
+            let prefix_sp = StrictPath::new(prefix_path);
             let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path);
             // If the original prefix still exists, stay in it unless the user
             // explicitly configured a different prefix for this game.
@@ -562,5 +595,50 @@ mod tests {
                 &wine,
             )
         );
+    }
+
+    #[test]
+    fn is_proton_prefix_path_prefers_pfx_and_nested_wine_prefixes() {
+        let semantics = BackupSemantics {
+            directories: [
+                (
+                    "/home/deck/prefix".to_string(),
+                    crate::scan::layout::DirectorySemantics {
+                        kind: SemanticDirKind::Wine,
+                    },
+                ),
+                (
+                    "/home/deck/prefix/pfx".to_string(),
+                    crate::scan::layout::DirectorySemantics {
+                        kind: SemanticDirKind::Wine,
+                    },
+                ),
+            ]
+            .into(),
+        };
+
+        assert!(!is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/drive_c/users/deck/save.dat"),
+            &[&semantics],
+        ));
+        assert!(is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/pfx/drive_c/users/steamuser/save.dat"),
+            &[&semantics],
+        ));
+        assert!(is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/pfx/drive_d/game/save.dat"),
+            &[&semantics],
+        ));
+
+        // Fallback when no Wine semantics are recorded.
+        let empty = BackupSemantics::default();
+        assert!(is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/pfx/drive_c/users/steamuser/save.dat"),
+            &[&empty],
+        ));
+        assert!(!is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/drive_c/users/deck/save.dat"),
+            &[&empty],
+        ));
     }
 }

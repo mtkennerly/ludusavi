@@ -565,7 +565,7 @@ pub struct GameLayout {
 /// When several backed up files would be restored to the same place,
 /// keep only one of them, preferring files that were not redirected
 /// and then files from a Proton prefix (`pfx`).
-fn drop_restore_collisions(files: &mut HashMap<StrictPath, ScannedFile>) {
+fn drop_restore_collisions(files: &mut HashMap<StrictPath, ScannedFile>, semantics: &[&BackupSemantics]) {
     let mut by_target = HashMap::<String, Vec<StrictPath>>::new();
     for (scan_key, file) in files.iter() {
         by_target
@@ -580,11 +580,11 @@ fn drop_restore_collisions(files: &mut HashMap<StrictPath, ScannedFile>) {
         }
         scan_keys.sort_by_key(|scan_key| {
             let file = &files[scan_key];
-            let rendered = file.original_path(scan_key).render();
+            let original = file.original_path(scan_key);
             (
                 file.redirected.is_some(),
-                !rendered.to_ascii_lowercase().contains("/pfx/drive_c/"),
-                rendered,
+                !semantic::is_proton_prefix_path(original, semantics),
+                original.render(),
             )
         });
         let winner = files[&scan_keys[0]].original_path(&scan_keys[0]).clone();
@@ -746,10 +746,12 @@ impl GameLayout {
         wine_redirect: Option<&semantic::Wine>,
     ) -> HashMap<StrictPath, ScannedFile> {
         let mut files = HashMap::new();
+        let mut semantics = vec![];
 
         match self.find_by_id(id) {
             None => {}
             Some((full, None)) => {
+                semantics.push(&full.semantics);
                 files.extend(self.restorable_files_from_full_backup(
                     full,
                     scan_kind,
@@ -760,6 +762,8 @@ impl GameLayout {
                 ));
             }
             Some((full, Some(diff))) => {
+                semantics.push(&diff.semantics);
+                semantics.push(&full.semantics);
                 let diff_files = self.restorable_files_from_diff_backup(
                     diff,
                     scan_kind,
@@ -791,7 +795,7 @@ impl GameLayout {
         }
 
         if scan_kind.is_restore() {
-            drop_restore_collisions(&mut files);
+            drop_restore_collisions(&mut files, &semantics);
         }
 
         files
