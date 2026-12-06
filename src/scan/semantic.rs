@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use crate::{
     api::{Config, StrictPath},
-    resource::{config::Root, manifest::Manifest},
+    resource::{
+        config::{Integration, Root},
+        manifest::Manifest,
+    },
     scan::{
         Launchers, SteamShortcuts, TitleFinder, detected_game_prefixes,
         layout::{BackupSemantics, SemanticDirKind},
@@ -55,17 +58,23 @@ impl Wine {
             return None;
         }
 
-        // Find the first valid wine_prefix from a matching custom game,
-        // or else from the locally detected prefixes.
+        // Find the first valid wine_prefix from matching enabled custom games
+        // or else from locally detected prefixes.
         let configured_prefix = config
             .custom_games
             .iter()
-            .find(|cg| cg.name == game_name)
-            .and_then(|cg| {
-                cg.wine_prefix
-                    .iter()
-                    .filter(|wp| !wp.trim().is_empty())
-                    .find_map(|wp| Prefix::validated(&StrictPath::new(wp)))
+            .filter(|cg| !cg.ignore && cg.name == game_name)
+            .fold(None, |acc, cg| {
+                let next = || {
+                    cg.wine_prefix
+                        .iter()
+                        .filter(|wp| !wp.trim().is_empty())
+                        .find_map(|wp| Prefix::validated(&StrictPath::new(wp)))
+                };
+                match cg.integration {
+                    Integration::Override => next(),
+                    Integration::Extend => acc.or_else(next),
+                }
             });
         let detected = configured_prefix.is_none();
         let preferred_prefix = configured_prefix.or_else(|| detected_prefixes.iter().find_map(Prefix::validated));
@@ -640,5 +649,79 @@ mod tests {
             &StrictPath::new("/home/deck/prefix/drive_c/users/deck/save.dat"),
             &[&empty],
         ));
+    }
+
+    #[test]
+    fn disabled_custom_game_does_not_override_detected_prefix() {
+        let detected_dir = tempfile::tempdir().unwrap();
+        make_prefix(&detected_dir.path().join("pfx"), "steamuser");
+        let detected = StrictPath::from(detected_dir.path());
+
+        let configured_dir = tempfile::tempdir().unwrap();
+        make_prefix(configured_dir.path(), "customuser");
+        let configured = StrictPath::from(configured_dir.path());
+
+        let mut config = config();
+        config.custom_games.push(crate::resource::config::CustomGame {
+            name: "game".to_string(),
+            ignore: true,
+            wine_prefix: vec![configured.render()],
+            ..Default::default()
+        });
+
+        let wine = env("game", &detected).for_game("game", &config).unwrap();
+        assert!(wine.detected);
+        assert_eq!(detected.joined("pfx"), wine.preferred_prefix.unwrap().path);
+    }
+
+    #[test]
+    fn multiple_custom_game_entries_respect_integration_order() {
+        let first_dir = tempfile::tempdir().unwrap();
+        make_prefix(first_dir.path(), "user1");
+        let first = StrictPath::from(first_dir.path());
+
+        let second_dir = tempfile::tempdir().unwrap();
+        make_prefix(second_dir.path(), "user2");
+        let second = StrictPath::from(second_dir.path());
+
+        // Extend keeps earlier prefixes first and falls back to later ones.
+        let mut extend_config = config();
+        extend_config.custom_games = vec![
+            crate::resource::config::CustomGame {
+                name: "game".to_string(),
+                integration: Integration::Extend,
+                wine_prefix: vec!["/nonexistent/prefix".to_string()],
+                ..Default::default()
+            },
+            crate::resource::config::CustomGame {
+                name: "game".to_string(),
+                integration: Integration::Extend,
+                wine_prefix: vec![second.render()],
+                ..Default::default()
+            },
+        ];
+        let wine = PrefixCandidates::default().for_game("game", &extend_config).unwrap();
+        assert!(!wine.detected);
+        assert_eq!(second.render(), wine.preferred_prefix.unwrap().path.render());
+
+        // Override replaces prefixes from earlier entries.
+        let mut override_config = config();
+        override_config.custom_games = vec![
+            crate::resource::config::CustomGame {
+                name: "game".to_string(),
+                integration: Integration::Extend,
+                wine_prefix: vec![first.render()],
+                ..Default::default()
+            },
+            crate::resource::config::CustomGame {
+                name: "game".to_string(),
+                integration: Integration::Override,
+                wine_prefix: vec![second.render()],
+                ..Default::default()
+            },
+        ];
+        let wine = PrefixCandidates::default().for_game("game", &override_config).unwrap();
+        assert!(!wine.detected);
+        assert_eq!(second.render(), wine.preferred_prefix.unwrap().path.render());
     }
 }

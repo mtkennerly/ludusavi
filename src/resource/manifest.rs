@@ -831,6 +831,7 @@ impl Manifest {
                     .map(|x| (x, GameInstallDirEntry::default()))
                     .collect(),
                 sources: BTreeSet::from_iter([Source::Custom]),
+                wine_prefix: custom.wine_prefix,
                 ..Default::default()
             };
 
@@ -1374,6 +1375,121 @@ game:
                 "baz".to_string(): "foo".to_string(),
             },
             manifest.aliases(),
+        );
+    }
+
+    #[test]
+    fn can_incorporate_custom_game_as_new_entry() {
+        use crate::resource::config::{CustomGame, Integration};
+
+        let custom = CustomGame {
+            name: "game".to_string(),
+            ignore: false,
+            integration: Integration::Override,
+            alias: Some("other".to_string()),
+            prefer_alias: false,
+            files: vec!["<home>/save.dat".to_string()],
+            registry: vec![r"HKEY_CURRENT_USER\Software\Game".to_string()],
+            install_dir: vec!["GameDir".to_string()],
+            wine_prefix: vec!["/prefix/custom".to_string()],
+            expanded: false,
+        };
+
+        let mut config = Config::default();
+        config.custom_games = vec![custom];
+
+        let mut manifest = Manifest::default();
+        manifest.add_custom_games(&config);
+
+        assert_eq!(
+            Game {
+                alias: Some("other".to_string()),
+                files: btree_map! {
+                    "<home>/save.dat".to_string(): GameFileEntry::default(),
+                },
+                install_dir: btree_map! {
+                    "GameDir".to_string(): GameInstallDirEntry::default(),
+                },
+                registry: btree_map! {
+                    r"HKEY_CURRENT_USER\Software\Game".to_string(): GameRegistryEntry::default(),
+                },
+                sources: BTreeSet::from([Source::Custom]),
+                wine_prefix: vec!["/prefix/custom".to_string()],
+                ..Default::default()
+            },
+            manifest.0["game"],
+        );
+    }
+
+    #[test]
+    fn can_incorporate_custom_game_as_override() {
+        use crate::resource::config::{CustomGame, Integration};
+
+        let custom = CustomGame {
+            name: "game".to_string(),
+            ignore: false,
+            integration: Integration::Override,
+            alias: Some("other".to_string()),
+            prefer_alias: false,
+            files: vec!["<home>/save.dat".to_string()],
+            registry: vec![r"HKEY_CURRENT_USER\Software\Game".to_string()],
+            install_dir: vec!["GameDir".to_string()],
+            wine_prefix: vec!["/prefix/custom".to_string()],
+            expanded: false,
+        };
+        let ignored = CustomGame {
+            name: "game".to_string(),
+            ignore: true,
+            integration: Integration::Override,
+            alias: None,
+            prefer_alias: false,
+            files: vec!["<home>/ignored.dat".to_string()],
+            registry: vec![],
+            install_dir: vec![],
+            wine_prefix: vec!["/prefix/ignored".to_string()],
+            expanded: false,
+        };
+
+        let mut config = Config::default();
+        config.custom_games = vec![custom, ignored];
+
+        let mut manifest = Manifest::load_from_string(
+            r#"
+            game:
+              files:
+                <home>/old.dat: {}
+              installDir:
+                OldDir: {}
+              registry:
+                HKEY_CURRENT_USER\Software\Old: {}
+              steam:
+                id: 123
+              cloud:
+                epic: true
+            "#,
+        )
+        .unwrap();
+        manifest.0.get_mut("game").unwrap().sources.insert(Source::Primary);
+        manifest.add_custom_games(&config);
+
+        assert_eq!(
+            Game {
+                alias: Some("other".to_string()),
+                files: btree_map! {
+                    "<home>/save.dat".to_string(): GameFileEntry::default(),
+                },
+                install_dir: btree_map! {
+                    "GameDir".to_string(): GameInstallDirEntry::default(),
+                },
+                registry: btree_map! {
+                    r"HKEY_CURRENT_USER\Software\Game".to_string(): GameRegistryEntry::default(),
+                },
+                steam: SteamMetadata { id: Some(123) },
+                sources: BTreeSet::from([Source::Primary, Source::Custom]),
+                wine_prefix: vec!["/prefix/custom".to_string()],
+                ..Default::default()
+            },
+            manifest.0["game"],
         );
     }
 }

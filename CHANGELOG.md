@@ -46,6 +46,7 @@
     ([Contributed by rleeon](https://github.com/mtkennerly/ludusavi/pull/647))
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
+  * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
 * Changed:
   * Loading the primary manifest is faster after the first load.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/661))
