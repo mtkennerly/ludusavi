@@ -1035,6 +1035,10 @@ fn wine_prefixes_with_included_files(
     steam_shortcut: Option<&SteamShortcut>,
     found_files: &HashMap<StrictPath, ScannedFile>,
 ) -> Vec<StrictPath> {
+    if !found_files.values().any(file_is_included_in_backup) {
+        return Vec::new();
+    }
+
     let mut prefixes = Vec::new();
 
     for wp in &game.wine_prefix {
@@ -1045,6 +1049,9 @@ fn wine_prefixes_with_included_files(
     if let Some(wp) = wine_prefix {
         prefixes.push(wp.clone());
     }
+    for root in roots.iter().filter(|x| x.store() == Store::OtherWine) {
+        prefixes.push(root.path().clone());
+    }
     prefixes.extend(detected_game_prefixes(
         name,
         Some(game),
@@ -1053,15 +1060,28 @@ fn wine_prefixes_with_included_files(
         steam_shortcut,
     ));
 
+    let has_included_file = |prefix: &StrictPath| {
+        found_files.iter().any(|(scan_key, file)| {
+            file_is_included_in_backup(file) && scan_key.case_insensitive_tail_for(prefix).is_some()
+        })
+    };
+
     let mut valid = Vec::new();
     for prefix in prefixes {
-        if valid.iter().any(|seen: &StrictPath| seen == &prefix) {
+        let prefix = if has_included_file(&prefix) {
+            prefix
+        } else if let Ok(canonical) = prefix.interpreted().map(|x| x.rendered())
+            && canonical != prefix
+            && has_included_file(&canonical)
+        {
+            canonical
+        } else {
+            continue;
+        };
+        if valid.iter().any(|seen: &StrictPath| seen.render() == prefix.render()) {
             continue;
         }
-        if found_files.iter().any(|(scan_key, file)| {
-            file_is_included_in_backup(file) && scan_key.case_insensitive_tail_for(&prefix).is_some()
-        }) && semantic::Prefix::validated(&prefix).is_some()
-        {
+        if semantic::Prefix::validated(&prefix).is_some() {
             valid.push(prefix);
         }
     }
@@ -2344,6 +2364,60 @@ mod tests {
                 &Launchers::default(),
                 None,
                 Some(&shortcut),
+                &hash_map! { save: ScannedFile::new(0, EMPTY_HASH).change_new() },
+            )
+        );
+    }
+
+    #[test]
+    fn wine_prefixes_with_included_files_includes_other_wine_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("drive_c/users/wineuser/AppData/Roaming/game")).unwrap();
+        std::fs::File::create(tmp.path().join("system.reg")).unwrap();
+        let save = StrictPath::from(tmp.path().join("drive_c/users/wineuser/AppData/Roaming/game/save.dat"));
+        let root = Root::new(StrictPath::from(tmp.path()), Store::OtherWine);
+
+        assert_eq!(
+            vec![StrictPath::from(tmp.path())],
+            wine_prefixes_with_included_files(
+                &Game::default(),
+                "game",
+                &[root],
+                &Launchers::default(),
+                None,
+                None,
+                &hash_map! { save: ScannedFile::new(0, EMPTY_HASH).change_new() },
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wine_prefixes_with_included_files_resolves_symlinked_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_prefix = tmp.path().join("real/pfx");
+        std::fs::create_dir_all(real_prefix.join("drive_c/users/steamuser/AppData/Roaming/game")).unwrap();
+        std::fs::File::create(real_prefix.join("system.reg")).unwrap();
+
+        let link_root = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path().join("real"), &link_root).unwrap();
+
+        let canonical_prefix = StrictPath::from(real_prefix.as_path())
+            .interpreted()
+            .unwrap()
+            .rendered();
+        let save = canonical_prefix.joined("drive_c/users/steamuser/AppData/Roaming/game/save.dat");
+        let symlinked_prefix = StrictPath::from(link_root.join("pfx"));
+
+        assert_eq!(
+            vec![canonical_prefix],
+            wine_prefixes_with_included_files(
+                &Game::default(),
+                "game",
+                &[],
+                &Launchers::default(),
+                Some(&symlinked_prefix),
+                None,
                 &hash_map! { save: ScannedFile::new(0, EMPTY_HASH).change_new() },
             )
         );
