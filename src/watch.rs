@@ -116,7 +116,7 @@ impl Monitor {
 /// then strips Windows `//?/UNC/` prefixes and applies OS-appropriate case folding.
 fn path_key(path: &StrictPath, os: Os) -> Option<String> {
     let resolved = if os == Os::HOST {
-        path.interpret().or_else(|_| path.try_resolve()).ok()?
+        path.interpret_nearest().or_else(|_| path.try_resolve()).ok()?
     } else {
         path.render()
     };

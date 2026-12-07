@@ -540,6 +540,39 @@ impl StrictPath {
         }
     }
 
+    /// Like [`Self::interpret`], except when the path does not exist on disk yet,
+    /// this canonicalizes its nearest existing ancestor and re-attaches the
+    /// remaining path components.
+    pub fn interpret_nearest(&self) -> Result<String, StrictPathError> {
+        match self.canonical() {
+            Canonical::Valid(path) => match StrictPath::new(path).access() {
+                Ok(path) => Ok(path),
+                Err(_) => Ok(self.display()),
+            },
+            Canonical::Unsupported => Err(StrictPathError::Unsupported),
+            Canonical::Inaccessible => {
+                let resolved = self.access()?;
+                let mut cursor = StrictPath::new(&resolved);
+                let mut tail = Vec::new();
+                while let Some(parent) = cursor.parent() {
+                    let Some(leaf) = cursor.leaf_lexical() else {
+                        break;
+                    };
+                    tail.push(leaf);
+                    if let Canonical::Valid(canonical_parent) = parent.canonical() {
+                        let mut joined = StrictPath::new(canonical_parent);
+                        for part in tail.into_iter().rev() {
+                            joined = joined.joined(&part);
+                        }
+                        return Ok(joined.access().unwrap_or_else(|_| joined.display()));
+                    }
+                    cursor = parent;
+                }
+                Ok(resolved)
+            }
+        }
+    }
+
     /// This is for a special case when we're scanning a dummy root.
     pub fn interpret_unless_skip(&self) -> Result<String, StrictPathError> {
         if self.raw == SKIP {
@@ -1372,6 +1405,55 @@ mod tests {
 
                 assert!(StrictPath::from(valid_link.as_path()).is_symlink());
                 assert!(StrictPath::from(broken_link.as_path()).is_symlink());
+            }
+        }
+
+        #[test]
+        fn interpret_nearest_resolves_existing_ancestors_and_stops_at_root() {
+            let tmp = tempfile::tempdir().unwrap();
+            let existing_dir = StrictPath::from(tmp.path());
+            let canonical_dir = existing_dir.interpret().unwrap();
+
+            // Existing path matches `interpret()`.
+            assert_eq!(Ok(canonical_dir.clone()), existing_dir.interpret_nearest());
+
+            // Non-existent nested path under an existing directory inherits the canonical ancestor.
+            let nested = existing_dir.joined("missing").joined("file.dat");
+            let expected_nested = StrictPath::new(&canonical_dir)
+                .joined("missing")
+                .joined("file.dat")
+                .try_resolve()
+                .unwrap();
+            assert_eq!(Ok(expected_nested), nested.interpret_nearest());
+
+            // Relative path without basis returns the same error as `interpret()`.
+            let relative = StrictPath::new("relative/path");
+            assert_eq!(Err(StrictPathError::Unsupported), relative.interpret_nearest());
+            assert_eq!(relative.interpret(), relative.interpret_nearest());
+
+            // Bare roots and non-existent paths reaching root terminate cleanly.
+            #[cfg(windows)]
+            {
+                assert_eq!(Ok(r"C:\".to_string()), StrictPath::new("C:/").interpret_nearest());
+                // Unmounted drive letter has no existing ancestor and falls back to resolved path.
+                let unmounted = StrictPath::new("Q:/nonexistent/deep/file.dat");
+                if !StrictPath::new("Q:/").exists() {
+                    assert_eq!(unmounted.try_resolve(), unmounted.interpret_nearest());
+                }
+            }
+            #[cfg(unix)]
+            {
+                assert_eq!(Ok("/".to_string()), StrictPath::new("/").interpret_nearest());
+
+                // Non-existent path under a symlinked ancestor resolves through the symlink.
+                let real_dir = tmp.path().join("real");
+                std::fs::create_dir(&real_dir).unwrap();
+                let link_dir = tmp.path().join("link");
+                std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+                let through_link = StrictPath::from(link_dir.join("missing").join("game.bin"));
+                let through_real = StrictPath::from(real_dir.join("missing").join("game.bin"));
+                assert_eq!(through_real.interpret_nearest(), through_link.interpret_nearest());
             }
         }
 
