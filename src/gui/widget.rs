@@ -115,26 +115,29 @@ pub fn number_input<'a>(
     value: i32,
     label: String,
     range: RangeInclusive<i32>,
-    change: impl Fn(i32) -> Message,
+    change: impl Fn(i32) -> Message + 'a,
 ) -> Element<'a> {
+    let decrement = (&value > range.start()).then(|| (change)(value - 1));
+    let increment = (&value < range.end()).then(|| (change)(value + 1));
+
     Container::new(
-        Row::new()
+        Row::<'a>::new()
             .spacing(5)
             .align_y(Alignment::Center)
             .push(text(label))
-            .push(text(value.to_string()))
-            .push({
+            .push(crate::gui::number_input::NumberField::new(value, range, change))
+            .push(Element::from(
                 Button::new(Icon::Remove.text().width(Length::Shrink))
-                    .on_press_if(&value > range.start(), || (change)(value - 1))
+                    .on_press_maybe(decrement)
                     .class(style::Button::Negative)
-                    .padding(5)
-            })
-            .push({
+                    .padding(5),
+            ))
+            .push(Element::from(
                 Button::new(Icon::Add.text().width(Length::Shrink))
-                    .on_press_if(&value < range.end(), || (change)(value + 1))
+                    .on_press_maybe(increment)
                     .class(style::Button::Primary)
-                    .padding(5)
-            }),
+                    .padding(5),
+            )),
     )
     .into()
 }

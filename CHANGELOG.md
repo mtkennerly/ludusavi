@@ -33,6 +33,7 @@
   * The Mac download now includes `Ludusavi.app` for more standard packaging,
     alongside a `ludusavi` symlink pointing to the inner executable.
     ([Contributed by marcodallagatta](https://github.com/mtkennerly/ludusavi/pull/642))
+  * GUI: Number inputs can be edited directly as text, instead of just using the plus/minus buttons.
   * GUI: Next to a custom game save path, there is a button to quickly insert manifest placeholders.
     ([Contributed by a1156883061](https://github.com/mtkennerly/ludusavi/pull/641))
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.

@@ -9,6 +9,7 @@ mod game_list;
 mod icon;
 mod modal;
 mod notification;
+mod number_input;
 mod popup_menu;
 mod screen;
 mod search;
