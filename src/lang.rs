@@ -407,7 +407,8 @@ impl Translator {
             Error::GameIsUnrecognized => self.game_is_unrecognized(),
             Error::SomeEntriesFailed => self.some_entries_failed(),
             Error::CannotPrepareBackupTarget { path } => self.cannot_prepare_backup_target(path),
-            Error::UnreadableBackupMapping { path } => self.unreadable_backup_mapping(path),
+            Error::UnreadableBackupMapping { path, why } => self.unreadable_backup_mapping(path, why),
+            Error::MissingBackupMapping { path } => self.missing_backup_mapping(path),
             Error::RestorationSourceInvalid { path } => self.restoration_source_is_invalid(path),
             Error::RegistryIssue => self.registry_issue(),
             Error::UnableToOpenDir(path) => self.unable_to_open_dir(path),
@@ -878,10 +879,17 @@ impl Translator {
         translate_args("cannot-prepare-backup-target", &args)
     }
 
-    pub fn unreadable_backup_mapping(&self, path: &StrictPath) -> String {
+    pub fn unreadable_backup_mapping(&self, path: &StrictPath, why: &str) -> String {
         let mut args = FluentArgs::new();
         args.set(PATH, path.render());
-        translate_args("unreadable-backup-mapping", &args)
+        let message = translate_args("unreadable-backup-mapping", &args);
+        format!("{message} ({why})")
+    }
+
+    pub fn missing_backup_mapping(&self, path: &StrictPath) -> String {
+        let mut args = FluentArgs::new();
+        args.set(PATH, path.render());
+        translate_args("missing-backup-mapping", &args)
     }
 
     pub fn restoration_source_is_invalid(&self, source: &StrictPath) -> String {

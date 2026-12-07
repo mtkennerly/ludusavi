@@ -640,6 +640,15 @@ impl StrictPath {
         self.as_std_path_buf()?.metadata()
     }
 
+    pub fn symlink_metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        // Use `access()` instead of `as_std_path_buf()`/`interpret()` because
+        // canonicalization resolves symlinks instead of inspecting the link itself.
+        let path = self
+            .access()
+            .map_err(|_| std::io::Error::other(format!("Cannot access path: {:?}", self)))?;
+        std::fs::symlink_metadata(path)
+    }
+
     pub fn get_mtime(&self) -> std::io::Result<std::time::SystemTime> {
         self.metadata()?.modified()
     }

@@ -43,12 +43,14 @@
     Ludusavi now restores only one of them and skips the others.
     This also applies when `scan.redirectWine` is off.
 * Fixed:
-  * If a game's backup history file (`mapping.yaml`) could not be read or parsed,
+  * If a game's backup history file (`mapping.yaml`) could not be read or parsed
+    (or was missing while existing backups were present),
     the next backup of that game treated the existing backups as leftovers and deleted them,
     including locked ones, then reported success.
-    Ludusavi now refuses to back up that game until the file is repaired or replaced,
+    Ludusavi now refuses to back up that game (and skips syncing it to the cloud)
+    until the file is repaired/restored or the game's backup folder is moved,
     so the existing backups are left alone.
-    ([#669](https://github.com/mtkennerly/ludusavi/issues/669))
+    ([Contributed by lyn1dev](https://github.com/mtkennerly/ludusavi/pull/672))
   * GUI: The duplicates filter can now be cleared from the status row,
     even when all matching games are hidden or their conflicts are resolved.
     ([Contributed by Zhong-fan](https://github.com/mtkennerly/ludusavi/pull/655))

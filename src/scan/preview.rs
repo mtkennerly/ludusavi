@@ -248,14 +248,25 @@ impl ScanInfo {
         }
     }
 
-    pub fn needs_cloud_sync(&self) -> bool {
-        match self.overall_change() {
+    pub fn needs_cloud_sync(&self, backup_info: &BackupInfo) -> bool {
+        let changed = match self.overall_change() {
             ScanChange::New => true,
             ScanChange::Different => true,
             ScanChange::Removed => false,
             ScanChange::Same => false,
             ScanChange::Unknown => false,
-        }
+        };
+        changed && self.any_succeeded(backup_info)
+    }
+
+    fn any_succeeded(&self, backup_info: &BackupInfo) -> bool {
+        self.found_files
+            .iter()
+            .any(|(k, v)| !v.ignored && !backup_info.failed_files.contains_key(k))
+            || self
+                .found_registry_keys
+                .iter()
+                .any(|(k, v)| !v.ignored && !backup_info.failed_registry.contains_key(k))
     }
 
     /// This is meant to be used for the GUI after a backup/restore,
@@ -686,5 +697,39 @@ mod tests {
         );
         assert_eq!(ScanChange::Same, scan.overall_change());
         assert!(scan.can_report_game());
+    }
+
+    #[test]
+    fn needs_cloud_sync_skips_total_failure() {
+        use crate::scan::BackupError;
+
+        let file1 = StrictPath::new("a");
+        let file2 = StrictPath::new("b");
+        let scan = ScanInfo {
+            found_files: hash_map! {
+                file1.clone(): ScannedFile::with_change(1, "h1", ScanChange::New),
+                file2.clone(): ScannedFile::with_change(1, "h2", ScanChange::New),
+            },
+            ..Default::default()
+        };
+
+        assert!(scan.needs_cloud_sync(&BackupInfo::default()));
+
+        let partial_failure = BackupInfo {
+            failed_files: hash_map! { file1.clone(): BackupError::Test },
+            ..Default::default()
+        };
+        assert!(scan.needs_cloud_sync(&partial_failure));
+
+        let total_failure = BackupInfo::total_failure(&scan, BackupError::Test);
+        assert!(!scan.needs_cloud_sync(&total_failure));
+
+        let unchanged = ScanInfo {
+            found_files: hash_map! {
+                file1: ScannedFile::with_change(1, "h1", ScanChange::Same),
+            },
+            ..Default::default()
+        };
+        assert!(!unchanged.needs_cloud_sync(&BackupInfo::default()));
     }
 }

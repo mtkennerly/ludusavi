@@ -115,6 +115,10 @@ pub enum Error {
     },
     UnreadableBackupMapping {
         path: StrictPath,
+        why: String,
+    },
+    MissingBackupMapping {
+        path: StrictPath,
     },
     RestorationSourceInvalid {
         path: StrictPath,

@@ -662,7 +662,7 @@ impl App {
                     }
                     if scan_info.can_report_game() {
                         if let Some(backup_info) = backup_info.as_ref() {
-                            if scan_info.needs_cloud_sync() {
+                            if scan_info.needs_cloud_sync(backup_info) {
                                 self.operation.add_syncable_game(scan_info.game_name.clone());
                             }
                             self.invalidate_restore_entry(&scan_info.game_name);
