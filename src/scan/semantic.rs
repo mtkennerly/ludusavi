@@ -573,6 +573,7 @@ mod tests {
                 SteamShortcut {
                     id: 4000000001,
                     start_dir: None,
+                    exe: None,
                 },
             ),
             &["game".to_string()],

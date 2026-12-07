@@ -628,6 +628,10 @@ impl GameList {
         }
     }
 
+    pub fn is_game_expanded(&self, game: &str) -> bool {
+        self.expanded_games.contains(game)
+    }
+
     pub fn collapse_game(&mut self, game: &str) {
         if !self.expanded_games.contains(game) {
             return;

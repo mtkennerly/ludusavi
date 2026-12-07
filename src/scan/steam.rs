@@ -13,6 +13,7 @@ pub struct SteamShortcuts(HashMap<String, SteamShortcut>);
 pub struct SteamShortcut {
     pub id: u32,
     pub start_dir: Option<StrictPath>,
+    pub exe: Option<StrictPath>,
 }
 
 impl SteamShortcuts {
@@ -41,19 +42,26 @@ impl SteamShortcuts {
             };
 
             log::trace!(
-                "Found Steam shortcut: app_name='{}', official_title='{}', id={}, start_dir='{}'",
+                "Found Steam shortcut: app_name='{}', official_title='{}', id={}, start_dir='{}', exe='{}'",
                 shortcut.app_name,
                 official_title,
                 shortcut.app_id,
-                shortcut.start_dir
+                shortcut.start_dir,
+                shortcut.executable,
             );
             let start_dir = std::path::Path::new(shortcut.start_dir.trim_start_matches('"').trim_end_matches('"'));
+            let exe = std::path::Path::new(shortcut.executable.trim_start_matches('"').trim_end_matches('"'));
             instance.0.insert(
                 official_title,
                 SteamShortcut {
                     id: shortcut.app_id,
                     start_dir: if start_dir.is_absolute() {
                         Some(StrictPath::from(start_dir))
+                    } else {
+                        None
+                    },
+                    exe: if exe.is_absolute() {
+                        Some(StrictPath::from(exe))
                     } else {
                         None
                     },
@@ -66,6 +74,10 @@ impl SteamShortcuts {
 
     pub fn get(&self, name: &str) -> Option<&SteamShortcut> {
         self.0.get(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &SteamShortcut)> {
+        self.0.iter().map(|(k, v)| (k.as_str(), v))
     }
 
     #[cfg(test)]

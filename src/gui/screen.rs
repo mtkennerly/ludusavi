@@ -1,20 +1,25 @@
 use std::collections::HashSet;
 
-use iced::{Alignment, Length, keyboard, padding};
+use iced::{Alignment, Length, keyboard, padding, widget::tooltip};
 
 use crate::{
     cloud::{Remote, RemoteChoice},
     gui::{
         badge::Badge,
         button,
-        common::{BrowseFileSubject, BrowseSubject, Message, Operation, ScrollSubject, UndoSubject},
+        common::{
+            AutomaticBackupOutcome, BrowseFileSubject, BrowseSubject, Message, Operation, ScrollSubject, UndoSubject,
+            WatchStatus,
+        },
         editor,
         game_list::GameList,
         icon::Icon,
         search::CustomGamesFilter,
         shortcuts::TextHistories,
         style,
-        widget::{Button, Column, Container, Element, IcedParentExt, Row, checkbox, number_input, pick_list, text},
+        widget::{
+            Button, Column, Container, Element, IcedParentExt, Row, Tooltip, checkbox, number_input, pick_list, text,
+        },
     },
     lang::{Language, TRANSLATOR},
     prelude::{AVAILABLE_PARALELLISM, STEAM_DECK},
@@ -319,6 +324,7 @@ pub fn other<'a>(
     config: &'a Config,
     cache: &'a Cache,
     operation: &Operation,
+    watch_status: &WatchStatus,
     histories: &'a TextHistories,
     modifiers: &keyboard::Modifiers,
 ) -> Element<'a> {
@@ -593,7 +599,96 @@ pub fn other<'a>(
                                     TRANSLATOR.skip_unconstructive_backups(),
                                     config.backup.only_constructive,
                                     Message::config(config::Event::OnlyConstructiveBackups),
-                                ))),
+                                )))
+                                .push(Row::new().spacing(5).align_y(Alignment::Center).push(checkbox(
+                                    TRANSLATOR.automatic_backup_enabled(),
+                                    config.backup.automatic.enabled,
+                                    Message::config(config::Event::AutomaticBackupEnabled),
+                                )))
+                                .push_if(config.backup.automatic.enabled, || {
+                                    Row::new()
+                                        .padding(padding::left(29))
+                                        .spacing(20)
+                                        .height(30)
+                                        .align_y(Alignment::Center)
+                                        .push(number_input(
+                                            config.backup.automatic.poll_interval as i32,
+                                            TRANSLATOR.automatic_backup_poll_interval(),
+                                            config::AutomaticBackup::POLL_INTERVAL_RANGE,
+                                            Message::config(|x| config::Event::AutomaticBackupPollInterval(x as u64)),
+                                        ))
+                                        .push(number_input(
+                                            config.backup.automatic.exit_delay as i32,
+                                            TRANSLATOR.automatic_backup_exit_delay(),
+                                            config::AutomaticBackup::EXIT_DELAY_RANGE,
+                                            Message::config(|x| config::Event::AutomaticBackupExitDelay(x as u64)),
+                                        ))
+                                })
+                                .push_if(
+                                    config.backup.automatic.enabled
+                                        && !*crate::prelude::FLATPAK
+                                        && watch_status.has_display_info(),
+                                    || {
+                                        let mut status = Column::new().padding(padding::left(29)).spacing(5);
+                                        if !watch_status.index_built {
+                                            status = status.push(text(TRANSLATOR.loading()));
+                                        }
+                                        if !watch_status.running_games.is_empty() {
+                                            status = status.push(
+                                                Row::new()
+                                                    .spacing(5)
+                                                    .align_y(Alignment::Center)
+                                                    .push(Badge::new(&TRANSLATOR.running_label()).view())
+                                                    .push(text(watch_status.running_games.join(", "))),
+                                            );
+                                        }
+                                        if !watch_status.pending_games.is_empty() {
+                                            status = status.push(
+                                                Row::new()
+                                                    .spacing(5)
+                                                    .align_y(Alignment::Center)
+                                                    .push(Badge::new(&TRANSLATOR.pending_label()).faded(true).view())
+                                                    .push(text(watch_status.pending_games.join(", "))),
+                                            );
+                                        }
+                                        if let Some(last) = &watch_status.last_backup {
+                                            let short_time = last.when.format("%H:%M").to_string();
+                                            let full_time = last.when.format("%Y-%m-%dT%H:%M:%S").to_string();
+                                            let outcome_indicator: Element = match last.outcome {
+                                                AutomaticBackupOutcome::New => Badge::new_entry().view().into(),
+                                                AutomaticBackupOutcome::Updated => Badge::changed_entry().view().into(),
+                                                AutomaticBackupOutcome::Unchanged => {
+                                                    Badge::unchanged_entry().view().into()
+                                                }
+                                                AutomaticBackupOutcome::Failed => Tooltip::new(
+                                                    Icon::Error.text_narrow().class(style::Text::Failure),
+                                                    text(TRANSLATOR.badge_failed()).size(16),
+                                                    tooltip::Position::Top,
+                                                )
+                                                .gap(5)
+                                                .class(style::Container::Tooltip)
+                                                .into(),
+                                            };
+                                            status = status.push(
+                                                Row::new()
+                                                    .spacing(5)
+                                                    .align_y(Alignment::Center)
+                                                    .push(
+                                                        Badge::new(&TRANSLATOR.backup_at_time(&short_time))
+                                                            .tooltip(full_time)
+                                                            .view(),
+                                                    )
+                                                    .push(outcome_indicator)
+                                                    .push(text(last.games.join(", "))),
+                                            );
+                                        }
+                                        status
+                                    },
+                                )
+                                .push_if(*crate::prelude::FLATPAK, || {
+                                    text(TRANSLATOR.prefix_warning(&TRANSLATOR.automatic_backup_flatpak_warning()))
+                                        .class(style::Text::Failure)
+                                }),
                         )
                         .class(style::Container::GameListEntry),
                     ),

@@ -165,6 +165,8 @@ label-primary-manifest = Primary manifest
 label-integration = Integration
 # This is a folder name where a specific game is installed
 label-installed-name = Installed name
+label-running = Running
+label-pending = Pending
 
 store-ea = EA
 store-epic = Epic
@@ -297,3 +299,13 @@ custom-game-will-override = This custom game overrides a manifest entry
 custom-game-will-extend = This custom game extends a manifest entry
 
 operation-will-only-include-listed-games = This will only process the games that are currently listed
+
+automatic-backup-enabled = Back up enabled games automatically when they close while Ludusavi is running
+automatic-backup-exit-delay = Delay after exit (seconds)
+automatic-backup-flatpak-warning = Automatic backup cannot detect games outside the Flatpak sandbox.
+automatic-backup-poll-interval = Check interval (seconds)
+automatic-backup-completed = Automatic backup completed
+automatic-backup-no-changes = Automatic backup found no changes
+automatic-backup-failed = Automatic backup failed
+# {$time} is a clock time, such as 14:30.
+backup-at-time = Backup at {$time}

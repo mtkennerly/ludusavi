@@ -68,6 +68,14 @@ impl Launchers {
             .iter()
     }
 
+    pub fn all_games(&self) -> impl Iterator<Item = (&str, &LauncherGame)> {
+        self.games.values().flat_map(|by_game| {
+            by_game
+                .iter()
+                .flat_map(|(name, entries)| entries.iter().map(move |entry| (name.as_str(), entry)))
+        })
+    }
+
     pub fn scan(
         roots: &[Root],
         manifest: &Manifest,

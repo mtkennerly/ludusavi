@@ -210,6 +210,7 @@ pub struct CustomGameHistory {
     pub registry: Vec<TextHistory>,
     pub install_dir: Vec<TextHistory>,
     pub wine_prefix: Vec<TextHistory>,
+    pub executables: Vec<TextHistory>,
 }
 
 #[derive(Default)]
@@ -301,6 +302,7 @@ impl TextHistories {
             registry: game.registry.iter().map(|x| TextHistory::raw(x)).collect(),
             install_dir: game.install_dir.iter().map(|x| TextHistory::raw(x)).collect(),
             wine_prefix: game.wine_prefix.iter().map(|x| TextHistory::raw(x)).collect(),
+            executables: game.executables.iter().map(|x| TextHistory::raw(x)).collect(),
         };
         self.custom_games.push(history);
     }
@@ -354,6 +356,11 @@ impl TextHistories {
                 .custom_games
                 .get(*i)
                 .and_then(|x| x.wine_prefix.get(*j).map(|y| y.current()))
+                .unwrap_or_default(),
+            UndoSubject::CustomGameExecutable(i, j) => self
+                .custom_games
+                .get(*i)
+                .and_then(|x| x.executables.get(*j).map(|y| y.current()))
                 .unwrap_or_default(),
             UndoSubject::BackupFilterIgnoredPath(i) => self
                 .backup_filter_ignored_paths
@@ -424,6 +431,9 @@ impl TextHistories {
             UndoSubject::CustomGameWinePrefix(i, j) => Box::new(Message::config(move |value| {
                 config::Event::CustomGameWinePrefix(i, EditAction::Change(j, value))
             })),
+            UndoSubject::CustomGameExecutable(i, j) => Box::new(Message::config(move |value| {
+                config::Event::CustomGameExecutable(i, EditAction::Change(j, value))
+            })),
             UndoSubject::BackupFilterIgnoredPath(i) => Box::new(Message::config(move |value| {
                 config::Event::BackupFilterIgnoredPath(EditAction::Change(i, value))
             })),
@@ -464,6 +474,7 @@ impl TextHistories {
             UndoSubject::CustomGameRegistry(_, _) => "".to_string(),
             UndoSubject::CustomGameInstallDir(_, _) => "".to_string(),
             UndoSubject::CustomGameWinePrefix(_, _) => "".to_string(),
+            UndoSubject::CustomGameExecutable(_, _) => "".to_string(),
             UndoSubject::BackupFilterIgnoredPath(_) => "".to_string(),
             UndoSubject::BackupFilterIgnoredRegistry(_) => "".to_string(),
             UndoSubject::RcloneExecutable => TRANSLATOR.executable_label(),
@@ -484,6 +495,7 @@ impl TextHistories {
             | UndoSubject::CustomGameFile(_, _)
             | UndoSubject::CustomGameInstallDir(_, _)
             | UndoSubject::CustomGameWinePrefix(_, _)
+            | UndoSubject::CustomGameExecutable(_, _)
             | UndoSubject::BackupFilterIgnoredPath(_)
             | UndoSubject::RcloneExecutable => (!path_appears_valid(&current)).then_some(ERROR_ICON),
             UndoSubject::CustomGameName(_) | UndoSubject::CustomGameAlias(_) => {

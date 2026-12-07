@@ -49,6 +49,7 @@ pub enum Event {
     CustomGameRegistry(usize, EditAction),
     CustomGameInstallDir(usize, EditAction),
     CustomGameWinePrefix(usize, EditAction),
+    CustomGameExecutable(usize, EditAction),
     ExcludeStoreScreenshots(bool),
     CloudFilter(CloudFilter),
     BackupFilterIgnoredPath(EditAction),
@@ -99,6 +100,74 @@ pub enum Event {
     CloudPath(String),
     SortCustomGames,
     OnlyConstructiveBackups(bool),
+    AutomaticBackupEnabled(bool),
+    AutomaticBackupPollInterval(u64),
+    AutomaticBackupExitDelay(u64),
+}
+
+impl Event {
+    pub fn invalidates_watch(&self) -> bool {
+        match self {
+            Self::GameListEntryEnabled { scan_kind, .. } => match scan_kind {
+                ScanKind::Backup => true,
+                ScanKind::Restore => false,
+            },
+            Self::Root(_)
+            | Self::RootStore(_, _)
+            | Self::RootLutrisDatabase(_, _)
+            | Self::SecondaryManifest(_)
+            | Self::SecondaryManifestKind(_, _)
+            | Self::SecondaryManifestEnabled { .. }
+            | Self::PrimaryManifestEnabled { .. }
+            | Self::CustomGame(_)
+            | Self::CustomGameKind(_, _)
+            | Self::CustomGameIntegration(_, _)
+            | Self::CustomGameAlias(_, _)
+            | Self::CustomGameInstallDir(_, _)
+            | Self::CustomGameWinePrefix(_, _)
+            | Self::CustomGameExecutable(_, _)
+            | Self::CustomGameEnabled { .. } => true,
+            Self::Theme(_)
+            | Self::Language(_)
+            | Self::CheckRelease(_)
+            | Self::BackupTarget(_)
+            | Self::RestoreSource(_)
+            | Self::RedirectKind(_, _)
+            | Self::Redirect(_, _)
+            | Self::ReverseRedirectsOnRestore(_)
+            | Self::CustomGaleAliasDisplay(_, _)
+            | Self::CustomGameFile(_, _)
+            | Self::CustomGameRegistry(_, _)
+            | Self::ExcludeStoreScreenshots(_)
+            | Self::CloudFilter(_)
+            | Self::BackupFilterIgnoredPath(_)
+            | Self::BackupFilterIgnoredRegistry(_)
+            | Self::ToggleSpecificGamePathIgnored { .. }
+            | Self::ToggleSpecificGameRegistryIgnored { .. }
+            | Self::SortKey(_)
+            | Self::SortReversed(_)
+            | Self::FullRetention(_)
+            | Self::DiffRetention(_)
+            | Self::BackupFormat(_)
+            | Self::BackupCompression(_)
+            | Self::CompressionLevel(_)
+            | Self::ToggleCloudSynchronize
+            | Self::ShowDeselectedGames(_)
+            | Self::ShowUnchangedGames(_)
+            | Self::ShowUnscannedGames(_)
+            | Self::OverrideMaxThreads(_)
+            | Self::MaxThreads(_)
+            | Self::RcloneExecutable(_)
+            | Self::RcloneArguments(_)
+            | Self::CloudRemoteId(_)
+            | Self::CloudPath(_)
+            | Self::SortCustomGames
+            | Self::OnlyConstructiveBackups(_)
+            | Self::AutomaticBackupEnabled(_)
+            | Self::AutomaticBackupPollInterval(_)
+            | Self::AutomaticBackupExitDelay(_) => false,
+        }
+    }
 }
 
 /// Settings for `config.yaml`
@@ -1130,6 +1199,55 @@ pub struct BackupConfig {
     pub format: BackupFormats,
     /// Don't create a new backup if there are only removed saves and no new/edited ones.
     pub only_constructive: bool,
+    /// Settings for automatic backups when games exit.
+    pub automatic: AutomaticBackup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AutomaticBackup {
+    /// Back up enabled games automatically when they close while Ludusavi is running.
+    pub enabled: bool,
+    /// How often to check for running games, in seconds (minimum 1).
+    pub poll_interval: u64,
+    /// How long to wait after a game exits before backing it up, in seconds.
+    pub exit_delay: u64,
+}
+
+impl Default for AutomaticBackup {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_interval: Self::DEFAULT_POLL_INTERVAL,
+            exit_delay: Self::DEFAULT_EXIT_DELAY,
+        }
+    }
+}
+
+impl AutomaticBackup {
+    pub const DEFAULT_POLL_INTERVAL: u64 = 2;
+    pub const MIN_POLL_INTERVAL: u64 = 1;
+    pub const MAX_POLL_INTERVAL: u64 = 600;
+    pub const POLL_INTERVAL_RANGE: std::ops::RangeInclusive<i32> =
+        (Self::MIN_POLL_INTERVAL as i32)..=(Self::MAX_POLL_INTERVAL as i32);
+
+    pub const DEFAULT_EXIT_DELAY: u64 = 4;
+    pub const MIN_EXIT_DELAY: u64 = 0;
+    pub const MAX_EXIT_DELAY: u64 = 600;
+    pub const EXIT_DELAY_RANGE: std::ops::RangeInclusive<i32> =
+        (Self::MIN_EXIT_DELAY as i32)..=(Self::MAX_EXIT_DELAY as i32);
+
+    pub fn set_poll_interval(&mut self, seconds: u64) {
+        self.poll_interval = seconds.max(Self::MIN_POLL_INTERVAL);
+    }
+
+    pub fn poll_interval_duration(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.poll_interval.max(Self::MIN_POLL_INTERVAL))
+    }
+
+    pub fn exit_delay_duration(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.exit_delay)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -1256,6 +1374,9 @@ pub struct CustomGame {
     pub install_dir: Vec<String>,
     /// Any Wine prefixes that Ludusavi wouldn't be able to determine from your roots.
     pub wine_prefix: Vec<String>,
+    /// Executable paths (or `<base>/...` relative paths) used to detect when this game is running.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub executables: Vec<String>,
     #[serde(skip)]
     pub expanded: bool,
 }
@@ -1299,6 +1420,7 @@ impl CustomGame {
             registry,
             install_dir,
             wine_prefix,
+            executables,
             expanded: _,
         } = self;
 
@@ -1308,6 +1430,7 @@ impl CustomGame {
             && registry.is_empty()
             && install_dir.is_empty()
             && wine_prefix.is_empty()
+            && executables.is_empty()
     }
 }
 
@@ -1370,6 +1493,7 @@ impl Default for BackupConfig {
             retention: Retention::default(),
             format: Default::default(),
             only_constructive: Default::default(),
+            automatic: Default::default(),
         }
     }
 }
@@ -2145,6 +2269,7 @@ mod tests {
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: false,
+                    automatic: Default::default(),
                 },
                 restore: RestoreConfig {
                     path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().render())),
@@ -2197,6 +2322,10 @@ mod tests {
               filter:
                 excludeStoreScreenshots: true
               onlyConstructive: true
+              automatic:
+                enabled: true
+                pollInterval: 5
+                exitDelay: 10
             restore:
               path: ~/restore
               ignoredGames:
@@ -2236,6 +2365,9 @@ mod tests {
                   - Wine Prefix 1
                   - Wine Prefix 2
                   - Wine Prefix 2
+                executables:
+                  - Executable 1
+                  - Executable 2
             "#,
         )
         .unwrap();
@@ -2276,6 +2408,11 @@ mod tests {
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: true,
+                    automatic: AutomaticBackup {
+                        enabled: true,
+                        poll_interval: 5,
+                        exit_delay: 10,
+                    },
                 },
                 restore: RestoreConfig {
                     path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().render())),
@@ -2318,6 +2455,7 @@ mod tests {
                         registry: vec![],
                         install_dir: vec![],
                         wine_prefix: vec![],
+                        executables: vec![],
                         expanded: false,
                     },
                     CustomGame {
@@ -2334,6 +2472,7 @@ mod tests {
                             s("Custom Install Dir 2")
                         ],
                         wine_prefix: vec![s("Wine Prefix 1"), s("Wine Prefix 2"), s("Wine Prefix 2")],
+                        executables: vec![s("Executable 1"), s("Executable 2")],
                         expanded: false,
                     },
                 ],
@@ -2403,6 +2542,10 @@ backup:
       zstd:
         level: 10
   onlyConstructive: false
+  automatic:
+    enabled: false
+    pollInterval: 2
+    exitDelay: 4
 restore:
   path: ~/restore
   ignoredGames:
@@ -2455,6 +2598,9 @@ customGames:
       - Wine Prefix 1
       - Wine Prefix 2
       - Wine Prefix 2
+    executables:
+      - Executable 1
+      - Executable 2
   - name: Alias
     integration: override
     alias: Other
@@ -2497,6 +2643,7 @@ customGames:
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: false,
+                    automatic: Default::default(),
                 },
                 restore: RestoreConfig {
                     path: StrictPath::new(s("~/restore")),
@@ -2540,6 +2687,7 @@ customGames:
                         registry: vec![],
                         install_dir: vec![],
                         wine_prefix: vec![],
+                        executables: vec![],
                         expanded: false,
                     },
                     CustomGame {
@@ -2556,6 +2704,7 @@ customGames:
                             s("Custom Install Dir 2")
                         ],
                         wine_prefix: vec![s("Wine Prefix 1"), s("Wine Prefix 2"), s("Wine Prefix 2")],
+                        executables: vec![s("Executable 1"), s("Executable 2")],
                         expanded: false,
                     },
                     CustomGame {
@@ -2568,6 +2717,7 @@ customGames:
                         registry: vec![],
                         install_dir: vec![],
                         wine_prefix: vec![],
+                        executables: vec![],
                         expanded: false,
                     },
                 ],

@@ -2353,6 +2353,7 @@ mod tests {
         let shortcut = SteamShortcut {
             id: 4000000001,
             start_dir: None,
+            exe: None,
         };
 
         assert_eq!(

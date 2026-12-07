@@ -29,6 +29,7 @@ const CODE: &str = "code";
 const MESSAGE: &str = "message";
 const APP: &str = "app";
 const GAME: &str = "game";
+const TIME: &str = "time";
 const VERSION: &str = "version";
 
 pub const TRANSLATOR: Translator = Translator {};
@@ -1333,6 +1334,10 @@ impl Translator {
         translate("label-removed")
     }
 
+    pub fn unchanged_tooltip(&self) -> String {
+        translate("label-unchanged")
+    }
+
     fn consider_doing_a_preview(&self) -> String {
         translate("consider-doing-a-preview")
     }
@@ -1497,6 +1502,48 @@ impl Translator {
 
     pub fn operation_will_only_include_listed_games(&self) -> String {
         translate("operation-will-only-include-listed-games")
+    }
+
+    pub fn automatic_backup_enabled(&self) -> String {
+        translate("automatic-backup-enabled")
+    }
+
+    pub fn automatic_backup_exit_delay(&self) -> String {
+        self.field(&translate("automatic-backup-exit-delay"))
+    }
+
+    pub fn automatic_backup_flatpak_warning(&self) -> String {
+        translate("automatic-backup-flatpak-warning")
+    }
+
+    pub fn automatic_backup_poll_interval(&self) -> String {
+        self.field(&translate("automatic-backup-poll-interval"))
+    }
+
+    pub fn running_label(&self) -> String {
+        translate("label-running")
+    }
+
+    pub fn pending_label(&self) -> String {
+        translate("label-pending")
+    }
+
+    pub fn backup_at_time(&self, time: &str) -> String {
+        let mut args = FluentArgs::new();
+        args.set(TIME, time);
+        translate_args("backup-at-time", &args)
+    }
+
+    pub fn automatic_backup_completed(&self, games: &[String]) -> String {
+        format!("{}: {}", translate("automatic-backup-completed"), games.join(", "))
+    }
+
+    pub fn automatic_backup_no_changes(&self, games: &[String]) -> String {
+        format!("{}: {}", translate("automatic-backup-no-changes"), games.join(", "))
+    }
+
+    pub fn automatic_backup_failed(&self, games: &[String]) -> String {
+        format!("{}: {}", translate("automatic-backup-failed"), games.join(", "))
     }
 }
 

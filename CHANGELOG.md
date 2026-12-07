@@ -19,6 +19,17 @@
     This behavior triggers when you configure the root as the folder containing `installations.jsonl`.
     Ludusavi will also scan any associated Wine prefixes on Linux.
     ([Prototyped by sehraf](https://github.com/mtkennerly/ludusavi/issues/656))
+  * You can now enable an automatic backup watch mode,
+    where Ludusavi will watch for games to run and then back up when you quit the game.
+    This incorporates known game executables from the manifest and from launcher metadata,
+    plus you can specify executables manually as part of a custom game entry.
+
+    This is available in the GUI under `Other` -> `Backup` and in the CLI as `ludusavi watch`.
+
+    It's still recommended to pair this with [scheduled backups](/docs/help/backup-automation.md),
+    since not all games may be detected.
+
+    ([Prototyped by Kirkland-Pickles](https://github.com/mtkennerly/ludusavi/pull/668))
   * The Mac download now includes `Ludusavi.app` for more standard packaging,
     alongside a `ludusavi` symlink pointing to the inner executable.
     ([Contributed by marcodallagatta](https://github.com/mtkennerly/ludusavi/pull/642))
@@ -49,6 +60,7 @@
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
+  * GUI: Creating a new backup for a game now invalidates its cached entry on the Restore screen.
 * Changed:
   * Loading the primary manifest is faster after the first load.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/661))

@@ -54,7 +54,7 @@ impl Badge {
                 ScanChange::New => Some(TRANSLATOR.new_tooltip()),
                 ScanChange::Different => Some(TRANSLATOR.updated_tooltip()),
                 ScanChange::Removed => Some(TRANSLATOR.removed_tooltip()),
-                ScanChange::Same => None,
+                ScanChange::Same => Some(TRANSLATOR.unchanged_tooltip()),
                 ScanChange::Unknown => None,
             },
             width: Some(Length::Fixed(CHANGE_BADGE_WIDTH)),
@@ -81,6 +81,10 @@ impl Badge {
 
     pub fn removed_entry() -> Self {
         Self::scan_change(ScanChange::Removed)
+    }
+
+    pub fn unchanged_entry() -> Self {
+        Self::scan_change(ScanChange::Same)
     }
 
     pub fn changed_entry_with_count(count: usize) -> Self {
