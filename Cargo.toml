@@ -111,9 +111,10 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-win32{ 
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-linux{ archive-suffix }"
 pkg-fmt = "tgz"
 
-[package.metadata.binstall.overrides.x86_64-apple-darwin]
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-mac{ archive-suffix }"
 pkg-fmt = "tgz"
+bin-dir = "Ludusavi.app/Contents/MacOS/Ludusavi"
 
 [lints.rust]
 mismatched_lifetime_syntaxes = "allow"
