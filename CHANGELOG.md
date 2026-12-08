@@ -30,8 +30,8 @@
     since not all games may be detected.
 
     ([Prototyped by Kirkland-Pickles](https://github.com/mtkennerly/ludusavi/pull/668))
-  * The Mac download now includes `Ludusavi.app` for more standard packaging,
-    alongside a `ludusavi` symlink pointing to the inner executable.
+  * The Mac download is now packaged as `Ludusavi.app` for more standard integration.
+    To use the CLI, run `Ludusavi.app/Contents/MacOS/Ludusavi` (or symlink it into your `PATH`).
     ([Contributed by marcodallagatta](https://github.com/mtkennerly/ludusavi/pull/642))
   * GUI: Number inputs can be edited directly as text, instead of just using the plus/minus buttons.
   * GUI: Next to a custom game save path, there is a button to quickly insert manifest placeholders.

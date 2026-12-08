@@ -20,7 +20,6 @@ rm -rf "$staging_dir"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/Ludusavi"
 cp "$repo_root/assets/icon.icns" "$app/Contents/Resources/Ludusavi.icns"
-ln -s "Ludusavi.app/Contents/MacOS/Ludusavi" "$staging_dir/ludusavi"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -53,4 +52,4 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-tar --create --gzip --file="$archive" --directory="$staging_dir" Ludusavi.app ludusavi
+tar --create --gzip --file="$archive" --directory="$staging_dir" Ludusavi.app
