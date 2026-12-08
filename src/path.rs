@@ -227,6 +227,8 @@ impl std::fmt::Debug for StrictPath {
 }
 
 impl StrictPath {
+    pub const TEMP_FILE_PREFIX: &'static str = ".ludusavi-tmp-";
+
     pub fn new(raw: impl Into<String>) -> Self {
         Self {
             raw: raw.into(),
@@ -789,7 +791,31 @@ impl StrictPath {
     }
 
     pub fn move_to(&self, new_path: &StrictPath) -> std::io::Result<()> {
+        new_path
+            .unset_readonly()
+            .map_err(|e| std::io::Error::other(format!("Failed to unset read-only: {e}")))?;
         std::fs::rename(self.as_std_path_buf()?, new_path.as_std_path_buf()?)
+    }
+
+    /// Creates an empty, uniquely named temporary file in the same directory as `self`.
+    ///
+    /// Using a short random name via `tempfile` avoids colliding with real save names,
+    /// avoids exceeding filename length limits for long target names, and avoids PID
+    /// collisions in sandboxed environments like Flatpak.
+    pub fn stage(&self) -> std::io::Result<StagedFile> {
+        self.create_parent_dir()?;
+        let target_path = self.as_std_path_buf()?;
+        let parent = target_path
+            .parent()
+            .ok_or_else(|| std::io::Error::other(format!("Target path has no parent directory: {self:?}")))?;
+        let temp = tempfile::Builder::new()
+            .prefix(Self::TEMP_FILE_PREFIX)
+            .tempfile_in(parent)?
+            .into_temp_path();
+        Ok(StagedFile {
+            temp,
+            target: self.clone(),
+        })
     }
 
     #[cfg(not(windows))]
@@ -1354,6 +1380,32 @@ impl schemars::JsonSchema for StrictPath {
 pub fn is_raw_path_relative(path: &str) -> bool {
     let path = path.replace('\\', "/");
     path.is_empty() || path == "." || path == ".." || path.starts_with("./") || path.starts_with("../")
+}
+
+/// A temporary file created alongside a target path, which replaces the target
+/// atomically on [`Self::commit`] and is automatically removed on drop otherwise.
+pub struct StagedFile {
+    temp: tempfile::TempPath,
+    target: StrictPath,
+}
+
+impl StagedFile {
+    pub fn path(&self) -> StrictPath {
+        StrictPath::from(&*self.temp)
+    }
+
+    pub fn target(&self) -> &StrictPath {
+        &self.target
+    }
+
+    pub fn commit(self) -> std::io::Result<StrictPath> {
+        self.target
+            .unset_readonly()
+            .map_err(|e| std::io::Error::other(format!("Failed to unset read-only: {e}")))?;
+        let target_path = self.target.as_std_path_buf()?;
+        self.temp.persist(&target_path).map_err(|e| e.error)?;
+        Ok(self.target)
+    }
 }
 
 #[cfg(test)]
@@ -2076,6 +2128,54 @@ mod tests {
             assert_eq!(Err(StrictPathError::Unsupported), path.access_windows());
             assert_eq!("/tmp/foo: bar.baz", path.access_nonwindows().unwrap());
             assert_eq!("/tmp/foo: bar.baz", path.display());
+        }
+    }
+
+    mod staged_file {
+        use pretty_assertions::assert_eq;
+
+        use super::*;
+
+        #[test]
+        fn uses_short_name_and_cleans_up_on_drop() {
+            let tmp = tempfile::tempdir().unwrap();
+            let target = StrictPath::from(tmp.path().join(format!("{}.sav", "a".repeat(120))));
+            let staged = target.stage().unwrap();
+            let temp = staged.path();
+            let temp_pb = temp.as_std_path_buf().unwrap();
+            let name = temp_pb.file_name().unwrap().to_string_lossy();
+
+            assert!(name.starts_with(StrictPath::TEMP_FILE_PREFIX));
+            assert!(
+                name.len() < 32,
+                "expected short staging filename, got {name} ({} bytes)",
+                name.len()
+            );
+            assert_eq!(temp_pb.parent(), target.as_std_path_buf().unwrap().parent());
+            assert!(temp.exists());
+
+            drop(staged);
+            assert!(!temp.exists());
+            assert!(!target.exists());
+        }
+
+        #[test]
+        fn commit_overwrites_readonly_target() {
+            let tmp = tempfile::tempdir().unwrap();
+            let target = StrictPath::from(tmp.path().join("save.dat"));
+            target.write_with_content("old").unwrap();
+
+            let target_pb = target.as_std_path_buf().unwrap();
+            let mut perms = std::fs::metadata(&target_pb).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&target_pb, perms).unwrap();
+
+            let staged = target.stage().unwrap();
+            staged.path().write_with_content("new").unwrap();
+            let committed = staged.commit().unwrap();
+
+            assert_eq!(target, committed);
+            assert_eq!(Some("new".to_string()), target.read());
         }
     }
 }

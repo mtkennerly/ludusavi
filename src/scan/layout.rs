@@ -1,13 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Write,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use chrono::{Datelike, Timelike};
 
 use crate::{
-    path::StrictPath,
+    path::{StagedFile, StrictPath},
     prelude::{AnyError, Error, INVALID_FILE_CHARS},
     resource::{
         config::{
@@ -27,23 +26,17 @@ use crate::scan::ScannedRegistry;
 const SAFE: &str = "_";
 const SOLO: &str = ".";
 
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Returns a sibling path that does not exist yet.
-///
-/// Staging names are generated instead of using a fixed suffix because the
-/// backup tree mirrors save paths: a save named `foo.partial` would otherwise
-/// collide with the staging file for `foo`.
-fn unique_sibling(target: &StrictPath, tag: &str) -> StrictPath {
-    loop {
-        let candidate = StrictPath::new(format!(
-            "{}.ludusavi-{tag}-{}-{}",
-            target.render(),
-            std::process::id(),
-            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        if !candidate.exists() {
-            return candidate;
+fn fail_active_registry(scan: &ScanInfo, backup_info: &mut BackupInfo, error: &str) {
+    for (key, scanned) in &scan.found_registry_keys {
+        if !scanned.all_ignored()
+            && matches!(
+                scanned.change,
+                ScanChange::New | ScanChange::Different | ScanChange::Same
+            )
+        {
+            backup_info
+                .failed_registry
+                .insert(key.clone(), BackupError::Raw(error.to_string()));
         }
     }
 }
@@ -203,43 +196,29 @@ impl Backup {
         }
     }
 
-    pub fn prune_failures(&mut self, backup_info: &BackupInfo) {
+    pub fn prune_failures(&mut self, backup_info: &BackupInfo, scan: &ScanInfo) {
+        let failed_keys: HashSet<String> = backup_info
+            .failed_files
+            .keys()
+            .flat_map(|scan_key| {
+                let mut keys = vec![scan_key.render(), scan_key.raw().to_string()];
+                if let Some(file) = scan.found_files.get(scan_key) {
+                    keys.push(file.mapping_key(scan_key));
+                }
+                keys
+            })
+            .collect();
+
         match self {
             Self::Full(backup) => {
-                let mut failed = vec![];
-                for file in backup.files.keys() {
-                    if backup_info
-                        .failed_files
-                        .keys()
-                        .any(|x| x.render() == *file || x.raw() == *file)
-                    {
-                        failed.push(file.to_string());
-                    }
-                }
-                for file in failed {
-                    backup.files.remove(&file);
-                }
+                backup.files.retain(|file, _| !failed_keys.contains(file));
 
-                // TODO: Registry failures are currently ignored during backup.
-                // If that changes, then make sure this logic is still appropriate.
                 if !backup_info.failed_registry.is_empty() {
                     backup.registry.hash = None;
                 }
             }
             Self::Differential(backup) => {
-                let mut failed = vec![];
-                for file in backup.files.keys() {
-                    if backup_info
-                        .failed_files
-                        .keys()
-                        .any(|x| x.render() == *file || x.raw() == *file)
-                    {
-                        failed.push(file.to_string());
-                    }
-                }
-                for file in failed {
-                    backup.files.remove(&file);
-                }
+                backup.files.retain(|file, _| !failed_keys.contains(file));
 
                 if !backup_info.failed_registry.is_empty() {
                     backup.registry = None;
@@ -1321,7 +1300,7 @@ impl GameLayout {
         // mapping stay consistent instead of becoming a mix of old and new files
         // (#666).
         let mut relevant_files = vec![];
-        let mut staged: Vec<(StrictPath, StrictPath, StrictPath)> = vec![];
+        let mut staged: Vec<(StagedFile, StrictPath)> = vec![];
         for (scan_key, file) in &scan.found_files {
             if !backup.includes_file(file.mapping_key(scan_key)) {
                 log::debug!("[{}] skipped: {}", self.mapping.name, scan_key.raw());
@@ -1341,11 +1320,14 @@ impl GameLayout {
                 relevant_files.push(target_file);
                 continue;
             }
-            let partial_file = unique_sibling(&target_file, "partial");
-            match scan_key.copy_to_path(&self.mapping.name, &partial_file) {
-                Ok(()) => staged.push((partial_file, target_file, scan_key.clone())),
+            let staged_file = target_file.stage().and_then(|staged| {
+                scan_key
+                    .copy_to_path(&self.mapping.name, &staged.path())
+                    .map(|()| staged)
+            });
+            match staged_file {
+                Ok(staged_file) => staged.push((staged_file, scan_key.clone())),
                 Err(e) => {
-                    let _ = partial_file.remove();
                     backup_info
                         .failed_files
                         .insert(scan_key.clone(), BackupError::Raw(e.to_string()));
@@ -1354,42 +1336,36 @@ impl GameLayout {
         }
 
         #[cfg(target_os = "windows")]
-        let mut staged_registry: Option<(StrictPath, StrictPath)> = None;
+        let mut staged_registry: Option<StagedFile> = None;
         #[cfg(target_os = "windows")]
         {
             if backup.includes_registry() {
                 let target_registry_file = self.path.joined(backup.name()).joined(registry::Format::Reg.filename());
-                let partial_registry_file = unique_sibling(&target_registry_file, "partial");
                 let mut hives = registry::Hives::default();
                 if let Err(failed) = hives.back_up(&scan.game_name, &scan.found_registry_keys) {
                     backup_info.failed_registry.extend(failed);
                 }
                 if backup_info.failed_registry.is_empty() {
-                    match hives.save(&partial_registry_file) {
-                        Ok(()) => staged_registry = Some((partial_registry_file, target_registry_file)),
-                        Err(e) => {
-                            let _ = partial_registry_file.remove();
-                            for key in scan.found_registry_keys.keys() {
-                                backup_info
-                                    .failed_registry
-                                    .insert(key.clone(), BackupError::Raw(e.to_string()));
-                            }
-                        }
+                    let result = target_registry_file.stage().and_then(|staged| {
+                        staged
+                            .path()
+                            .write_with_content(&hives.serialize(registry::Format::Reg))?;
+                        Ok(staged)
+                    });
+                    match result {
+                        Ok(staged) => staged_registry = Some(staged),
+                        Err(e) => fail_active_registry(scan, &mut backup_info, &e.to_string()),
                     }
-                } else {
-                    let _ = partial_registry_file.remove();
                 }
             }
         }
 
-        let failed = !backup_info.failed_files.is_empty() || !backup_info.failed_registry.is_empty();
-        if failed && !self.mapping.backups.is_empty() {
-            for (partial_file, _, _) in staged {
-                let _ = partial_file.remove();
-            }
+        if !backup_info.successful() && !self.mapping.backups.is_empty() {
+            drop(staged);
             #[cfg(target_os = "windows")]
-            if let Some((partial_file, _)) = staged_registry.take() {
-                let _ = partial_file.remove();
+            drop(staged_registry);
+            if backup.name() == SOLO {
+                self.remove_empty_backup_subdirs(backup.name());
             }
             log::error!(
                 "[{}] backup failed; keeping the previous backup untouched",
@@ -1398,16 +1374,15 @@ impl GameLayout {
             return backup_info;
         }
 
-        for (partial_file, target_file, scan_key) in staged {
+        for (staged_file, scan_key) in staged {
             // Rename is atomic per entry: a failure leaves this target's
             // previous copy in place, and the run is still reported as failed.
-            match partial_file.move_to(&target_file) {
-                Ok(()) => {
+            match staged_file.commit() {
+                Ok(target_file) => {
                     log::info!("[{}] backed up: {:?} -> {:?}", self.mapping.name, scan_key, target_file);
                     relevant_files.push(target_file);
                 }
                 Err(e) => {
-                    let _ = partial_file.remove();
                     backup_info
                         .failed_files
                         .insert(scan_key, BackupError::Raw(e.to_string()));
@@ -1416,31 +1391,25 @@ impl GameLayout {
         }
 
         #[cfg(target_os = "windows")]
-        if let Some((partial_registry_file, target_registry_file)) = staged_registry {
-            match partial_registry_file.move_to(&target_registry_file) {
-                Ok(()) => relevant_files.push(target_registry_file),
+        if let Some(staged_registry_file) = staged_registry {
+            let target_registry_file = staged_registry_file.target().clone();
+            match staged_registry_file.commit() {
+                Ok(target) => relevant_files.push(target),
                 Err(e) => {
-                    let _ = partial_registry_file.remove();
                     log::error!(
                         "[{}] unable to commit registry backup: {:?} | {e}",
                         self.mapping.name,
                         target_registry_file
                     );
-                    for key in scan.found_registry_keys.keys() {
-                        backup_info
-                            .failed_registry
-                            .insert(key.clone(), BackupError::Raw(e.to_string()));
-                    }
+                    fail_active_registry(scan, &mut backup_info, &e.to_string());
                 }
             }
         }
 
-        if backup.full()
-            && backup.name() == SOLO
-            && backup_info.failed_files.is_empty()
-            && backup_info.failed_registry.is_empty()
-        {
-            self.remove_irrelevant_backup_files(backup.name(), &relevant_files);
+        if backup.full() && backup.name() == SOLO {
+            if backup_info.successful() {
+                self.remove_irrelevant_backup_files(backup.name(), &relevant_files);
+            }
             self.remove_empty_backup_subdirs(backup.name());
         }
 
@@ -1454,22 +1423,29 @@ impl GameLayout {
             backup_info.failed_files.insert(file.clone(), BackupError::Raw(error))
         };
         let fail_all = |backup_info: &mut BackupInfo, error: String| {
-            for file in scan.found_files.keys() {
-                backup_info
-                    .failed_files
-                    .insert(file.clone(), BackupError::Raw(error.clone()));
+            for (scan_key, file) in &scan.found_files {
+                if !file.ignored && backup.includes_file(file.mapping_key(scan_key)) {
+                    backup_info
+                        .failed_files
+                        .insert(scan_key.clone(), BackupError::Raw(error.clone()));
+                }
+            }
+            if backup.includes_registry() {
+                fail_active_registry(scan, backup_info, &error);
             }
         };
 
         let archive_path = self.path.joined(backup.name());
-        let staging_path = unique_sibling(&archive_path, "partial");
-        let archive_file = match staging_path.create() {
+        let (staged_zip, archive_file) = match archive_path
+            .stage()
+            .and_then(|staged| staged.path().create().map(|file| (staged, file)))
+        {
             Ok(x) => x,
             Err(e) => {
                 log::error!(
                     "[{}] unable to create zip file: {:?} | {e}",
                     self.mapping.name,
-                    staging_path
+                    archive_path
                 );
                 fail_all(&mut backup_info, e.to_string());
                 return backup_info;
@@ -1584,9 +1560,20 @@ impl GameLayout {
                 if let Err(failed) = hives.back_up(&scan.game_name, &scan.found_registry_keys) {
                     backup_info.failed_registry.extend(failed);
                 }
-                let format = registry::Format::Reg;
-                if zip.start_file(format.filename(), options).is_ok() {
-                    let _ = zip.write_all(hives.serialize(format).as_bytes());
+                if backup_info.failed_registry.is_empty() {
+                    let format = registry::Format::Reg;
+                    let result = zip
+                        .start_file(format.filename(), options)
+                        .map_err(std::io::Error::from)
+                        .and_then(|()| zip.write_all(hives.serialize(format).as_bytes()));
+                    if let Err(e) = result {
+                        log::error!(
+                            "[{}] unable to write registry backup to zip: {:?} | {e}",
+                            self.mapping.name,
+                            archive_path
+                        );
+                        fail_active_registry(scan, &mut backup_info, &e.to_string());
+                    }
                 }
             }
         }
@@ -1595,9 +1582,8 @@ impl GameLayout {
             fail_all(&mut backup_info, e.to_string());
         }
 
-        let failed = !backup_info.failed_files.is_empty() || !backup_info.failed_registry.is_empty();
-        if failed && !self.mapping.backups.is_empty() {
-            let _ = staging_path.remove();
+        if !backup_info.successful() && !self.mapping.backups.is_empty() {
+            drop(staged_zip);
             log::error!(
                 "[{}] backup failed; keeping the previous backup untouched",
                 self.mapping.name
@@ -1605,9 +1591,8 @@ impl GameLayout {
             return backup_info;
         }
 
-        if let Err(e) = staging_path.move_to(&archive_path) {
+        if let Err(e) = staged_zip.commit() {
             fail_all(&mut backup_info, e.to_string());
-            let _ = staging_path.remove();
         }
 
         backup_info
@@ -1695,6 +1680,20 @@ impl GameLayout {
                 irrelevant_parent
             );
             let _ = irrelevant_parent.remove();
+        }
+        if let Ok(entries) = self.path.read_dir() {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_file())
+                    && entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(StrictPath::TEMP_FILE_PREFIX)
+                {
+                    let stale = StrictPath::from(entry.path());
+                    log::debug!("[{}] Removing stale staging file: {:?}", self.mapping.name, stale);
+                    let _ = stale.remove();
+                }
+            }
         }
     }
 
@@ -1840,9 +1839,10 @@ impl GameLayout {
                     backup.kind(),
                     backup.name()
                 );
-                let backup_info = self.execute_backup(&backup, scan, format);
-                backup.prune_failures(&backup_info);
-                let failed = !backup_info.failed_files.is_empty() || !backup_info.failed_registry.is_empty();
+                let original_drives = self.mapping.drives.clone();
+                let mut backup_info = self.execute_backup(&backup, scan, format);
+                backup.prune_failures(&backup_info, scan);
+                let failed = !backup_info.successful();
                 // A failed backup is missing the files it could not read, so it must
                 // not replace the previous backup: that one may hold the last good
                 // copy. The formats leave the previous backup untouched on failure;
@@ -1856,6 +1856,9 @@ impl GameLayout {
                     }
                     self.save();
                     self.mapping_state = MappingState::Ok;
+                } else {
+                    self.mapping.drives = original_drives;
+                    backup_info.discarded = true;
                 }
                 self.prune_irrelevant_parents();
                 Some(backup_info)
@@ -2103,6 +2106,7 @@ impl GameLayout {
         BackupInfo {
             failed_files,
             failed_registry,
+            ..Default::default()
         }
     }
 
@@ -4945,6 +4949,166 @@ children: []
                 !reloaded.backups[0].files.keys().any(|file| file.contains("bad.sav")),
                 "the unreadable file must not be recorded in mapping.yaml"
             );
+            assert!(!info.discarded);
+            assert!(scan(&good, &bad).needs_cloud_sync(&info));
+        }
+
+        #[test]
+        fn discarded_backup_skips_cloud_sync_and_preserves_pending_changes() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+
+            let mut layout = game_layout(tmp.path());
+            let formats = BackupFormats::default();
+            let retention = Retention::new(1, 0);
+            layout
+                .back_up(&scan(&good, &bad), &when(0), &formats, retention, false)
+                .unwrap();
+
+            std::fs::write(tmp.path().join("saves/good.sav"), b"good2").unwrap();
+            make_bad_unreadable(tmp.path());
+            let mut second_scan = scan_with_good_content(&good, &bad, "good2");
+            let info = layout
+                .back_up(&second_scan, &when(1), &formats, retention, false)
+                .unwrap();
+
+            assert!(info.discarded);
+            assert!(!info.successful());
+            assert!(!second_scan.needs_cloud_sync(&info));
+            assert_eq!(0, second_scan.sum_bytes(Some(&info)));
+
+            second_scan.clear_processed_changes(&info, ScanKind::Backup);
+            assert_eq!(ScanChange::Different, second_scan.found_files[&good].change);
+        }
+
+        #[test]
+        fn overwrites_readonly_target_file_on_subsequent_backup() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+
+            let mut layout = game_layout(tmp.path());
+            let formats = BackupFormats::default();
+            let retention = Retention::new(1, 0);
+            layout
+                .back_up(&scan(&good, &bad), &when(0), &formats, retention, false)
+                .unwrap();
+
+            let base = layout.path.clone();
+            let good_target = layout.mapping.game_file(&base, &good, SOLO);
+            let target_pb = good_target.as_std_path_buf().unwrap();
+            let mut perms = std::fs::metadata(&target_pb).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&target_pb, perms).unwrap();
+
+            std::fs::write(tmp.path().join("saves/good.sav"), b"good2").unwrap();
+            let mut next_scan = scan(&good, &bad);
+            next_scan.found_files.insert(
+                good.clone(),
+                ScannedFile::with_change(5, "good2", ScanChange::Different),
+            );
+            let info = layout
+                .back_up(&next_scan, &when(1), &formats, retention, false)
+                .unwrap();
+
+            assert!(info.successful());
+            assert_eq!(
+                b"good2",
+                std::fs::read(good_target.interpret().unwrap()).unwrap().as_slice()
+            );
+            assert!(partial_files(tmp.path()).is_empty());
+        }
+
+        #[test]
+        fn cleans_up_new_empty_subdirs_when_solo_backup_fails() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+
+            let mut layout = game_layout(tmp.path());
+            let formats = BackupFormats::default();
+            let retention = Retention::new(1, 0);
+            layout
+                .back_up(&scan(&good, &bad), &when(0), &formats, retention, false)
+                .unwrap();
+
+            let nested_dir = tmp.path().join("saves/new_subdir/deeper");
+            std::fs::create_dir_all(&nested_dir).unwrap();
+            std::fs::write(nested_dir.join("extra.sav"), b"extra").unwrap();
+            let extra = source(&nested_dir, "extra.sav");
+            make_bad_unreadable(tmp.path());
+
+            let info = layout
+                .back_up(&scan_three(&good, &bad, &extra), &when(1), &formats, retention, false)
+                .unwrap();
+
+            assert!(info.discarded);
+            assert!(partial_files(tmp.path()).is_empty());
+            let base = layout.path.clone();
+            let extra_target = layout.mapping.game_file(&base, &extra, SOLO);
+            assert!(
+                !extra_target.popped().exists(),
+                "newly created empty subdir should be removed on failure"
+            );
+        }
+
+        #[test]
+        fn prunes_redirected_failed_file_on_first_backup() {
+            let tmp = tempfile::tempdir().unwrap();
+            let saves = tmp.path().join("saves");
+            std::fs::create_dir_all(&saves).unwrap();
+            std::fs::write(saves.join("good.sav"), b"good").unwrap();
+            std::fs::create_dir_all(saves.join("bad.sav")).unwrap();
+            let good = source(&saves, "good.sav");
+            let bad = source(&saves, "bad.sav");
+            let redirected_bad = source(&tmp.path().join("redirected"), "bad.sav");
+
+            let mut first_scan = scan(&good, &bad);
+            first_scan.found_files.get_mut(&bad).unwrap().redirected = Some(redirected_bad.clone());
+
+            let mut layout = game_layout(tmp.path());
+            let info = layout
+                .back_up(
+                    &first_scan,
+                    &when(0),
+                    &BackupFormats::default(),
+                    Retention::new(1, 0),
+                    false,
+                )
+                .unwrap();
+
+            assert_eq!(1, info.failed_files.len());
+            assert!(!info.discarded);
+            let reloaded = IndividualMapping::load(&GameLayout::mapping_file(&layout.path)).unwrap();
+            assert!(
+                !reloaded.backups[0].files.contains_key(&redirected_bad.render()),
+                "redirected unreadable file must not be recorded in mapping.yaml"
+            );
+        }
+
+        #[test]
+        fn cleans_up_stale_staging_file_at_backup_root() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+
+            let mut layout = game_layout(tmp.path());
+            layout.path.create_dirs().unwrap();
+            let stale = layout.path.joined(format!("{}crash123", StrictPath::TEMP_FILE_PREFIX));
+            stale.write_with_content("leftover").unwrap();
+
+            // A stray staging file alone should not look like a missing mapping.yaml.
+            let loaded = BackupLayout::new(StrictPath::from(tmp.path().join("backups"))).game_layout("game");
+            assert_eq!(None, loaded.mapping_error_before_backup());
+
+            let info = layout
+                .back_up(
+                    &scan(&good, &bad),
+                    &when(0),
+                    &BackupFormats::default(),
+                    Retention::new(1, 0),
+                    false,
+                )
+                .unwrap();
+            assert!(info.successful());
+            assert!(!stale.exists(), "stale root staging file should be removed");
         }
     }
 

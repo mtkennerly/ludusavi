@@ -29,11 +29,14 @@ impl BackupError {
 pub struct BackupInfo {
     pub failed_files: HashMap<StrictPath, BackupError>,
     pub failed_registry: HashMap<RegistryItem, BackupError>,
+    /// True when the backup was discarded (e.g., to preserve an existing backup
+    /// after a partial failure), so no changes were committed.
+    pub discarded: bool,
 }
 
 impl BackupInfo {
     pub fn successful(&self) -> bool {
-        self.failed_files.is_empty() && self.failed_registry.is_empty()
+        !self.discarded && self.failed_files.is_empty() && self.failed_registry.is_empty()
     }
 
     pub fn total_failure(scan: &ScanInfo, error: BackupError) -> Self {

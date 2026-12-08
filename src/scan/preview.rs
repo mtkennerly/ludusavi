@@ -34,6 +34,9 @@ pub struct ScanInfo {
 
 impl ScanInfo {
     pub fn sum_bytes(&self, backup_info: Option<&BackupInfo>) -> u64 {
+        if backup_info.is_some_and(|x| x.discarded) {
+            return 0;
+        }
         let successful_bytes = self
             .found_files
             .values()
@@ -249,6 +252,9 @@ impl ScanInfo {
     }
 
     pub fn needs_cloud_sync(&self, backup_info: &BackupInfo) -> bool {
+        if backup_info.discarded {
+            return false;
+        }
         let changed = match self.overall_change() {
             ScanChange::New => true,
             ScanChange::Different => true,
@@ -272,6 +278,9 @@ impl ScanInfo {
     /// This is meant to be used for the GUI after a backup/restore,
     /// so we don't show the previous change state anymore.
     pub fn clear_processed_changes(&mut self, backup_info: &BackupInfo, scan_kind: ScanKind) {
+        if backup_info.discarded {
+            return;
+        }
         let resolve = |old: ScanChange, ignored: bool| match (scan_kind, ignored) {
             (ScanKind::Backup, true) => ScanChange::New,
             (ScanKind::Backup, false) => ScanChange::Same,
@@ -720,6 +729,18 @@ mod tests {
             ..Default::default()
         };
         assert!(scan.needs_cloud_sync(&partial_failure));
+
+        let discarded_failure = BackupInfo {
+            failed_files: hash_map! { file1.clone(): BackupError::Test },
+            discarded: true,
+            ..Default::default()
+        };
+        assert!(!scan.needs_cloud_sync(&discarded_failure));
+        assert_eq!(0, scan.sum_bytes(Some(&discarded_failure)));
+
+        let mut scan_copy = scan.clone();
+        scan_copy.clear_processed_changes(&discarded_failure, ScanKind::Backup);
+        assert_eq!(ScanChange::New, scan_copy.found_files[&file2].change);
 
         let total_failure = BackupInfo::total_failure(&scan, BackupError::Test);
         assert!(!scan.needs_cloud_sync(&total_failure));

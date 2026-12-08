@@ -665,7 +665,9 @@ impl App {
                             if scan_info.needs_cloud_sync(backup_info) {
                                 self.operation.add_syncable_game(scan_info.game_name.clone());
                             }
-                            self.invalidate_restore_entry(&scan_info.game_name);
+                            if !backup_info.discarded {
+                                self.invalidate_restore_entry(&scan_info.game_name);
+                            }
                             scan_info.clear_processed_changes(backup_info, SCAN_KIND);
                         }
 

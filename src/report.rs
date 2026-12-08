@@ -768,6 +768,7 @@ Overall:
                 failed_registry: hash_map! {
                     "HKEY_CURRENT_USER/Key1".into(): BackupError::Test
                 },
+                ..Default::default()
             }),
             &OperationStepDecision::Processed,
             &DuplicateDetector::default(),
@@ -1139,6 +1140,7 @@ Overall:
                 failed_registry: hash_map! {
                     "HKEY_CURRENT_USER/Key1".into(): BackupError::Test
                 },
+                ..Default::default()
             }),
             &OperationStepDecision::Processed,
             &DuplicateDetector::default(),

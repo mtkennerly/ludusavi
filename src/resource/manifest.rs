@@ -503,20 +503,10 @@ impl Manifest {
     }
 
     /// Readers must never see a partial or mixed file, so publish a complete temporary file by rename.
-    /// The temporary file has a random name and is created exclusively,
-    /// because sandboxed instances (e.g., Flatpak) can share a process ID.
     fn save_cache(cache_path: &StrictPath, cache: &ManifestCache) -> std::io::Result<()> {
-        use std::io::Write;
-
-        cache_path.create_parent_dir()?;
-
-        let path = cache_path.as_std_path_buf()?;
-        let folder = path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("manifest cache path has no parent folder"))?;
-        let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-        temp.write_all(&serde_json::to_vec(cache)?)?;
-        temp.persist(&path)?;
+        let staged = cache_path.stage()?;
+        staged.path().write_with_content(&serde_json::to_string(cache)?)?;
+        staged.commit()?;
         Ok(())
     }
 
