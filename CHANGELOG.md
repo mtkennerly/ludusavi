@@ -7,20 +7,33 @@
     This is supported for Wine specifically, not any other native Linux paths.
     ([Contributed by thedavidweng](https://github.com/mtkennerly/ludusavi/pull/614))
 
-    For more information, see [the help documentation](/docs/help/transfer-between-operating-systems.md).
-    As it is an experimental feature, it requires some manual configuration and has some caveats.
-
     When restoring into a Wine prefix, Ludusavi can also use prefixes detected from launchers and Steam,
     including non-Steam shortcuts, instead of only prefixes from custom game entries.
+    ([Contributed by matheusfaustino](https://github.com/mtkennerly/ludusavi/pull/654))
+
+    For more information, see [the help documentation](/docs/help/transfer-between-operating-systems.md).
+    As it is an experimental feature, it requires some manual configuration and has some caveats.
   * Ludusavi can now detect saves and Wine prefixes for the Faugus game launcher.
     It will automatically detect the standard Faugus root locations as well.
   * Epic roots now support the new Epic launcher (which is in beta as of this writing).
     This behavior triggers when you configure the root as the folder containing `installations.jsonl`.
     Ludusavi will also scan any associated Wine prefixes on Linux.
     ([Prototyped by sehraf](https://github.com/mtkennerly/ludusavi/issues/656))
+  * You can now enable an automatic backup watch mode,
+    where Ludusavi will watch for games to run and then back up when you quit the game.
+    This incorporates known game executables from the manifest and from launcher metadata,
+    plus you can specify executables manually as part of a custom game entry.
+
+    This is available in the GUI under `Other` -> `Backup` and in the CLI as `ludusavi watch`.
+
+    It's still recommended to pair this with [scheduled backups](/docs/help/backup-automation.md),
+    since not all games may be detected.
+
+    ([Prototyped by Kirkland-Pickles](https://github.com/mtkennerly/ludusavi/pull/668))
   * The Mac download now includes `Ludusavi.app` for more standard packaging,
     alongside a `ludusavi` symlink pointing to the inner executable.
     ([Contributed by marcodallagatta](https://github.com/mtkennerly/ludusavi/pull/642))
+  * GUI: Number inputs can be edited directly as text, instead of just using the plus/minus buttons.
   * GUI: Next to a custom game save path, there is a button to quickly insert manifest placeholders.
     ([Contributed by a1156883061](https://github.com/mtkennerly/ludusavi/pull/641))
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.
@@ -37,6 +50,14 @@
     The zip format writes a temporary archive before moving it into place.
     The first backup for a game is still recorded with the files that could be read.
     The next backup without failures applies the retention limit as usual.
+  * If a game's backup history file (`mapping.yaml`) could not be read or parsed
+    (or was missing while existing backups were present),
+    the next backup of that game treated the existing backups as leftovers and deleted them,
+    including locked ones, then reported success.
+    Ludusavi now refuses to back up that game (and skips syncing it to the cloud)
+    until the file is repaired/restored or the game's backup folder is moved,
+    so the existing backups are left alone.
+    ([Contributed by lyn1dev](https://github.com/mtkennerly/ludusavi/pull/672))
   * GUI: The duplicates filter can now be cleared from the status row,
     even when all matching games are hidden or their conflicts are resolved.
     ([Contributed by Zhong-fan](https://github.com/mtkennerly/ludusavi/pull/655))
@@ -50,8 +71,12 @@
   * CLI: `--full-limit 0` would result in no backups being created or retained.
     0 is now rejected before the command runs.
     ([Contributed by rleeon](https://github.com/mtkennerly/ludusavi/pull/647))
+  * CLI: `wrap --gui` now detaches the console on Windows.
+    ([Contributed by MeowLuckly](https://github.com/mtkennerly/ludusavi/pull/673))
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
+  * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
+  * GUI: Creating a new backup for a game now invalidates its cached entry on the Restore screen.
 * Changed:
   * Loading the primary manifest is faster after the first load.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/661))

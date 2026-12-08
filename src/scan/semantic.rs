@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use crate::{
     api::{Config, StrictPath},
     resource::{
-        config::Root,
-        manifest::{Manifest, Store},
+        config::{Integration, Root},
+        manifest::Manifest,
     },
     scan::{
-        Launchers, SteamShortcuts, TitleFinder,
+        Launchers, SteamShortcuts, TitleFinder, detected_game_prefixes,
         layout::{BackupSemantics, SemanticDirKind},
     },
 };
@@ -58,17 +58,23 @@ impl Wine {
             return None;
         }
 
-        // Find the first valid wine_prefix from a matching custom game,
-        // or else from the locally detected prefixes.
+        // Find the first valid wine_prefix from matching enabled custom games
+        // or else from locally detected prefixes.
         let configured_prefix = config
             .custom_games
             .iter()
-            .find(|cg| cg.name == game_name)
-            .and_then(|cg| {
-                cg.wine_prefix
-                    .iter()
-                    .filter(|wp| !wp.trim().is_empty())
-                    .find_map(|wp| Prefix::validated(&StrictPath::new(wp)))
+            .filter(|cg| !cg.ignore && cg.name == game_name)
+            .fold(None, |acc, cg| {
+                let next = || {
+                    cg.wine_prefix
+                        .iter()
+                        .filter(|wp| !wp.trim().is_empty())
+                        .find_map(|wp| Prefix::validated(&StrictPath::new(wp)))
+                };
+                match cg.integration {
+                    Integration::Override => next(),
+                    Integration::Extend => acc.or_else(next),
+                }
             });
         let detected = configured_prefix.is_none();
         let preferred_prefix = configured_prefix.or_else(|| detected_prefixes.iter().find_map(Prefix::validated));
@@ -114,27 +120,10 @@ impl PrefixCandidates {
         }
 
         for game in games {
-            for root in roots {
-                for prefix in launchers.get_game(root, game).filter_map(|x| x.prefix.as_ref()) {
-                    prefixes
-                        .entry(game.clone())
-                        .or_default()
-                        .extend(launcher_prefix_candidates(prefix));
-                }
-            }
-
-            let shortcut = steam_shortcuts.get(game).map(|x| x.id);
-            let ids: Vec<_> = match manifest.0.get(game) {
-                Some(x) => x.all_ids().steam(shortcut).collect(),
-                None => shortcut.into_iter().collect(),
-            };
-            for root in roots.iter().filter(|x| x.store() == Store::Steam) {
-                for id in &ids {
-                    prefixes
-                        .entry(game.clone())
-                        .or_default()
-                        .push(root.path().joined(format!("steamapps/compatdata/{id}/pfx")));
-                }
+            let detected =
+                detected_game_prefixes(game, manifest.0.get(game), roots, launchers, steam_shortcuts.get(game));
+            if !detected.is_empty() {
+                prefixes.insert(game.clone(), detected);
             }
         }
 
@@ -158,16 +147,49 @@ impl PrefixCandidates {
     }
 }
 
-/// A launcher's prefix may hold the real prefix in `pfx`, so that comes first.
-/// But if `pfx` links back to the prefix (e.g., with umu), then found files are recorded by
-/// their real path, so only the prefix itself is a candidate.
-fn launcher_prefix_candidates(prefix: &StrictPath) -> Vec<StrictPath> {
-    let mut candidates = vec![];
-    if !std::path::Path::new(prefix.raw()).join("pfx").is_symlink() {
-        candidates.push(prefix.joined("pfx"));
+/// Return the most specific recorded Wine prefix containing `stored_path`
+/// along with the remaining tail component count, if any.
+fn matching_wine_prefix<'a>(stored_path: &StrictPath, semantics: &'a BackupSemantics) -> Option<(&'a str, usize)> {
+    semantics
+        .directories
+        .iter()
+        .filter_map(|(dir, semantics)| {
+            if semantics.kind != SemanticDirKind::Wine {
+                return None;
+            }
+            let tail = stored_path.case_insensitive_tail_for(&StrictPath::new(dir.clone()))?;
+            Some((dir.as_str(), tail.len()))
+        })
+        .min_by_key(|(_, tail_len)| *tail_len)
+}
+
+/// Whether `stored_path` belongs to a Proton `pfx` (or nested Wine) prefix rather than
+/// a plain parent Wine prefix, used to break ties when two backed-up files collide on restore.
+pub fn is_proton_prefix_path(stored_path: &StrictPath, semantics: &[&BackupSemantics]) -> bool {
+    let best_match = semantics
+        .iter()
+        .filter_map(|sem| matching_wine_prefix(stored_path, sem).map(|(prefix, tail_len)| (prefix, tail_len, *sem)))
+        .min_by_key(|(_, tail_len, _)| *tail_len);
+
+    if let Some((prefix, _, sem)) = best_match {
+        let prefix_sp = StrictPath::new(prefix);
+        if prefix_sp
+            .leaf_lexical()
+            .is_some_and(|leaf| leaf.eq_ignore_ascii_case("pfx"))
+        {
+            return true;
+        }
+        return sem.directories.iter().any(|(other, other_sem)| {
+            other_sem.kind == SemanticDirKind::Wine
+                && other.as_str() != prefix
+                && prefix_sp
+                    .case_insensitive_tail_for(&StrictPath::new(other.clone()))
+                    .is_some()
+        });
     }
-    candidates.push(prefix.clone());
-    candidates
+
+    // Fallback for backups without recorded semantics (e.g., older backups or user redirects).
+    stored_path.render().to_ascii_lowercase().contains("/pfx/drive_c/")
 }
 
 /// Generate a redirect for restoring a file from a backup with Wine semantics.
@@ -181,43 +203,39 @@ pub fn generate_restore_redirect(
 ) -> Option<StrictPath> {
     let stored_raw = stored_path.raw();
 
-    // Prefer the most specific prefix, since one may be nested in another (e.g., `<prefix>/pfx`).
-    let wine_match = semantics
-        .directories
-        .iter()
-        .filter(|(dir, semantics)| {
-            semantics.kind == SemanticDirKind::Wine
-                && stored_path
-                    .case_insensitive_tail_for(&StrictPath::new((*dir).clone()))
-                    .is_some()
-        })
-        .max_by_key(|(dir, _)| dir.len());
-
-    if let Some((prefix_path, _)) = wine_match {
+    if let Some((prefix_path, _)) = matching_wine_prefix(stored_path, semantics) {
         // Linux/Wine backup → Windows restore: preferred_prefix is None, known_folders is Some.
         if let Some(kf) = &context.known_folders
             && context.preferred_prefix.is_none()
         {
-            let prefix_sp = StrictPath::new(prefix_path.clone());
-            let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path)?;
-            let semantic = convert::wine_physical_to_semantic(stored_path, &prefix_sp, &wine_user)?;
+            let prefix_sp = StrictPath::new(prefix_path);
+            let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path);
+            let semantic = convert::wine_physical_to_semantic(stored_path, &prefix_sp, wine_user.as_deref())?;
             return materialize_to_windows(&semantic, kf);
         }
 
-        // Wine backup → Wine restore (different prefix):
+        // Wine backup → Wine restore (same or different prefix):
         // Use semantic conversion to handle username changes correctly.
         if let Some(prefix) = &context.preferred_prefix {
-            let prefix_sp = StrictPath::new(prefix_path.clone());
-            // The original prefix still exists, so keep the original path,
-            // unless the user explicitly configured a different prefix for this game.
-            if context.detected && Prefix::validated(&prefix_sp).is_some() {
-                return None;
-            }
-            let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path)?;
-            if let Some(semantic) = convert::wine_physical_to_semantic(stored_path, &prefix_sp, &wine_user)
-                .and_then(|s| materialize_to_wine(&s, prefix))
+            let prefix_sp = StrictPath::new(prefix_path);
+            let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path);
+            // If the original prefix still exists, stay in it unless the user
+            // explicitly configured a different prefix for this game.
+            let target_prefix = if context.detected
+                && let Some(existing) = Prefix::validated(&prefix_sp)
             {
-                return Some(semantic);
+                if wine_user.is_none() || wine_user.as_deref() == Some(existing.wine_user.as_str()) {
+                    return None;
+                }
+                existing
+            } else {
+                prefix.clone()
+            };
+            if let Some(target) = convert::wine_physical_to_semantic(stored_path, &prefix_sp, wine_user.as_deref())
+                .and_then(|s| materialize_to_wine(&s, &target_prefix))
+                && target.render() != stored_path.render()
+            {
+                return Some(target);
             }
         }
     }
@@ -375,6 +393,127 @@ mod tests {
     }
 
     #[test]
+    fn remaps_username_when_original_prefix_exists_with_different_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_prefix(tmp.path(), "newuser");
+        make_prefix(&tmp.path().join("pfx"), "steamuser");
+        let prefix = StrictPath::from(tmp.path());
+        let wine = env("game", &prefix).for_game("game", &config()).unwrap();
+
+        let semantics = BackupSemantics {
+            directories: [(
+                prefix.render(),
+                crate::scan::layout::DirectorySemantics {
+                    kind: SemanticDirKind::Wine,
+                },
+            )]
+            .into(),
+        };
+        assert_eq!(
+            Some(StrictPath::new(format!(
+                "{}/drive_c/users/newuser/AppData/Roaming/game/save.dat",
+                prefix.render()
+            ))),
+            generate_restore_redirect(
+                &StrictPath::new(format!(
+                    "{}/drive_c/users/olduser/AppData/Roaming/game/save.dat",
+                    prefix.render()
+                )),
+                &semantics,
+                &wine,
+            )
+        );
+    }
+
+    #[test]
+    fn preserves_public_and_program_data_paths_on_wine_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_prefix(tmp.path(), "deck");
+        let prefix = StrictPath::from(tmp.path());
+        let wine = env("game", &prefix).for_game("game", &config()).unwrap();
+
+        let existing_semantics = BackupSemantics {
+            directories: [(
+                prefix.render(),
+                crate::scan::layout::DirectorySemantics {
+                    kind: SemanticDirKind::Wine,
+                },
+            )]
+            .into(),
+        };
+        assert_eq!(
+            None,
+            generate_restore_redirect(
+                &StrictPath::new(format!(
+                    "{}/drive_c/users/Public/Documents/game/save.dat",
+                    prefix.render()
+                )),
+                &existing_semantics,
+                &wine,
+            )
+        );
+
+        let remote_prefix = "/home/other/prefix";
+        let remote_semantics = BackupSemantics {
+            directories: [(
+                remote_prefix.to_string(),
+                crate::scan::layout::DirectorySemantics {
+                    kind: SemanticDirKind::Wine,
+                },
+            )]
+            .into(),
+        };
+        assert_eq!(
+            Some(StrictPath::new(format!(
+                "{}/drive_c/users/Public/Documents/game/save.dat",
+                prefix.raw()
+            ))),
+            generate_restore_redirect(
+                &StrictPath::new(format!("{remote_prefix}/drive_c/users/Public/Documents/game/save.dat")),
+                &remote_semantics,
+                &wine,
+            )
+        );
+        assert_eq!(
+            Some(StrictPath::new(format!(
+                "{}/drive_c/ProgramData/game/save.dat",
+                prefix.raw()
+            ))),
+            generate_restore_redirect(
+                &StrictPath::new(format!("{remote_prefix}/drive_c/ProgramData/game/save.dat")),
+                &remote_semantics,
+                &wine,
+            )
+        );
+
+        let windows_ctx = Wine {
+            preferred_prefix: None,
+            detected: true,
+            known_folders: Some(KnownFolders {
+                public: Some("C:/Users/Public".to_string()),
+                program_data: Some("C:/ProgramData".to_string()),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            Some(StrictPath::new("C:/Users/Public/Documents/game/save.dat")),
+            generate_restore_redirect(
+                &StrictPath::new(format!("{remote_prefix}/drive_c/users/Public/Documents/game/save.dat")),
+                &remote_semantics,
+                &windows_ctx,
+            )
+        );
+        assert_eq!(
+            Some(StrictPath::new("C:/ProgramData/game/save.dat")),
+            generate_restore_redirect(
+                &StrictPath::new(format!("{remote_prefix}/drive_c/ProgramData/game/save.dat")),
+                &remote_semantics,
+                &windows_ctx,
+            )
+        );
+    }
+
+    #[test]
     fn configured_prefix_overrides_original_prefix() {
         let original = tempfile::tempdir().unwrap();
         make_prefix(original.path(), "deck");
@@ -418,29 +557,8 @@ mod tests {
     }
 
     #[test]
-    fn launcher_prefix_tries_pfx_first() {
-        let tmp = tempfile::tempdir().unwrap();
-        let prefix = StrictPath::from(tmp.path());
-
-        assert_eq!(
-            vec![prefix.joined("pfx"), prefix.clone()],
-            launcher_prefix_candidates(&prefix)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn launcher_prefix_skips_pfx_that_links_back() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(tmp.path(), tmp.path().join("pfx")).unwrap();
-        let prefix = StrictPath::from(tmp.path());
-
-        assert_eq!(vec![prefix.clone()], launcher_prefix_candidates(&prefix));
-    }
-
-    #[test]
     fn restores_into_local_steam_shortcut_prefix() {
-        use crate::scan::steam::SteamShortcut;
+        use crate::{resource::manifest::Store, scan::steam::SteamShortcut};
 
         let tmp = tempfile::tempdir().unwrap();
         make_prefix(&tmp.path().join("steamapps/compatdata/4000000001/pfx"), "steamuser");
@@ -455,6 +573,7 @@ mod tests {
                 SteamShortcut {
                     id: 4000000001,
                     start_dir: None,
+                    exe: None,
                 },
             ),
             &["game".to_string()],
@@ -486,5 +605,124 @@ mod tests {
                 &wine,
             )
         );
+    }
+
+    #[test]
+    fn is_proton_prefix_path_prefers_pfx_and_nested_wine_prefixes() {
+        let semantics = BackupSemantics {
+            directories: [
+                (
+                    "/home/deck/prefix".to_string(),
+                    crate::scan::layout::DirectorySemantics {
+                        kind: SemanticDirKind::Wine,
+                    },
+                ),
+                (
+                    "/home/deck/prefix/pfx".to_string(),
+                    crate::scan::layout::DirectorySemantics {
+                        kind: SemanticDirKind::Wine,
+                    },
+                ),
+            ]
+            .into(),
+        };
+
+        assert!(!is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/drive_c/users/deck/save.dat"),
+            &[&semantics],
+        ));
+        assert!(is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/pfx/drive_c/users/steamuser/save.dat"),
+            &[&semantics],
+        ));
+        assert!(is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/pfx/drive_d/game/save.dat"),
+            &[&semantics],
+        ));
+
+        // Fallback when no Wine semantics are recorded.
+        let empty = BackupSemantics::default();
+        assert!(is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/pfx/drive_c/users/steamuser/save.dat"),
+            &[&empty],
+        ));
+        assert!(!is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/drive_c/users/deck/save.dat"),
+            &[&empty],
+        ));
+    }
+
+    #[test]
+    fn disabled_custom_game_does_not_override_detected_prefix() {
+        let detected_dir = tempfile::tempdir().unwrap();
+        make_prefix(&detected_dir.path().join("pfx"), "steamuser");
+        let detected = StrictPath::from(detected_dir.path());
+
+        let configured_dir = tempfile::tempdir().unwrap();
+        make_prefix(configured_dir.path(), "customuser");
+        let configured = StrictPath::from(configured_dir.path());
+
+        let mut config = config();
+        config.custom_games.push(crate::resource::config::CustomGame {
+            name: "game".to_string(),
+            ignore: true,
+            wine_prefix: vec![configured.render()],
+            ..Default::default()
+        });
+
+        let wine = env("game", &detected).for_game("game", &config).unwrap();
+        assert!(wine.detected);
+        assert_eq!(detected.joined("pfx"), wine.preferred_prefix.unwrap().path);
+    }
+
+    #[test]
+    fn multiple_custom_game_entries_respect_integration_order() {
+        let first_dir = tempfile::tempdir().unwrap();
+        make_prefix(first_dir.path(), "user1");
+        let first = StrictPath::from(first_dir.path());
+
+        let second_dir = tempfile::tempdir().unwrap();
+        make_prefix(second_dir.path(), "user2");
+        let second = StrictPath::from(second_dir.path());
+
+        // Extend keeps earlier prefixes first and falls back to later ones.
+        let mut extend_config = config();
+        extend_config.custom_games = vec![
+            crate::resource::config::CustomGame {
+                name: "game".to_string(),
+                integration: Integration::Extend,
+                wine_prefix: vec!["/nonexistent/prefix".to_string()],
+                ..Default::default()
+            },
+            crate::resource::config::CustomGame {
+                name: "game".to_string(),
+                integration: Integration::Extend,
+                wine_prefix: vec![second.render()],
+                ..Default::default()
+            },
+        ];
+        let wine = PrefixCandidates::default().for_game("game", &extend_config).unwrap();
+        assert!(!wine.detected);
+        assert_eq!(second.render(), wine.preferred_prefix.unwrap().path.render());
+
+        // Override replaces prefixes from earlier entries.
+        let mut override_config = config();
+        override_config.custom_games = vec![
+            crate::resource::config::CustomGame {
+                name: "game".to_string(),
+                integration: Integration::Extend,
+                wine_prefix: vec![first.render()],
+                ..Default::default()
+            },
+            crate::resource::config::CustomGame {
+                name: "game".to_string(),
+                integration: Integration::Override,
+                wine_prefix: vec![second.render()],
+                ..Default::default()
+            },
+        ];
+        let wine = PrefixCandidates::default().for_game("game", &override_config).unwrap();
+        assert!(!wine.detected);
+        assert_eq!(second.render(), wine.preferred_prefix.unwrap().path.render());
     }
 }

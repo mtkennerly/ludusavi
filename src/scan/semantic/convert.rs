@@ -184,21 +184,22 @@ fn extract_drive_path(rendered: &str) -> Option<semantic::Path> {
 pub fn wine_physical_to_semantic(
     physical: &StrictPath,
     prefix_path: &StrictPath,
-    wine_user: &str,
+    wine_user: Option<&str>,
 ) -> Option<semantic::Path> {
     let relative = physical.case_insensitive_tail_for(prefix_path)?.join("/");
-
-    let user_prefix = format!("drive_c/users/{}", wine_user.to_ascii_lowercase());
     let relative_lower = relative.to_ascii_lowercase();
 
-    if relative_lower.starts_with(&user_prefix) {
-        let after_user = &relative[user_prefix.len()..];
-        if after_user.is_empty() || !after_user.starts_with('/') {
-            return None;
-        }
-        let sub_path = &after_user[1..];
+    if let Some(wine_user) = wine_user {
+        let user_prefix = format!("drive_c/users/{}", wine_user.to_ascii_lowercase());
+        if relative_lower.starts_with(&user_prefix) {
+            let after_user = &relative[user_prefix.len()..];
+            if after_user.is_empty() || !after_user.starts_with('/') {
+                return None;
+            }
+            let sub_path = &after_user[1..];
 
-        return classify_windows_user_subpath(sub_path);
+            return classify_windows_user_subpath(sub_path);
+        }
     }
 
     let public_prefix = "drive_c/users/public";
@@ -518,7 +519,7 @@ mod tests {
         let physical = StrictPath::new(
             "/home/deck/Prefixes/Alan Wake/drive_c/users/steamuser/Documents/Remedy/Alan Wake/save.dat",
         );
-        let result = wine_physical_to_semantic(&physical, &prefix, "steamuser").unwrap();
+        let result = wine_physical_to_semantic(&physical, &prefix, Some("steamuser")).unwrap();
         assert_eq!(result.base, semantic::Base::WinDocuments);
         assert_eq!(result.tail, "Remedy/Alan Wake/save.dat");
     }
@@ -527,7 +528,7 @@ mod tests {
     fn wine_appdata_roaming() {
         let prefix = StrictPath::new("/home/deck/Prefixes/Game");
         let physical = StrictPath::new("/home/deck/Prefixes/Game/drive_c/users/deck/AppData/Roaming/Game/save.dat");
-        let result = wine_physical_to_semantic(&physical, &prefix, "deck").unwrap();
+        let result = wine_physical_to_semantic(&physical, &prefix, Some("deck")).unwrap();
         assert_eq!(result.base, semantic::Base::WinAppData);
         assert_eq!(result.tail, "Game/save.dat");
     }
@@ -537,7 +538,7 @@ mod tests {
         let prefix = StrictPath::new("/home/deck/Prefixes/Game");
         let physical =
             StrictPath::new("/home/deck/Prefixes/Game/drive_c/users/steamuser/Application Data/Game/save.dat");
-        let result = wine_physical_to_semantic(&physical, &prefix, "steamuser").unwrap();
+        let result = wine_physical_to_semantic(&physical, &prefix, Some("steamuser")).unwrap();
         assert_eq!(result.base, semantic::Base::WinAppData);
         assert_eq!(result.tail, "Game/save.dat");
     }
@@ -548,7 +549,7 @@ mod tests {
         let physical = StrictPath::new(
             "/home/deck/Prefixes/Game/drive_c/users/steamuser/Local Settings/Application Data/Game/save.dat",
         );
-        let result = wine_physical_to_semantic(&physical, &prefix, "steamuser").unwrap();
+        let result = wine_physical_to_semantic(&physical, &prefix, Some("steamuser")).unwrap();
         assert_eq!(result.base, semantic::Base::WinLocalAppData);
         assert_eq!(result.tail, "Game/save.dat");
     }
@@ -557,16 +558,25 @@ mod tests {
     fn wine_xp_alias_my_documents() {
         let prefix = StrictPath::new("/home/deck/Prefixes/Game");
         let physical = StrictPath::new("/home/deck/Prefixes/Game/drive_c/users/steamuser/My Documents/Game/save.dat");
-        let result = wine_physical_to_semantic(&physical, &prefix, "steamuser").unwrap();
+        let result = wine_physical_to_semantic(&physical, &prefix, Some("steamuser")).unwrap();
         assert_eq!(result.base, semantic::Base::WinDocuments);
         assert_eq!(result.tail, "Game/save.dat");
+    }
+
+    #[test]
+    fn wine_public() {
+        let prefix = StrictPath::new("/home/deck/Prefixes/Game");
+        let physical = StrictPath::new("/home/deck/Prefixes/Game/drive_c/users/Public/Documents/Game/save.dat");
+        let result = wine_physical_to_semantic(&physical, &prefix, None).unwrap();
+        assert_eq!(result.base, semantic::Base::WinPublic);
+        assert_eq!(result.tail, "Documents/Game/save.dat");
     }
 
     #[test]
     fn wine_programdata() {
         let prefix = StrictPath::new("/home/deck/Prefixes/Game");
         let physical = StrictPath::new("/home/deck/Prefixes/Game/drive_c/ProgramData/Game/save.dat");
-        let result = wine_physical_to_semantic(&physical, &prefix, "steamuser").unwrap();
+        let result = wine_physical_to_semantic(&physical, &prefix, None).unwrap();
         assert_eq!(result.base, semantic::Base::WinProgramData);
         assert_eq!(result.tail, "Game/save.dat");
     }
@@ -575,7 +585,7 @@ mod tests {
     fn wine_drive_d() {
         let prefix = StrictPath::new("/home/deck/Prefixes/Game");
         let physical = StrictPath::new("/home/deck/Prefixes/Game/drive_d/Games/save.dat");
-        let result = wine_physical_to_semantic(&physical, &prefix, "steamuser").unwrap();
+        let result = wine_physical_to_semantic(&physical, &prefix, None).unwrap();
         assert_eq!(result.base, semantic::Base::WinDrive('d'));
         assert_eq!(result.tail, "Games/save.dat");
     }
@@ -584,7 +594,7 @@ mod tests {
     fn wine_case_insensitive() {
         let prefix = StrictPath::new("/home/deck/Prefixes/Game");
         let physical = StrictPath::new("/home/deck/Prefixes/Game/DRIVE_C/users/steamuser/documents/game/save.dat");
-        let result = wine_physical_to_semantic(&physical, &prefix, "steamuser").unwrap();
+        let result = wine_physical_to_semantic(&physical, &prefix, Some("steamuser")).unwrap();
         assert_eq!(result.base, semantic::Base::WinDocuments);
         assert_eq!(result.tail, "game/save.dat");
     }
@@ -595,7 +605,7 @@ mod tests {
         // we should use the lexical path for classification.
         let prefix = StrictPath::new("/home/deck/Prefixes/Game");
         let physical = StrictPath::new("/home/deck/Prefixes/Game/drive_c/users/steamuser/Documents/Game/save.dat");
-        let result = wine_physical_to_semantic(&physical, &prefix, "steamuser").unwrap();
+        let result = wine_physical_to_semantic(&physical, &prefix, Some("steamuser")).unwrap();
         assert_eq!(result.base, semantic::Base::WinDocuments);
         assert_eq!(result.tail, "Game/save.dat");
     }

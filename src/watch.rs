@@ -1,0 +1,1097 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    path::CommonPath,
+    prelude::StrictPath,
+    resource::{
+        config::{AutomaticBackup, Config, Root},
+        manifest::{Game, GameFileEntry, GameLaunchEntry, Manifest, Os, Store, placeholder},
+    },
+    scan::{Launchers, SteamShortcut, SteamShortcuts},
+};
+
+pub const INDEX_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 5);
+
+const IGNORED_HELPER_EXES: &[&str] = &[
+    "unitycrashhandler32.exe",
+    "unitycrashhandler64.exe",
+    "crashpad_handler.exe",
+    "crashpad_handler",
+    "crashreportclient.exe",
+    "crashreportclienteditor.exe",
+    "ueprereqsetup_x64.exe",
+    "ueprereqsetup_x86.exe",
+    "dxsetup.exe",
+    "vcredist_x64.exe",
+    "vcredist_x86.exe",
+    "vc_redist.x64.exe",
+    "vc_redist.x86.exe",
+];
+
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    revision: u64,
+    exit_delay: Duration,
+    running: BTreeSet<String>,
+    pending: BTreeMap<String, Instant>,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        Self::new(AutomaticBackup::default().exit_delay_duration())
+    }
+}
+
+impl Monitor {
+    pub fn new(exit_delay: Duration) -> Self {
+        Self {
+            revision: 0,
+            exit_delay,
+            running: BTreeSet::new(),
+            pending: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_exit_delay(&mut self, exit_delay: Duration) {
+        self.exit_delay = exit_delay;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.running.clear();
+        self.pending.clear();
+    }
+
+    pub fn observe(&mut self, running: BTreeSet<String>, now: Instant) {
+        for game in self.running.difference(&running) {
+            log::info!(
+                "Game process exited; scheduling backup in {}s: {game}",
+                self.exit_delay.as_secs()
+            );
+            self.pending.insert(game.clone(), now + self.exit_delay);
+        }
+        for game in &running {
+            if self.pending.remove(game).is_some() {
+                log::debug!("Game process restarted; cancelling pending backup: {game}");
+            }
+        }
+        for game in running.difference(&self.running) {
+            log::info!("Game process detected: {game}");
+        }
+
+        self.running = running;
+    }
+
+    pub fn ready(&self, now: Instant) -> Vec<String> {
+        self.pending
+            .iter()
+            .filter(|(_, ready)| **ready <= now)
+            .map(|(game, _)| game.clone())
+            .collect()
+    }
+
+    pub fn consume(&mut self, game: &str) {
+        self.pending.remove(game);
+    }
+
+    pub fn running(&self) -> &BTreeSet<String> {
+        &self.running
+    }
+
+    pub fn pending(&self) -> impl Iterator<Item = &str> {
+        self.pending.keys().map(String::as_str)
+    }
+}
+
+/// Convert a `StrictPath` into a normalized comparison key for matching process paths.
+/// Uses `StrictPath`'s analysis/resolution for slashes, `~`, placeholders, and verbatim disk prefixes,
+/// then strips Windows `//?/UNC/` prefixes and applies OS-appropriate case folding.
+fn path_key(path: &StrictPath, os: Os) -> Option<String> {
+    let resolved = if os == Os::HOST {
+        path.interpret_nearest().or_else(|_| path.try_resolve()).ok()?
+    } else {
+        path.render()
+    };
+    let resolved_path = StrictPath::new(&resolved);
+    if !resolved_path.is_absolute() {
+        return None;
+    }
+
+    let rendered = resolved_path.render();
+    let stripped = if let Some(rest) = rendered
+        .strip_prefix("//?/UNC/")
+        .or_else(|| rendered.strip_prefix("//?/unc/"))
+        .or_else(|| rendered.strip_prefix(r"\\?\UNC\"))
+        .or_else(|| rendered.strip_prefix(r"\\?\unc\"))
+    {
+        format!("//{}", rest.replace('\\', "/"))
+    } else {
+        rendered.replace('\\', "/")
+    };
+
+    let trimmed = if stripped.len() > 1 && !stripped.ends_with(":/") {
+        stripped.trim_end_matches('/')
+    } else {
+        stripped.as_str()
+    };
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if os.is_case_sensitive() {
+        Some(trimmed.to_string())
+    } else {
+        Some(trimmed.to_lowercase())
+    }
+}
+
+fn std_path_key(path: &Path, os: Os) -> Option<String> {
+    path_key(&StrictPath::from(path), os)
+}
+
+fn as_dir_key(key: &str) -> String {
+    if key.ends_with('/') {
+        key.to_string()
+    } else {
+        format!("{key}/")
+    }
+}
+
+fn is_ignored_helper_exe(normalized_path: &str) -> bool {
+    let Some(file_name) = normalized_path.rsplit('/').next() else {
+        return false;
+    };
+    let lower = file_name.to_lowercase();
+    IGNORED_HELPER_EXES.contains(&lower.as_str()) || lower.starts_with("unins")
+}
+
+fn launch_entries_match_os(entries: &[GameLaunchEntry], host_os: Os) -> bool {
+    if entries.is_empty() {
+        return true;
+    }
+    entries.iter().any(|entry| {
+        if entry.when.is_empty() {
+            return true;
+        }
+        entry.when.iter().any(|when| match when.os {
+            None => true,
+            Some(os) if os == host_os => true,
+            // Linux commonly runs Windows games via Wine/Proton.
+            Some(Os::Windows) if host_os == Os::Linux => true,
+            _ => false,
+        })
+    })
+}
+
+fn is_app_bundle_path(normalized_path: &str) -> bool {
+    normalized_path.to_lowercase().ends_with(".app")
+}
+
+fn is_windows_exe_path(normalized_path: &str) -> bool {
+    normalized_path.to_lowercase().ends_with(".exe")
+}
+
+#[derive(Clone, Debug)]
+struct DirTarget {
+    /// Normalized directory path ending with `/`.
+    dir: String,
+    /// Canonical game name in the manifest.
+    game: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Index {
+    /// Target OS used when building and matching keys.
+    /// Stored on the struct so unit tests can exercise other OS logic.
+    host_os: Os,
+    /// Normalized executable path -> canonical game names.
+    exact_exes: HashMap<String, BTreeSet<String>>,
+    /// Lowercased executable path -> canonical game names (used on Linux for Wine/Proton `.exe` matching).
+    exact_exes_ci: HashMap<String, BTreeSet<String>>,
+    /// macOS `.app/Contents/MacOS/` directories -> canonical game name, sorted longest path first.
+    app_bundles: Vec<DirTarget>,
+    /// Launcher-discovered install directories -> canonical game name, sorted longest path first.
+    install_dirs: Vec<DirTarget>,
+    /// Lowercased install directories -> canonical game name (used on Linux for Wine/Proton matching).
+    install_dirs_ci: Vec<DirTarget>,
+    /// Lowercased `<wine-prefix>/drive_c/` directories -> canonical game name (used on Linux for `C:\` Wine paths).
+    wine_drive_c_dirs: Vec<DirTarget>,
+    /// Steam App ID -> canonical game name.
+    steam_ids: HashMap<u32, String>,
+    /// Canonical names of all games that have at least one detection target.
+    watched_games: BTreeSet<String>,
+}
+
+fn file_entry_matches_os(entry: &GameFileEntry, host_os: Os) -> bool {
+    if entry.when.is_empty() {
+        return true;
+    }
+    entry.when.iter().any(|constraint| match constraint.os {
+        None => true,
+        Some(os) if os == host_os => true,
+        Some(Os::Windows) if host_os == Os::Linux => true,
+        _ => false,
+    })
+}
+
+fn game_has_data_to_back_up(
+    game: &Game,
+    shortcut: Option<&SteamShortcut>,
+    host_os: Os,
+    has_steam_root: bool,
+    has_wine_root: bool,
+) -> bool {
+    let has_files = game.files.values().any(|entry| file_entry_matches_os(entry, host_os));
+    let has_registry = !game.registry.is_empty()
+        && (host_os == Os::Windows || host_os == Os::Linux || has_wine_root || !game.wine_prefix.is_empty());
+    let has_steam_data = has_steam_root && game.all_ids().steam(shortcut.map(|x| x.id)).next().is_some();
+
+    has_files || has_registry || has_steam_data
+}
+
+impl Index {
+    pub fn build(
+        config: &Config,
+        manifest: &Manifest,
+        roots: &[Root],
+        launchers: &Launchers,
+        steam_shortcuts: &SteamShortcuts,
+        existing_backups: &BTreeSet<String>,
+        only_games: Option<&HashSet<String>>,
+    ) -> Self {
+        Self::build_inner(
+            Os::HOST,
+            config,
+            manifest,
+            roots,
+            launchers,
+            steam_shortcuts,
+            existing_backups,
+            only_games,
+        )
+    }
+
+    fn build_inner(
+        host_os: Os,
+        config: &Config,
+        manifest: &Manifest,
+        roots: &[Root],
+        launchers: &Launchers,
+        steam_shortcuts: &SteamShortcuts,
+        existing_backups: &BTreeSet<String>,
+        only_games: Option<&HashSet<String>>,
+    ) -> Self {
+        let mut index = Self {
+            host_os,
+            ..Default::default()
+        };
+        let has_steam_root = roots.iter().any(|root| root.store() == Store::Steam);
+        let has_wine_root = roots.iter().any(|root| root.store() == Store::OtherWine);
+
+        let mut excluded_dirs = HashSet::new();
+        for root in roots {
+            if let Some(key) = path_key(root.path(), host_os) {
+                excluded_dirs.insert(as_dir_key(&key));
+            }
+            if let Some(key) = path_key(&root.games_path(), host_os) {
+                excluded_dirs.insert(as_dir_key(&key));
+            }
+        }
+        if let Some(home) = CommonPath::Home.get()
+            && let Some(key) = path_key(&StrictPath::new(home), host_os)
+        {
+            excluded_dirs.insert(as_dir_key(&key));
+        }
+
+        let mut install_dirs_by_game: HashMap<String, Vec<StrictPath>> = HashMap::new();
+        let mut prefixes_by_game: HashMap<String, Vec<StrictPath>> = HashMap::new();
+
+        for (game_name, entry) in launchers.all_games() {
+            if let Some(install_dir) = &entry.install_dir {
+                install_dirs_by_game
+                    .entry(game_name.to_string())
+                    .or_default()
+                    .push(install_dir.clone());
+            }
+            if let Some(prefix) = &entry.prefix {
+                prefixes_by_game
+                    .entry(game_name.to_string())
+                    .or_default()
+                    .push(prefix.clone());
+            }
+        }
+
+        for (game_name, shortcut) in steam_shortcuts.iter() {
+            if let Some(start_dir) = &shortcut.start_dir {
+                install_dirs_by_game
+                    .entry(game_name.to_string())
+                    .or_default()
+                    .push(start_dir.clone());
+            }
+        }
+
+        let mut seen_install_dirs: HashSet<(String, String)> = HashSet::new();
+        let mut seen_app_bundles: HashSet<(String, String)> = HashSet::new();
+        let mut seen_wine_prefixes: HashSet<(String, String)> = HashSet::new();
+
+        for (game_name, game) in manifest.processable_games() {
+            if let Some(allowed) = only_games
+                && !allowed.contains(game_name)
+            {
+                continue;
+            }
+            if only_games.is_none() {
+                if !config.is_game_enabled_for_backup(game_name) {
+                    log::trace!("[{game_name}] skipped from watch index: disabled for backup");
+                    continue;
+                }
+                let has_backup = existing_backups.contains(game_name);
+                if config.backup.filter.excludes(false, has_backup, &game.cloud) {
+                    log::trace!("[{game_name}] skipped from watch index: excluded by cloud filter");
+                    continue;
+                }
+            }
+
+            let shortcut = steam_shortcuts.get(game_name);
+            if !game_has_data_to_back_up(game, shortcut, host_os, has_steam_root, has_wine_root) {
+                log::trace!("[{game_name}] skipped from watch index: no backupable save definitions");
+                continue;
+            }
+            let mut game_has_target = false;
+
+            for steam_id in game.all_ids().steam(shortcut.map(|x| x.id)) {
+                index.steam_ids.entry(steam_id).or_insert_with(|| game_name.clone());
+                game_has_target = true;
+            }
+
+            let game_install_dirs = install_dirs_by_game.get(game_name);
+
+            let mut register_exe = |path: &StrictPath| {
+                if let Some(key) = path_key(path, host_os) {
+                    if host_os == Os::Mac && is_app_bundle_path(&key) {
+                        // On macOS, `.app` bundle executables live under `Contents/MacOS/`.
+                        let dir = format!("{}contents/macos/", as_dir_key(&key));
+                        if seen_app_bundles.insert((dir.clone(), game_name.clone())) {
+                            log::trace!("[{game_name}] registered macOS app bundle watch dir: {dir}");
+                            index.app_bundles.push(DirTarget {
+                                dir,
+                                game: game_name.clone(),
+                            });
+                        }
+                    } else {
+                        log::trace!("[{game_name}] registered exact watch executable: {key}");
+                        index
+                            .exact_exes
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(game_name.clone());
+                        if host_os == Os::Linux && is_windows_exe_path(&key) {
+                            index
+                                .exact_exes_ci
+                                .entry(key.to_lowercase())
+                                .or_default()
+                                .insert(game_name.clone());
+                        }
+                    }
+                    game_has_target = true;
+                } else {
+                    log::debug!(
+                        "[{game_name}] ignoring non-absolute or unresolvable watch executable: '{}'",
+                        path.raw()
+                    );
+                }
+            };
+
+            for (template, entries) in &game.launch {
+                let template = template.trim();
+                if template.is_empty() {
+                    continue;
+                }
+                if !launch_entries_match_os(entries, host_os) {
+                    log::trace!("[{game_name}] skipping launch entry for other OS: '{template}'");
+                    continue;
+                }
+
+                if template.contains(placeholder::BASE) {
+                    if let Some(dirs) = game_install_dirs {
+                        for dir in dirs {
+                            let expanded = template.replace(placeholder::BASE, &dir.render());
+                            register_exe(&StrictPath::new(expanded));
+                        }
+                    } else {
+                        log::trace!(
+                            "[{game_name}] skipping <base> launch entry '{template}': no install directory found"
+                        );
+                    }
+                } else {
+                    register_exe(&StrictPath::new(template));
+                }
+            }
+
+            if let Some(exe) = shortcut.and_then(|s| s.exe.as_ref()) {
+                register_exe(exe);
+            }
+
+            if let Some(dirs) = game_install_dirs {
+                for dir in dirs {
+                    if let Some(key) = path_key(dir, host_os) {
+                        let dir_key = as_dir_key(&key);
+                        if excluded_dirs.contains(&dir_key) || dir_key == "/" || dir_key.ends_with(":/") {
+                            log::debug!(
+                                "[{game_name}] skipping install directory watch target (matches root/home): {dir_key}"
+                            );
+                            continue;
+                        }
+                        if seen_install_dirs.insert((dir_key.clone(), game_name.clone())) {
+                            log::trace!("[{game_name}] registered install directory watch target: {dir_key}");
+                            index.install_dirs.push(DirTarget {
+                                dir: dir_key.clone(),
+                                game: game_name.clone(),
+                            });
+                            if host_os == Os::Linux {
+                                index.install_dirs_ci.push(DirTarget {
+                                    dir: dir_key.to_lowercase(),
+                                    game: game_name.clone(),
+                                });
+                            }
+                            game_has_target = true;
+                        }
+                    }
+                }
+            }
+
+            if host_os == Os::Linux {
+                let wine_prefixes = prefixes_by_game
+                    .get(game_name)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .chain(game.wine_prefix.iter().map(StrictPath::new));
+
+                for prefix in wine_prefixes {
+                    let drive_c = prefix.joined("drive_c");
+                    if let Some(key) = path_key(&drive_c, host_os) {
+                        let dir_key = as_dir_key(&key.to_lowercase());
+                        if seen_wine_prefixes.insert((dir_key.clone(), game_name.clone())) {
+                            log::trace!("[{game_name}] registered Wine drive_c watch dir: {dir_key}");
+                            index.wine_drive_c_dirs.push(DirTarget {
+                                dir: dir_key,
+                                game: game_name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if game_has_target {
+                index.watched_games.insert(game_name.clone());
+            }
+        }
+
+        // Longest path first so nested install directories match the most specific game.
+        index.app_bundles.sort_by_key(|t| std::cmp::Reverse(t.dir.len()));
+        index.install_dirs.sort_by_key(|t| std::cmp::Reverse(t.dir.len()));
+        index.install_dirs_ci.sort_by_key(|t| std::cmp::Reverse(t.dir.len()));
+        index.wine_drive_c_dirs.sort_by_key(|t| std::cmp::Reverse(t.dir.len()));
+
+        log::debug!(
+            "Built watch index: {} games ({} exact exes, {} app bundles, {} install dirs, {} steam IDs)",
+            index.watched_games.len(),
+            index.exact_exes.len(),
+            index.app_bundles.len(),
+            index.install_dirs.len(),
+            index.steam_ids.len(),
+        );
+
+        index
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.watched_games.is_empty()
+    }
+
+    pub fn watched_game_count(&self) -> usize {
+        self.watched_games.len()
+    }
+
+    #[cfg_attr(not(any(windows, target_os = "linux", test)), allow(unused))]
+    fn match_steam_id(&self, app_id: u32) -> Option<&str> {
+        self.steam_ids.get(&app_id).map(String::as_str)
+    }
+
+    fn match_exe_path(&self, exe: &Path) -> Vec<String> {
+        let Some(key) = std_path_key(exe, self.host_os) else {
+            return vec![];
+        };
+        self.match_normalized_path(&key, false)
+    }
+
+    fn match_normalized_path(&self, key: &str, case_insensitive_fallback: bool) -> Vec<String> {
+        let mut matched = BTreeSet::new();
+
+        if let Some(games) = self.exact_exes.get(key) {
+            for game in games {
+                log::trace!("[{game}] matched running process via exact executable: {key}");
+                matched.insert(game.clone());
+            }
+        }
+        if case_insensitive_fallback && matched.is_empty() {
+            let lower = key.to_lowercase();
+            if let Some(games) = self.exact_exes_ci.get(&lower) {
+                for game in games {
+                    log::trace!("[{game}] matched running process via case-insensitive executable: {key}");
+                    matched.insert(game.clone());
+                }
+            }
+        }
+
+        if matched.is_empty() && !is_ignored_helper_exe(key) {
+            if self.host_os == Os::Mac {
+                for target in &self.app_bundles {
+                    if key.starts_with(&target.dir) {
+                        log::trace!("[{}] matched running process via macOS app bundle: {key}", target.game);
+                        matched.insert(target.game.clone());
+                        break;
+                    }
+                }
+            }
+
+            if matched.is_empty() {
+                for target in &self.install_dirs {
+                    if key.starts_with(&target.dir) {
+                        log::trace!("[{}] matched running process via install dir: {key}", target.game);
+                        matched.insert(target.game.clone());
+                        break;
+                    }
+                }
+            }
+
+            if matched.is_empty() && case_insensitive_fallback {
+                let lower = key.to_lowercase();
+                for target in &self.install_dirs_ci {
+                    if lower.starts_with(&target.dir) {
+                        log::trace!(
+                            "[{}] matched running process via case-insensitive install dir: {key}",
+                            target.game
+                        );
+                        matched.insert(target.game.clone());
+                        break;
+                    }
+                }
+            }
+        } else if matched.is_empty()
+            && log::log_enabled!(log::Level::Trace)
+            && let Some(target) = self.install_dirs.iter().find(|t| key.starts_with(&t.dir))
+        {
+            log::trace!("[{}] ignored helper executable: {key}", target.game);
+        }
+
+        matched.into_iter().collect()
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn match_linux_process(&self, exe: Option<&Path>, cmd: &[String], environ: &[String]) -> Vec<String> {
+        let mut matched = BTreeSet::new();
+
+        for env_entry in environ {
+            if let Some(raw_id) = env_entry
+                .strip_prefix("SteamAppId=")
+                .or_else(|| env_entry.strip_prefix("STEAMAPPID="))
+                .or_else(|| env_entry.strip_prefix("SteamGameId="))
+                && let Ok(id) = raw_id.trim().parse::<u32>()
+                && id > 0
+            {
+                match self.match_steam_id(id) {
+                    Some(game) => {
+                        log::trace!("[{game}] matched running process via Linux Steam env ({env_entry}), exe={exe:?}");
+                        matched.insert(game.to_string());
+                    }
+                    None => {
+                        log::trace!("Unmatched Linux Steam env ({env_entry}), exe={exe:?}");
+                    }
+                }
+            }
+        }
+
+        if let Some(exe) = exe {
+            for game in self.match_exe_path(exe) {
+                matched.insert(game);
+            }
+        }
+
+        for arg in cmd {
+            let arg = arg.trim_matches('"');
+            if let Some(rest) = arg
+                .strip_prefix(r"Z:\")
+                .or_else(|| arg.strip_prefix(r"z:\"))
+                .or_else(|| arg.strip_prefix("Z:/"))
+                .or_else(|| arg.strip_prefix("z:/"))
+            {
+                let unix_path = format!("/{}", rest.replace('\\', "/"));
+                let mut arg_matched = false;
+                if let Some(key) = path_key(&StrictPath::new(unix_path), Os::Linux) {
+                    for game in self.match_normalized_path(&key, true) {
+                        arg_matched = true;
+                        matched.insert(game);
+                    }
+                }
+                if !arg_matched {
+                    log::trace!("Unmatched Linux Wine Z: cmd arg: {arg} (exe={exe:?})");
+                }
+            } else if let Some(rest) = arg
+                .strip_prefix(r"C:\")
+                .or_else(|| arg.strip_prefix(r"c:\"))
+                .or_else(|| arg.strip_prefix("C:/"))
+                .or_else(|| arg.strip_prefix("c:/"))
+            {
+                let rel = rest.replace('\\', "/").to_lowercase();
+                let mut arg_matched = false;
+                for target in &self.wine_drive_c_dirs {
+                    let candidate = format!("{}{rel}", target.dir);
+                    for game in self.match_normalized_path(&candidate, true) {
+                        arg_matched = true;
+                        matched.insert(game);
+                    }
+                }
+                if !arg_matched {
+                    log::trace!("Unmatched Linux Wine C: cmd arg: {arg} (exe={exe:?})");
+                }
+            } else if arg.starts_with('/') && arg.to_lowercase().ends_with(".exe") {
+                let mut arg_matched = false;
+                if let Some(key) = path_key(&StrictPath::new(arg), Os::Linux) {
+                    for game in self.match_normalized_path(&key, true) {
+                        arg_matched = true;
+                        matched.insert(game);
+                    }
+                }
+                if !arg_matched {
+                    log::trace!("Unmatched Linux .exe cmd arg: {arg} (exe={exe:?})");
+                }
+            } else if arg.len() >= 3
+                && arg.as_bytes()[0].is_ascii_alphabetic()
+                && arg.as_bytes()[1] == b':'
+                && matches!(arg.as_bytes()[2], b'\\' | b'/')
+            {
+                log::trace!("Unmatched Linux Wine drive cmd arg: {arg} (exe={exe:?})");
+            }
+        }
+
+        matched.into_iter().collect()
+    }
+}
+
+#[derive(Default)]
+pub struct Scanner {
+    system: sysinfo::System,
+}
+
+impl Scanner {
+    pub fn new() -> Self {
+        Self {
+            system: sysinfo::System::new(),
+        }
+    }
+
+    pub fn running_games(&mut self, index: &Index) -> Option<BTreeSet<String>> {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+
+        if index.is_empty() {
+            return Some(BTreeSet::new());
+        }
+
+        // On Unix, `fork` + `exec` reuses the same PID, so refresh always to avoid caching
+        // pre-`exec` wrapper metadata. On Windows, new processes always get a new PID.
+        #[cfg(target_os = "linux")]
+        let refresh = ProcessRefreshKind::nothing()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always)
+            .with_environ(UpdateKind::Always);
+        #[cfg(all(not(target_os = "linux"), not(windows)))]
+        let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
+        #[cfg(windows)]
+        let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet);
+
+        self.system
+            .refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+
+        // Track whether *any* process yielded an executable path (Ludusavi itself should always appear).
+        // Returning `None` when none are readable prevents a transient OS/permission failure from
+        // falsely marking still-running games as exited (unlike `detected.is_empty()`, which is normal
+        // when no watched games are running).
+        let mut observed_any_exe = false;
+        let mut detected = BTreeSet::new();
+
+        for process in self.system.processes().values() {
+            let exe = process.exe().filter(|path| path.is_absolute());
+            if exe.is_some() {
+                observed_any_exe = true;
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                let cmd: Vec<String> = process.cmd().iter().map(|s| s.to_string_lossy().into_owned()).collect();
+                let environ: Vec<String> = process
+                    .environ()
+                    .iter()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect();
+                let games = index.match_linux_process(exe, &cmd, &environ);
+                if !games.is_empty() {
+                    log::trace!(
+                        "Linux pid={} matched [{}]: exe={exe:?}, cmd={cmd:?}",
+                        process.pid(),
+                        games.join(", ")
+                    );
+                    detected.extend(games);
+                }
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            if let Some(exe) = exe {
+                for game in index.match_exe_path(exe) {
+                    detected.insert(game);
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        if let Some(app_id) = active_windows_steam_app_id()
+            && let Some(game) = index.match_steam_id(app_id)
+        {
+            log::trace!("[{game}] matched running game via Windows Steam RunningAppID={app_id}");
+            detected.insert(game.to_string());
+        }
+
+        if !observed_any_exe {
+            log::warn!("Process scan failed: unable to read any process executable paths");
+            return None;
+        }
+
+        Some(detected)
+    }
+}
+
+#[cfg(windows)]
+fn active_windows_steam_app_id() -> Option<u32> {
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let steam_key = hkcu.open_subkey(r"Software\Valve\Steam").ok()?;
+    let app_id: u32 = steam_key.get_value("RunningAppID").ok()?;
+    (app_id > 0).then_some(app_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+    use crate::resource::{
+        config::CustomGame,
+        manifest::{Game, GameFileEntry, GameLaunchConstraint},
+    };
+
+    const TEST_POLL_INTERVAL: Duration = Duration::from_secs(2);
+    const TEST_EXIT_DELAY: Duration = Duration::from_secs(4);
+
+    #[test]
+    fn monitor_waits_for_exit_delay_and_consumes_once() {
+        let mut monitor = Monitor::new(TEST_EXIT_DELAY);
+        let now = Instant::now();
+
+        monitor.observe(BTreeSet::new(), now);
+        assert!(monitor.ready(now + TEST_EXIT_DELAY).is_empty());
+
+        monitor.observe(BTreeSet::from(["Example".into()]), now);
+        monitor.observe(BTreeSet::new(), now + TEST_POLL_INTERVAL);
+        assert!(monitor.ready(now + TEST_EXIT_DELAY).is_empty());
+
+        let ready_at = now + TEST_POLL_INTERVAL + TEST_EXIT_DELAY;
+        assert_eq!(monitor.ready(ready_at), vec!["Example".to_string()]);
+        monitor.consume("Example");
+        assert!(monitor.ready(ready_at).is_empty());
+    }
+
+    #[test]
+    fn monitor_restart_or_reset_cancels_pending_backup() {
+        let mut monitor = Monitor::new(TEST_EXIT_DELAY);
+        let now = Instant::now();
+
+        monitor.observe(BTreeSet::from(["One".into(), "Two".into()]), now);
+        monitor.observe(BTreeSet::new(), now);
+        assert_eq!(monitor.ready(now + TEST_EXIT_DELAY).len(), 2);
+
+        monitor.observe(BTreeSet::from(["One".into()]), now + TEST_EXIT_DELAY);
+        assert_eq!(monitor.ready(now + TEST_EXIT_DELAY), vec!["Two".to_string()]);
+
+        monitor.reset();
+        assert!(monitor.ready(now + TEST_EXIT_DELAY).is_empty());
+    }
+
+    #[test]
+    fn index_matches_manifest_launch_and_install_dir_and_ignores_helpers() {
+        let temp = tempfile::tempdir().unwrap();
+        let install_dir = temp.path().join("MyGame");
+        std::fs::create_dir_all(install_dir.join("Binaries")).unwrap();
+
+        let mut manifest = Manifest::default();
+        manifest.0.insert(
+            "My Game".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                launch: BTreeMap::from([(
+                    "<base>/MyGame.exe".to_string(),
+                    vec![GameLaunchEntry {
+                        when: BTreeSet::from([GameLaunchConstraint { os: Some(Os::HOST) }]),
+                    }],
+                )]),
+                ..Default::default()
+            },
+        );
+
+        let config = Config::default();
+        let launchers = Launchers::scan_dirs(&[], &manifest, &[]);
+        let shortcuts = SteamShortcuts::with(
+            "My Game",
+            crate::scan::SteamShortcut {
+                id: 12345,
+                start_dir: Some(StrictPath::from(install_dir.clone())),
+                exe: None,
+            },
+        );
+
+        let index = Index::build(&config, &manifest, &[], &launchers, &shortcuts, &BTreeSet::new(), None);
+        assert_eq!(index.match_steam_id(12345), Some("My Game"));
+        assert_eq!(index.match_exe_path(&install_dir.join("MyGame.exe")), vec!["My Game"]);
+        assert_eq!(
+            index.match_exe_path(&install_dir.join("Binaries").join("RealGame.exe")),
+            vec!["My Game"]
+        );
+        assert!(
+            index
+                .match_exe_path(&install_dir.join("UnityCrashHandler64.exe"))
+                .is_empty()
+        );
+        assert!(index.match_exe_path(&install_dir.join("unins000.exe")).is_empty());
+    }
+
+    #[test]
+    fn index_matches_macos_app_bundles_under_contents_macos_only() {
+        let mut config = Config::default();
+        config.custom_games.push(CustomGame {
+            name: "Mac Game".to_string(),
+            files: vec!["/Users/test/save.dat".to_string()],
+            executables: vec!["/Applications/Mac Game.app".to_string()],
+            ..Default::default()
+        });
+        let manifest = Manifest::default().with_extensions(&config);
+        let index = Index::build_inner(
+            Os::Mac,
+            &config,
+            &manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+        );
+
+        assert_eq!(
+            index.match_exe_path(Path::new("/Applications/Mac Game.app/Contents/MacOS/MacGame")),
+            vec!["Mac Game"]
+        );
+        assert_eq!(
+            index.match_exe_path(Path::new("/applications/mac game.app/contents/macos/macgame")),
+            vec!["Mac Game"]
+        );
+        assert!(
+            index
+                .match_exe_path(Path::new(
+                    "/Applications/Mac Game.app/Contents/Frameworks/Helper.framework/Helper"
+                ))
+                .is_empty()
+        );
+        assert!(
+            index
+                .match_exe_path(Path::new("/Applications/Mac Game.app/Contents/MacOS/crashpad_handler"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn index_matches_linux_proton_steam_env_and_wine_cmd() {
+        let mut config = Config::default();
+        config.custom_games.push(CustomGame {
+            name: "Wine Game".to_string(),
+            files: vec!["/home/user/save.dat".to_string()],
+            executables: vec!["/games/WineGame/Game.exe".to_string()],
+            ..Default::default()
+        });
+        let mut manifest = Manifest::default().with_extensions(&config);
+        manifest.0.insert(
+            "Steam Game".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                steam: crate::resource::manifest::SteamMetadata { id: Some(420) },
+                ..Default::default()
+            },
+        );
+
+        let index = Index::build_inner(
+            Os::Linux,
+            &config,
+            &manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+        );
+
+        assert_eq!(
+            index.match_linux_process(
+                Some(Path::new("/usr/bin/wine64-preloader")),
+                &[r"Z:\games\WineGame\game.exe".to_string()],
+                &[],
+            ),
+            vec!["Wine Game"]
+        );
+        assert_eq!(
+            index.match_linux_process(
+                Some(Path::new("/usr/bin/wine64-preloader")),
+                &[],
+                &["SteamAppId=420".to_string()],
+            ),
+            vec!["Steam Game"]
+        );
+        assert_eq!(
+            index.match_linux_process(
+                Some(Path::new("/usr/bin/wine64-preloader")),
+                &[],
+                &["STEAMAPPID=420".to_string()],
+            ),
+            vec!["Steam Game"]
+        );
+    }
+
+    #[test]
+    fn scanner_detects_running_current_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let current_exe = std::env::current_exe().unwrap();
+        let nonexistent_exe = temp.path().join("not-running-game.exe");
+
+        let mut config = Config::default();
+        config.custom_games.push(CustomGame {
+            name: "Running Game".to_string(),
+            files: vec![temp.path().join("save1.txt").to_string_lossy().into_owned()],
+            executables: vec![current_exe.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        config.custom_games.push(CustomGame {
+            name: "Stopped Game".to_string(),
+            files: vec![temp.path().join("save2.txt").to_string_lossy().into_owned()],
+            executables: vec![nonexistent_exe.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        let manifest = Manifest::default().with_extensions(&config);
+        let index = Index::build(
+            &config,
+            &manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+        );
+
+        let mut scanner = Scanner::new();
+        let running = scanner.running_games(&index).unwrap();
+        assert!(running.contains("Running Game"));
+        assert!(!running.contains("Stopped Game"));
+    }
+
+    #[test]
+    fn index_skips_unbackupable_and_cloud_filtered_games() {
+        use crate::resource::manifest::{CloudMetadata, GameFileConstraint, SteamMetadata};
+
+        let mut manifest = Manifest::default();
+        manifest.0.insert(
+            "Steam Only No Files".to_string(),
+            Game {
+                steam: SteamMetadata { id: Some(100) },
+                ..Default::default()
+            },
+        );
+        manifest.0.insert(
+            "Other OS Only".to_string(),
+            Game {
+                files: BTreeMap::from([(
+                    "/Users/test/save.dat".to_string(),
+                    GameFileEntry {
+                        when: BTreeSet::from([GameFileConstraint {
+                            os: Some(Os::Mac),
+                            store: None,
+                        }]),
+                        ..Default::default()
+                    },
+                )]),
+                steam: SteamMetadata { id: Some(200) },
+                ..Default::default()
+            },
+        );
+        manifest.0.insert(
+            "Cloud Filtered".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                steam: SteamMetadata { id: Some(300) },
+                cloud: CloudMetadata {
+                    steam: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let mut config = Config::default();
+        config.backup.filter.cloud.exclude = true;
+        config.backup.filter.cloud.steam = true;
+
+        // Without Steam root and without existing backup, all three are excluded on Windows.
+        let index = Index::build_inner(
+            Os::Windows,
+            &config,
+            &manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+        );
+        assert!(index.is_empty());
+
+        // With a Steam root and an existing backup for "Cloud Filtered", the two applicable games are watched.
+        let steam_root = vec![Root::Steam(crate::resource::config::root::Steam {
+            path: StrictPath::new("C:/Steam"),
+        })];
+        let existing = BTreeSet::from(["Cloud Filtered".to_string()]);
+        let index = Index::build_inner(
+            Os::Windows,
+            &config,
+            &manifest,
+            &steam_root,
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &existing,
+            None,
+        );
+        assert_eq!(index.match_steam_id(100), Some("Steam Only No Files"));
+        assert_eq!(index.match_steam_id(200), Some("Other OS Only"));
+        assert_eq!(index.match_steam_id(300), Some("Cloud Filtered"));
+    }
+}

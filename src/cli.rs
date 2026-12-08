@@ -2,7 +2,12 @@ mod api;
 pub mod parse;
 mod ui;
 
-use std::{collections::BTreeSet, process::Command, time::Duration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    process::Command,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use clap::CommandFactory;
 use indicatif::{ParallelProgressIterator, ProgressBar};
@@ -20,12 +25,17 @@ use crate::{
         unregister_sigint,
     },
     report::{self, Reporter, report_cloud_changes},
-    resource::{ResourceFile, SaveableResourceFile, cache::Cache, config::Config, manifest::Manifest},
+    resource::{
+        ResourceFile, SaveableResourceFile,
+        cache::Cache,
+        config::{AutomaticBackup, Config},
+        manifest::Manifest,
+    },
     scan::{
         BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
         TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
     },
-    wrap,
+    watch, wrap,
 };
 
 const PROGRESS_BAR_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
@@ -404,7 +414,11 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
             if should_sync_cloud_after {
                 let changed_games: Vec<_> = info
                     .iter()
-                    .filter(|(_, scan_info, backup_info, _)| scan_info.needs_cloud_sync() && backup_info.is_some())
+                    .filter(|(_, scan_info, backup_info, _)| {
+                        backup_info
+                            .as_ref()
+                            .is_some_and(|backup_info| scan_info.needs_cloud_sync(backup_info))
+                    })
                     .map(|(_, scan_info, _, _)| scan_info.game_name.clone())
                     .collect();
                 if !changed_games.is_empty() || should_sync_cloud_after_even_if_unchanged {
@@ -1285,6 +1299,177 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
                     return Err(err);
                 }
             }
+        }
+        Subcommand::Watch {
+            preview,
+            path,
+            format,
+            compression,
+            compression_level,
+            full_limit,
+            differential_limit,
+            cloud_sync,
+            no_cloud_sync,
+            include_disabled,
+            poll_interval,
+            exit_delay,
+            games,
+        } => {
+            if *crate::prelude::FLATPAK {
+                eprintln!(
+                    "{}",
+                    TRANSLATOR.prefix_warning(&TRANSLATOR.automatic_backup_flatpak_warning())
+                );
+            }
+
+            let requested = parse_games(games);
+            let games_specified = !requested.is_empty();
+            let manifest = load_manifest(&config, &mut cache, no_manifest_update, try_manifest_update)?;
+
+            let backup_dir = path.clone().unwrap_or_else(|| config.backup.path.clone());
+            if !preview {
+                prepare_backup_target(&backup_dir)?;
+            }
+
+            let layout = BackupLayout::new(backup_dir.clone());
+            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+            let games = match evaluate_games(manifest.primary_titles(), requested, &title_finder) {
+                Ok(games) => games,
+                Err(games) => {
+                    return Err(Error::CliUnrecognizedGames { games });
+                }
+            };
+
+            let only_games: Option<HashSet<String>> = if games_specified {
+                Some(games.into_iter().collect())
+            } else if include_disabled {
+                Some(manifest.processable_titles().cloned().collect())
+            } else {
+                None
+            };
+
+            let build_index = |config: &Config, manifest: &Manifest| {
+                let roots = config.expanded_roots();
+                let layout = BackupLayout::new(backup_dir.clone());
+                let existing_backups = layout.restorable_game_set();
+                let title_finder = TitleFinder::new(config, manifest, existing_backups.clone());
+                let subjects: Vec<_> = match &only_games {
+                    Some(set) => manifest
+                        .processable_titles()
+                        .filter(|name| set.contains(*name))
+                        .cloned()
+                        .collect(),
+                    None => manifest.processable_titles().cloned().collect(),
+                };
+                let launchers = Launchers::scan(&roots, manifest, &subjects, &title_finder, None);
+                let shortcuts = SteamShortcuts::scan(&title_finder);
+                watch::Index::build(
+                    config,
+                    manifest,
+                    &roots,
+                    &launchers,
+                    &shortcuts,
+                    &existing_backups,
+                    only_games.as_ref(),
+                )
+            };
+
+            let mut index = build_index(&config, &manifest);
+            let mut last_index_refresh = Instant::now();
+            log::info!("Watching {} games for automatic backup", index.watched_game_count());
+
+            let poll_duration = poll_interval
+                .map(|seconds| Duration::from_secs(seconds.max(AutomaticBackup::MIN_POLL_INTERVAL)))
+                .unwrap_or_else(|| config.backup.automatic.poll_interval_duration());
+            let exit_delay_duration = exit_delay
+                .map(Duration::from_secs)
+                .unwrap_or_else(|| config.backup.automatic.exit_delay_duration());
+
+            let mut monitor = watch::Monitor::new(exit_delay_duration);
+            let mut scanner = watch::Scanner::new();
+            let sleep_step = Duration::from_millis(100);
+            let mut interrupted = register_sigint();
+
+            loop {
+                if interrupted.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                if last_index_refresh.elapsed() >= watch::INDEX_REFRESH_INTERVAL {
+                    log::debug!("Refreshing automatic backup watch index");
+                    index = build_index(&config, &manifest);
+                    last_index_refresh = Instant::now();
+                }
+
+                if let Some(running) = scanner.running_games(&index) {
+                    let now = Instant::now();
+                    monitor.observe(running, now);
+
+                    let mut games_to_back_up = Vec::new();
+                    for game in monitor.ready(now) {
+                        monitor.consume(&game);
+
+                        if !games_specified
+                            && !include_disabled
+                            && let Some(meta) = manifest.0.get(&game)
+                        {
+                            let has_backup = layout.game_layout(&game).has_backups();
+                            if config.backup.filter.excludes(false, has_backup, &meta.cloud) {
+                                log::debug!("Skipping automatic backup for cloud-filtered game: {game}");
+                                continue;
+                            }
+                        }
+
+                        games_to_back_up.push(game);
+                    }
+
+                    if !games_to_back_up.is_empty() {
+                        log::info!("Starting automatic backup: {}", games_to_back_up.join(", "));
+                        if let Err(err) = run(
+                            Subcommand::Backup {
+                                preview,
+                                path: path.clone(),
+                                force: true,
+                                no_force_cloud_conflict: false,
+                                wine_prefix: Default::default(),
+                                api: false,
+                                gui: false,
+                                sort: Default::default(),
+                                format,
+                                compression,
+                                compression_level,
+                                full_limit,
+                                differential_limit,
+                                cloud_sync,
+                                no_cloud_sync,
+                                dump_registry: false,
+                                include_disabled: false,
+                                ask_downgrade: false,
+                                games: games_to_back_up.clone(),
+                            },
+                            true,
+                            false,
+                        ) {
+                            log::error!("Automatic backup failed for [{}]: {err:?}", games_to_back_up.join(", "));
+                            show_error(&games_to_back_up, &err, false, true);
+                        }
+                        // `Subcommand::Backup` may run `sync_cloud`, which replaces and unregisters
+                        // the process-wide SIGINT handler; re-register so Ctrl-C still exits cleanly.
+                        interrupted = register_sigint();
+                    }
+                }
+
+                let sleep_until = Instant::now() + poll_duration;
+                while Instant::now() < sleep_until {
+                    if interrupted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let remaining = sleep_until.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(sleep_step));
+                }
+            }
+
+            unregister_sigint();
         }
         Subcommand::Api { input } => {
             TRANSLATOR.set_language(Language::English);

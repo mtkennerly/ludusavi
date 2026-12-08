@@ -504,9 +504,19 @@ impl IndividualMapping {
         serde_yaml::to_string(&self).unwrap()
     }
 
-    pub fn load(file: &StrictPath) -> Result<Self, AnyError> {
-        if !file.is_file() {
-            return Err("File does not exist".into());
+    fn try_load(file: &StrictPath) -> Result<Option<Self>, AnyError> {
+        if file.try_resolve().is_err() {
+            return Ok(None);
+        }
+        if let Err(e) = file.symlink_metadata() {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) {
+                return Ok(None);
+            }
+            log::error!("Unable to inspect mapping: {:?} | {:?}", file, e);
+            return Err(Box::new(e));
         }
         let content = Self::load_raw(file).map_err(|e| {
             log::error!("Unable to read mapping: {:?} | {:?}", file, e);
@@ -528,7 +538,11 @@ impl IndividualMapping {
             }
         }
 
-        Ok(parsed)
+        Ok(Some(parsed))
+    }
+
+    pub fn load(file: &StrictPath) -> Result<Self, AnyError> {
+        Self::try_load(file)?.ok_or_else(|| "File does not exist".into())
     }
 
     fn load_raw(file: &StrictPath) -> Result<String, AnyError> {
@@ -567,6 +581,7 @@ impl IndividualMapping {
         };
 
         for child in walkdir::WalkDir::new(base)
+            .min_depth(1)
             .max_depth(1)
             .follow_links(false)
             .into_iter()
@@ -586,49 +601,56 @@ impl IndividualMapping {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum MappingState {
+    #[default]
+    Ok,
+    Missing,
+    Unreadable(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GameLayout {
     pub path: StrictPath,
     mapping: IndividualMapping,
+    mapping_state: MappingState,
 }
 
 /// When several backed up files would be restored to the same place,
 /// keep only one of them, preferring files that were not redirected
 /// and then files from a Proton prefix (`pfx`).
-fn ignore_restore_collisions(files: &mut HashMap<StrictPath, ScannedFile>) {
-    let mut by_target = HashMap::<&StrictPath, Vec<&StrictPath>>::new();
+fn drop_restore_collisions(files: &mut HashMap<StrictPath, ScannedFile>, semantics: &[&BackupSemantics]) {
+    let mut by_target = HashMap::<String, Vec<StrictPath>>::new();
     for (scan_key, file) in files.iter() {
-        by_target.entry(file.effective(scan_key)).or_default().push(scan_key);
+        by_target
+            .entry(file.effective(scan_key).render())
+            .or_default()
+            .push(scan_key.clone());
     }
 
-    let mut losers = vec![];
     for (target, mut scan_keys) in by_target {
         if scan_keys.len() < 2 {
             continue;
         }
         scan_keys.sort_by_key(|scan_key| {
-            let file = &files[*scan_key];
+            let file = &files[scan_key];
             let original = file.original_path(scan_key);
             (
                 file.redirected.is_some(),
-                !original.raw().contains("/pfx/drive_c/"),
+                !semantic::is_proton_prefix_path(original, semantics),
                 original.render(),
             )
         });
+        let winner = files[&scan_keys[0]].original_path(&scan_keys[0]).clone();
         for scan_key in &scan_keys[1..] {
-            log::warn!(
-                "Ignoring {:?} because {:?} will also be restored to {:?}",
-                files[*scan_key].original_path(scan_key),
-                files[scan_keys[0]].original_path(scan_keys[0]),
-                target
-            );
-            losers.push((*scan_key).clone());
-        }
-    }
-
-    for scan_key in losers {
-        if let Some(file) = files.get_mut(&scan_key) {
-            file.ignored = true;
+            if let Some(removed) = files.remove(scan_key) {
+                log::warn!(
+                    "Skipping {:?} because {:?} will also be restored to {:?}",
+                    removed.original_path(scan_key),
+                    winner,
+                    target
+                );
+            }
         }
     }
 }
@@ -636,7 +658,11 @@ fn ignore_restore_collisions(files: &mut HashMap<StrictPath, ScannedFile>) {
 impl GameLayout {
     #[cfg(test)]
     pub fn new(path: StrictPath, mapping: IndividualMapping) -> Self {
-        Self { path, mapping }
+        Self {
+            path,
+            mapping,
+            mapping_state: MappingState::Ok,
+        }
     }
 
     pub fn load(path: StrictPath) -> Result<Self, AnyError> {
@@ -644,6 +670,7 @@ impl GameLayout {
         Ok(Self {
             path,
             mapping: IndividualMapping::load(&mapping)?,
+            mapping_state: MappingState::Ok,
         })
     }
 
@@ -778,10 +805,12 @@ impl GameLayout {
         wine_redirect: Option<&semantic::Wine>,
     ) -> HashMap<StrictPath, ScannedFile> {
         let mut files = HashMap::new();
+        let mut semantics = vec![];
 
         match self.find_by_id(id) {
             None => {}
             Some((full, None)) => {
+                semantics.push(&full.semantics);
                 files.extend(self.restorable_files_from_full_backup(
                     full,
                     scan_kind,
@@ -792,6 +821,8 @@ impl GameLayout {
                 ));
             }
             Some((full, Some(diff))) => {
+                semantics.push(&diff.semantics);
+                semantics.push(&full.semantics);
                 let diff_files = self.restorable_files_from_diff_backup(
                     diff,
                     scan_kind,
@@ -801,7 +832,7 @@ impl GameLayout {
                     wine_redirect,
                 );
                 // If an inherited file would be restored to the same place as a newer one, skip it.
-                let diff_targets: HashSet<_> = diff_files.iter().map(|(k, v)| v.effective(k).clone()).collect();
+                let diff_targets: HashSet<_> = diff_files.iter().map(|(k, v)| v.effective(k).render()).collect();
                 files.extend(diff_files);
 
                 for (scan_key, full_file) in self.restorable_files_from_full_backup(
@@ -814,7 +845,7 @@ impl GameLayout {
                 ) {
                     let original_path = full_file.original_path.as_ref().unwrap().render();
                     if diff.file(original_path) == BackupInclusion::Inherited
-                        && !diff_targets.contains(full_file.effective(&scan_key))
+                        && !diff_targets.contains(&full_file.effective(&scan_key).render())
                     {
                         files.insert(scan_key, full_file);
                     }
@@ -823,7 +854,7 @@ impl GameLayout {
         }
 
         if scan_kind.is_restore() {
-            ignore_restore_collisions(&mut files);
+            drop_restore_collisions(&mut files, &semantics);
         }
 
         files
@@ -1767,7 +1798,7 @@ impl GameLayout {
         retention: Retention,
         only_constructive: bool,
     ) -> Option<BackupInfo> {
-        if !scan.found_anything() {
+        if !scan.found_anything() || scan.all_ignored() {
             log::trace!("[{}] nothing to back up", scan.game_name);
             return None;
         }
@@ -1778,6 +1809,15 @@ impl GameLayout {
         }
 
         log::trace!("[{}] preparing for backup", scan.game_name);
+        if let Some(error) = self.mapping_error_before_backup() {
+            log::error!(
+                "[{}] refusing to back up due to mapping issue: {:?}",
+                scan.game_name,
+                error
+            );
+            return Some(BackupInfo::total_failure(scan, BackupError::App(error)));
+        }
+
         if let Err(e) = prepare_backup_target(&self.path) {
             log::error!(
                 "[{}] failed to prepare backup target: {:?} | {e:?}",
@@ -1815,6 +1855,7 @@ impl GameLayout {
                         self.forget_excess_backups(retention);
                     }
                     self.save();
+                    self.mapping_state = MappingState::Ok;
                 }
                 self.prune_irrelevant_parents();
                 Some(backup_info)
@@ -2147,6 +2188,35 @@ impl GameLayout {
         path.joined("mapping.yaml")
     }
 
+    /// If `mapping.yaml` couldn't be loaded (or is missing while untracked backups
+    /// already exist in the folder), then `self.mapping` is a blank placeholder
+    /// rather than the game's real backup history. Continuing would prune the backups
+    /// it doesn't know about or fail to update the mapping, so callers should refuse
+    /// the backup instead.
+    ///
+    /// See: https://github.com/mtkennerly/ludusavi/issues/669
+    fn mapping_error_before_backup(&self) -> Option<Error> {
+        match &self.mapping_state {
+            MappingState::Ok => None,
+            MappingState::Unreadable(why) => Some(Error::UnreadableBackupMapping {
+                path: Self::mapping_file(&self.path),
+                why: why.clone(),
+            }),
+            MappingState::Missing => {
+                let holds_backups = self.path.is_dir()
+                    && self
+                        .mapping
+                        .irrelevant_parents(&self.path)
+                        .into_iter()
+                        .any(|x| x.is_file() || x.is_dir());
+
+                holds_backups.then(|| Error::MissingBackupMapping {
+                    path: Self::mapping_file(&self.path),
+                })
+            }
+        }
+    }
+
     fn find_irrelevant_backup_files(&self, backup: &str, relevant_files: &[StrictPath]) -> Vec<StrictPath> {
         let relevant_files: Vec<_> = relevant_files.iter().filter_map(|x| x.interpret().ok()).collect();
         let mut irrelevant_files = vec![];
@@ -2435,20 +2505,30 @@ impl BackupLayout {
     pub fn game_layout(&self, name: &str) -> GameLayout {
         let path = self.game_folder(name);
 
-        match GameLayout::load(path.clone()) {
-            Ok(mut x) => {
-                if x.mapping.name != name {
+        match IndividualMapping::try_load(&GameLayout::mapping_file(&path)) {
+            Ok(Some(mut mapping)) => {
+                if mapping.name != name {
                     // This can happen if the game name changed in the manifest,
                     // but differs only by capitalization when we're on a case-insensitive OS.
                     // If we don't adjust it, it'll always show up as a new game.
-                    log::info!("Updating renamed game: {} -> {}", x.mapping.name, name);
-                    x.mapping.name = name.to_string();
+                    log::info!("Updating renamed game: {} -> {}", mapping.name, name);
+                    mapping.name = name.to_string();
                 }
-                x
+                GameLayout {
+                    path,
+                    mapping,
+                    mapping_state: MappingState::Ok,
+                }
             }
-            Err(_) => GameLayout {
+            Ok(None) => GameLayout {
                 path,
                 mapping: IndividualMapping::new(name.to_string()),
+                mapping_state: MappingState::Missing,
+            },
+            Err(e) => GameLayout {
+                path,
+                mapping: IndividualMapping::new(name.to_string()),
+                mapping_state: MappingState::Unreadable(e.to_string()),
             },
         }
     }
@@ -2596,6 +2676,7 @@ mod tests {
             GameLayout {
                 path: StrictPath::new(path.to_string()),
                 mapping: IndividualMapping::new(name.to_string()),
+                ..Default::default()
             }
         }
 
@@ -2725,6 +2806,7 @@ mod tests {
             let layout = GameLayout {
                 path: StrictPath::new(format!("{}/tests/backup/game1", repo_raw())),
                 mapping: IndividualMapping::new("game1".to_string()),
+                ..Default::default()
             };
             assert_eq!(
                 None,
@@ -3429,6 +3511,7 @@ mod tests {
                         ..Default::default()
                     }]),
                 },
+                ..Default::default()
             };
             assert_eq!(
                 hash_map! {
@@ -3483,6 +3566,7 @@ mod tests {
                         ..Default::default()
                     }]),
                 },
+                ..Default::default()
             };
             assert_eq!(
                 hash_map! {
@@ -3548,6 +3632,7 @@ mod tests {
                         ..Default::default()
                     }]),
                 },
+                ..Default::default()
             };
             assert_eq!(
                 hash_map! {
@@ -3633,6 +3718,7 @@ mod tests {
                         ..Default::default()
                     }]),
                 },
+                ..Default::default()
             };
             let wine_ctx = wine_redirect_context(target_prefix, "deck");
             let files = layout.restorable_files(
@@ -3667,7 +3753,7 @@ mod tests {
         }
 
         #[test]
-        fn ignores_restore_collisions_from_wine_redirect() {
+        fn drops_restore_collisions_from_wine_redirect() {
             let stale = "/home/deck/prefix/drive_c/users/deck/AppData/Roaming/game/save.dat";
             let live = "/home/deck/prefix/pfx/drive_c/users/steamuser/AppData/Roaming/game/save.dat";
             let layout = GameLayout {
@@ -3691,6 +3777,7 @@ mod tests {
                         ..Default::default()
                     }]),
                 },
+                ..Default::default()
             };
             let wine_ctx = semantic::Wine {
                 detected: true,
@@ -3709,15 +3796,52 @@ mod tests {
                 Some(&wine_ctx),
             );
 
-            let ignored = |source: &str| {
-                files
-                    .values()
-                    .find(|file| file.original_path.as_ref() == Some(&StrictPath::new(source)))
-                    .unwrap()
-                    .ignored
+            assert_eq!(1, files.len());
+            let file = files.values().next().unwrap();
+            assert_eq!(Some(StrictPath::new(live)), file.original_path);
+            assert!(!file.ignored);
+        }
+
+        #[test]
+        fn drops_redirected_collision_in_favor_of_non_redirected_file() {
+            let direct = "C:/Users/Alice/AppData/Roaming/TestGame/a.dat";
+            let redirected = "C:/Users/Alice/AppData/Roaming/TestGame2/a.dat";
+            let layout = GameLayout {
+                path: StrictPath::new(format!("{}/tests/backup/game1", repo_raw())),
+                mapping: IndividualMapping {
+                    name: "game1".to_string(),
+                    drives: drives_x(),
+                    backups: VecDeque::from(vec![FullBackup {
+                        name: "backup-1".into(),
+                        when: past(),
+                        files: btree_map! {
+                            direct.to_string(): IndividualMappingFile { hash: "direct".into(), size: 1 },
+                            redirected.to_string(): IndividualMappingFile { hash: "redirected".into(), size: 1 },
+                        },
+                        ..Default::default()
+                    }]),
+                },
+                ..Default::default()
             };
-            assert!(ignored(stale));
-            assert!(!ignored(live));
+            let redirects = vec![RedirectConfig {
+                kind: crate::resource::config::RedirectKind::Restore,
+                source: StrictPath::new("C:/Users/Alice/AppData/Roaming/TestGame2"),
+                target: StrictPath::new("C:/Users/Alice/AppData/Roaming/TestGame"),
+            }];
+            let files = layout.restorable_files(
+                &BackupId::Latest,
+                ScanKind::Restore,
+                &redirects,
+                false,
+                &Default::default(),
+                None,
+            );
+
+            assert_eq!(1, files.len());
+            let file = files.values().next().unwrap();
+            assert_eq!(Some(StrictPath::new(direct)), file.original_path);
+            assert_eq!(None, file.redirected);
+            assert!(!file.ignored);
         }
 
         #[test]
@@ -3747,6 +3871,7 @@ mod tests {
                         ..Default::default()
                     }]),
                 },
+                ..Default::default()
             };
             let wine_ctx = semantic::Wine {
                 detected: true,
@@ -3799,6 +3924,7 @@ mod tests {
                         ..Default::default()
                     }]),
                 },
+                ..Default::default()
             };
             assert_eq!(
                 hash_map! {
@@ -4074,6 +4200,7 @@ mod tests {
                     ..Default::default()
                 },
                 path: StrictPath::new(format!("{}/tests/backup/game1", repo_raw())),
+                ..Default::default()
             };
             assert!(layout.validate(BackupId::Latest));
         }
@@ -4093,6 +4220,7 @@ mod tests {
                     ..Default::default()
                 },
                 path: StrictPath::new(format!("{}/tests/backup/game1", repo_raw())),
+                ..Default::default()
             };
             assert!(!layout.validate(BackupId::Latest));
         }
@@ -4121,6 +4249,7 @@ mod tests {
                     ..Default::default()
                 },
                 path: StrictPath::new(format!("{}/tests/backup/game1", repo_raw())),
+                ..Default::default()
             };
             assert!(layout.validate(BackupId::Latest));
         }
@@ -4148,6 +4277,7 @@ mod tests {
                     ..Default::default()
                 },
                 path: StrictPath::new(format!("{}/tests/backup/game1", repo_raw())),
+                ..Default::default()
             };
             assert!(!layout.validate(BackupId::Latest));
         }
@@ -4168,6 +4298,7 @@ mod tests {
                     ..Default::default()
                 },
                 path: StrictPath::new(format!("{}/tests/backup/game1-zipped", repo_raw())),
+                ..Default::default()
             };
             assert!(layout.validate(BackupId::Latest));
         }
@@ -4187,6 +4318,7 @@ mod tests {
                     ..Default::default()
                 },
                 path: StrictPath::new(format!("{}/tests/backup/game1-zipped", repo_raw())),
+                ..Default::default()
             };
             assert!(!layout.validate(BackupId::Latest));
         }
@@ -4215,6 +4347,7 @@ mod tests {
                     ..Default::default()
                 },
                 path: StrictPath::new(format!("{}/tests/backup/game1-zipped", repo_raw())),
+                ..Default::default()
             };
             assert!(layout.validate(BackupId::Latest));
         }
@@ -4242,6 +4375,7 @@ mod tests {
                     ..Default::default()
                 },
                 path: StrictPath::new(format!("{}/tests/backup/game1-zipped", repo_raw())),
+                ..Default::default()
             };
             assert!(!layout.validate(BackupId::Latest));
         }
@@ -4327,6 +4461,7 @@ mod tests {
             let mut game_layout = GameLayout {
                 path: format!("{}/tests/backup/migrate-initial-empty-backup/mapping.yaml", repo_raw()).into(),
                 mapping: before.clone(),
+                ..Default::default()
             };
             assert_eq!(before, game_layout.mapping);
 
@@ -4385,6 +4520,7 @@ mod tests {
             let mut game_layout = GameLayout {
                 path: format!("{}/tests/backup/migrate-initial-empty-backup/mapping.yaml", repo_raw()).into(),
                 mapping: before.clone(),
+                ..Default::default()
             };
             assert_eq!(before, game_layout.mapping);
 
@@ -4561,6 +4697,7 @@ children: []
             GameLayout {
                 path: StrictPath::new(dir.join("backups/game").display().to_string()),
                 mapping: IndividualMapping::new("game".to_string()),
+                mapping_state: MappingState::Ok,
             }
         }
 
@@ -4808,6 +4945,239 @@ children: []
                 !reloaded.backups[0].files.keys().any(|file| file.contains("bad.sav")),
                 "the unreadable file must not be recorded in mapping.yaml"
             );
+        }
+    }
+
+    mod unreadable_mapping {
+        use pretty_assertions::assert_eq;
+
+        use super::*;
+
+        fn backup_root(tmp: &tempfile::TempDir) -> StrictPath {
+            StrictPath::new(tmp.path().to_string_lossy().to_string())
+        }
+
+        fn backup_folder(
+            tmp: &tempfile::TempDir,
+            game: &str,
+            dirs: &[&str],
+            files: &[&str],
+            mapping: Option<&str>,
+        ) -> StrictPath {
+            let path = backup_root(tmp).joined(game);
+            path.create_dirs().unwrap();
+            for dir in dirs {
+                path.joined(dir).create_dirs().unwrap();
+            }
+            for file in files {
+                path.joined(file).write_with_content("data").unwrap();
+            }
+            if let Some(mapping) = mapping {
+                path.joined("mapping.yaml").write_with_content(mapping).unwrap();
+            }
+            path
+        }
+
+        fn corrupt_mapping() -> &'static str {
+            // Truncated in the middle of a value, like a partial write would leave it:
+            "name: game\ndrives:\n  drive-X: 'X:'\nbackups:\n  - name: backup-20260101T000000Z\n    wh"
+        }
+
+        fn intact_mapping() -> &'static str {
+            "name: game\ndrives:\n  drive-X: 'X:'\nbackups:\n  - name: backup-20260101T000000Z\n    when: 2026-01-01T00:00:00Z\n    files: {}\n    children: []\n"
+        }
+
+        fn load_layout(tmp: &tempfile::TempDir, game: &str) -> GameLayout {
+            BackupLayout::new(backup_root(tmp)).game_layout(game)
+        }
+
+        fn scan() -> ScanInfo {
+            ScanInfo {
+                game_name: "game".to_string(),
+                found_files: hash_map! {
+                    StrictPath::new("X:/saves/save.dat"): ScannedFile::with_change(1, "h", ScanChange::New),
+                },
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn refuses_to_back_up_over_an_unreadable_mapping() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = backup_folder(&tmp, "game", &["backup-20260101T000000Z"], &[], Some(corrupt_mapping()));
+
+            let scan_info = scan();
+            let backup_info = load_layout(&tmp, "game")
+                .back_up(
+                    &scan_info,
+                    &chrono::DateTime::<chrono::Utc>::default(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    false,
+                )
+                .unwrap();
+
+            assert!(!backup_info.successful());
+            assert!(!scan_info.needs_cloud_sync(&backup_info));
+            let message = backup_info.failed_files.values().next().unwrap().message();
+            assert!(
+                message.starts_with("Error: Unable to read this game's backup history"),
+                "unexpected message: {message}"
+            );
+            assert!(message.contains("mapping.yaml"), "unexpected message: {message}");
+            assert!(
+                message.contains('(') && message.ends_with(')'),
+                "expected parse/IO reason in message: {message}"
+            );
+
+            // Nothing was deleted and no new backup was recorded:
+            assert!(path.joined("backup-20260101T000000Z").is_dir());
+            assert_eq!(
+                Some(corrupt_mapping().to_string()),
+                path.joined("mapping.yaml").try_read().ok()
+            );
+        }
+
+        #[test]
+        fn refuses_to_back_up_over_an_unreadable_mapping_without_backups() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = backup_folder(&tmp, "game", &[], &[], Some(corrupt_mapping()));
+
+            let backup_info = load_layout(&tmp, "game")
+                .back_up(
+                    &scan(),
+                    &chrono::DateTime::<chrono::Utc>::default(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    false,
+                )
+                .unwrap();
+
+            assert!(!backup_info.successful());
+            assert_eq!(
+                Some(corrupt_mapping().to_string()),
+                path.joined("mapping.yaml").try_read().ok()
+            );
+        }
+
+        #[test]
+        fn refuses_to_back_up_when_mapping_is_a_directory() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = backup_folder(&tmp, "game", &["backup-20260101T000000Z", "mapping.yaml"], &[], None);
+
+            let backup_info = load_layout(&tmp, "game")
+                .back_up(
+                    &scan(),
+                    &chrono::DateTime::<chrono::Utc>::default(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    false,
+                )
+                .unwrap();
+
+            assert!(!backup_info.successful());
+            assert!(path.joined("backup-20260101T000000Z").is_dir());
+            assert!(path.joined("mapping.yaml").is_dir());
+        }
+
+        #[test]
+        fn refuses_to_back_up_over_a_legacy_backup_with_an_unreadable_mapping() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = backup_folder(&tmp, "game", &["drive-X"], &[], Some(corrupt_mapping()));
+
+            let backup_info = load_layout(&tmp, "game")
+                .back_up(
+                    &scan(),
+                    &chrono::DateTime::<chrono::Utc>::default(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    false,
+                )
+                .unwrap();
+
+            assert!(!backup_info.successful());
+            assert!(path.joined("drive-X").is_dir());
+        }
+
+        #[test]
+        fn refuses_to_back_up_over_a_missing_mapping_with_existing_backups() {
+            for (dirs, files) in [
+                (&["backup-20260101T000000Z"][..], &[][..]),
+                (&[][..], &["backup-20260101T000000Z.zip"][..]),
+                (&["drive-X"][..], &[][..]),
+                (&[][..], &["registry.reg"][..]),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = backup_folder(&tmp, "game", dirs, files, None);
+
+                let backup_info = load_layout(&tmp, "game")
+                    .back_up(
+                        &scan(),
+                        &chrono::DateTime::<chrono::Utc>::default(),
+                        &BackupFormats::default(),
+                        Retention::default(),
+                        false,
+                    )
+                    .unwrap();
+
+                assert!(!backup_info.successful());
+                let message = backup_info.failed_files.values().next().unwrap().message();
+                assert!(
+                    message.starts_with("Error: This game's backup history file is missing"),
+                    "unexpected message: {message}"
+                );
+                for dir in dirs {
+                    assert!(path.joined(dir).is_dir());
+                }
+                for file in files {
+                    assert!(path.joined(file).is_file());
+                }
+            }
+        }
+
+        #[test]
+        fn allows_a_missing_mapping_without_any_backups() {
+            for game in ["game", "backup-game", "drive-game"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let _path = backup_folder(&tmp, game, &[], &[".keep"], None);
+
+                assert_eq!(None, load_layout(&tmp, game).mapping_error_before_backup());
+            }
+        }
+
+        #[test]
+        fn allows_an_intact_mapping() {
+            let tmp = tempfile::tempdir().unwrap();
+            let _path = backup_folder(&tmp, "game", &["backup-20260101T000000Z"], &[], Some(intact_mapping()));
+
+            assert_eq!(None, load_layout(&tmp, "game").mapping_error_before_backup());
+        }
+
+        #[test]
+        fn skips_all_ignored_scan_with_unreadable_mapping() {
+            let tmp = tempfile::tempdir().unwrap();
+            let _path = backup_folder(&tmp, "game", &["backup-20260101T000000Z"], &[], Some(corrupt_mapping()));
+
+            let scan = ScanInfo {
+                game_name: "game".to_string(),
+                found_files: hash_map! {
+                    StrictPath::new("X:/saves/save.dat"): ScannedFile {
+                        ignored: true,
+                        change: ScanChange::New,
+                        ..Default::default()
+                    },
+                },
+                ..Default::default()
+            };
+
+            let backup_info = load_layout(&tmp, "game").back_up(
+                &scan,
+                &chrono::DateTime::<chrono::Utc>::default(),
+                &BackupFormats::default(),
+                Retention::default(),
+                false,
+            );
+            assert!(backup_info.is_none());
         }
     }
 }

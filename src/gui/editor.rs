@@ -607,6 +607,53 @@ pub fn custom_games<'a>(
                                             i,
                                         )),
                                 )
+                        })
+                        .push_if(config.custom_games[i].kind() == CustomGameKind::Game, || {
+                            Row::new()
+                                .spacing(10)
+                                .push(
+                                    Column::new()
+                                        .width(left_side)
+                                        .padding(padding::top(top_side))
+                                        .push(text(TRANSLATOR.field(&TRANSLATOR.executable_label()))),
+                                )
+                                .push(
+                                    x.executables
+                                        .iter()
+                                        .enumerate()
+                                        .fold(Column::new().spacing(4), |column, (ii, _)| {
+                                            column.push(
+                                                Row::new()
+                                                    .align_y(Alignment::Center)
+                                                    .spacing(20)
+                                                    .push(button::move_up_nested(
+                                                        Message::config2(config::Event::CustomGameExecutable),
+                                                        i,
+                                                        ii,
+                                                    ))
+                                                    .push(button::move_down_nested(
+                                                        Message::config2(config::Event::CustomGameExecutable),
+                                                        i,
+                                                        ii,
+                                                        x.executables.len(),
+                                                    ))
+                                                    .push(histories.input(UndoSubject::CustomGameExecutable(i, ii)))
+                                                    .push(button::choose_file(
+                                                        BrowseFileSubject::CustomGameExecutable(i, ii),
+                                                        modifiers,
+                                                    ))
+                                                    .push(button::remove_nested(
+                                                        Message::config2(config::Event::CustomGameExecutable),
+                                                        i,
+                                                        ii,
+                                                    )),
+                                            )
+                                        })
+                                        .push(button::add_nested(
+                                            Message::config2(config::Event::CustomGameExecutable),
+                                            i,
+                                        )),
+                                )
                         });
                 }
 

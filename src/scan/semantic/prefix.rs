@@ -78,6 +78,7 @@ pub fn detect_wine_user_from_raw_path(path: &str, prefix: &str) -> Option<String
         .captures(&relative)
         .and_then(|captures| captures.get(1))
         .map(|user| user.as_str().to_string())
+        .filter(|user| !SYSTEM_USERS.contains(&user.to_ascii_lowercase().as_str()))
 }
 
 #[cfg(test)]
@@ -181,5 +182,25 @@ mod tests {
         let _ = fs::File::create(format!("{}/system.reg", prefix));
 
         assert!(Prefix::validated(&StrictPath::new(&prefix)).is_none());
+    }
+
+    #[test]
+    fn detect_wine_user_from_raw_path_ignores_system_users() {
+        let prefix = "/home/deck/prefix";
+        assert_eq!(
+            Some("steamuser".to_string()),
+            detect_wine_user_from_raw_path("/home/deck/prefix/drive_c/users/steamuser/Documents/save.dat", prefix)
+        );
+        assert_eq!(
+            None,
+            detect_wine_user_from_raw_path("/home/deck/prefix/drive_c/users/Public/Documents/save.dat", prefix)
+        );
+        assert_eq!(
+            None,
+            detect_wine_user_from_raw_path(
+                "/home/deck/prefix/drive_c/users/Default/AppData/Roaming/save.dat",
+                prefix
+            )
+        );
     }
 }

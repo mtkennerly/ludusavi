@@ -224,6 +224,8 @@ pub struct Game {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub install_dir: BTreeMap<String, GameInstallDirEntry>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub launch: BTreeMap<String, Vec<GameLaunchEntry>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub registry: BTreeMap<String, GameRegistryEntry>,
     #[serde(skip_serializing_if = "SteamMetadata::is_empty")]
     pub steam: SteamMetadata,
@@ -244,25 +246,23 @@ pub struct Game {
 impl Game {
     /// This is intended for secondary manifests.
     fn normalize_relative_paths(&mut self) {
-        use placeholder::BASE;
-        self.files = self
-            .files
-            .iter_mut()
-            .map(|(k, v)| {
-                let v = v.clone();
-                if let Some(k) = k.strip_prefix("./") {
-                    (format!("{BASE}/{k}"), v)
-                } else if let Some(k) = k.strip_prefix(".\\") {
-                    (format!("{BASE}/{k}"), v)
-                } else if let Some(k) = k.strip_prefix("../") {
-                    (format!("{BASE}/../{k}"), v)
-                } else if let Some(k) = k.strip_prefix("..\\") {
-                    (format!("{BASE}/../{k}"), v)
-                } else {
-                    (k.clone(), v)
-                }
-            })
-            .collect();
+        fn normalize_key(k: &str) -> String {
+            use placeholder::BASE;
+            if let Some(k) = k.strip_prefix("./") {
+                format!("{BASE}/{k}")
+            } else if let Some(k) = k.strip_prefix(".\\") {
+                format!("{BASE}/{k}")
+            } else if let Some(k) = k.strip_prefix("../") {
+                format!("{BASE}/../{k}")
+            } else if let Some(k) = k.strip_prefix("..\\") {
+                format!("{BASE}/../{k}")
+            } else {
+                k.to_string()
+            }
+        }
+
+        self.files = self.files.iter().map(|(k, v)| (normalize_key(k), v.clone())).collect();
+        self.launch = self.launch.iter().map(|(k, v)| (normalize_key(k), v.clone())).collect();
     }
 
     pub fn all_ids(&self) -> IdSet {
@@ -296,6 +296,20 @@ pub struct GameFileEntry {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GameInstallDirEntry {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GameLaunchEntry {
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub when: BTreeSet<GameLaunchConstraint>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GameLaunchConstraint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<Os>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -789,6 +803,7 @@ impl Manifest {
                         .into_iter()
                         .map(|x| (x, GameInstallDirEntry::default()))
                         .collect();
+                    stored.launch = custom.executables.into_iter().map(|x| (x, vec![])).collect();
                     // We intentionally don't carry over the cloud info for custom games.
                     // If you choose not to back up games with cloud support,
                     // you probably still want to back up your customized versions of such games.
@@ -806,6 +821,9 @@ impl Manifest {
                     }
                     for item in custom.install_dir {
                         stored.install_dir.entry(item).or_default();
+                    }
+                    for item in custom.executables {
+                        stored.launch.entry(item).or_default();
                     }
                     stored.cloud = CloudMetadata::default();
                     stored.sources.insert(Source::Custom);
@@ -830,7 +848,9 @@ impl Manifest {
                     .into_iter()
                     .map(|x| (x, GameInstallDirEntry::default()))
                     .collect(),
+                launch: custom.executables.into_iter().map(|x| (x, vec![])).collect(),
                 sources: BTreeSet::from_iter([Source::Custom]),
+                wine_prefix: custom.wine_prefix,
                 ..Default::default()
             };
 
@@ -874,6 +894,7 @@ impl Manifest {
                 log::debug!("overriding game from secondary manifest: {name}");
 
                 standard.files.extend(game.files);
+                standard.launch.extend(game.launch);
                 standard.registry.extend(game.registry);
 
                 if let Some(folder) = secondary.path.parent().and_then(|x| x.leaf()) {
@@ -929,6 +950,7 @@ impl Manifest {
                 alias,
                 files,
                 install_dir: _,
+                launch: _,
                 registry,
                 steam,
                 gog,
@@ -1089,6 +1111,7 @@ game:
                 alias: None,
                 files: Default::default(),
                 install_dir: Default::default(),
+                launch: Default::default(),
                 registry: Default::default(),
                 steam: Default::default(),
                 gog: Default::default(),
@@ -1159,6 +1182,7 @@ game:
                 install_dir: btree_map! {
                     s("ExampleGame"): GameInstallDirEntry {}
                 },
+                launch: Default::default(),
                 registry: btree_map! {
                     s("bar"): GameRegistryEntry {
                         when: btree_set![
@@ -1374,6 +1398,172 @@ game:
                 "baz".to_string(): "foo".to_string(),
             },
             manifest.aliases(),
+        );
+    }
+
+    #[test]
+    fn can_incorporate_custom_game_as_new_entry() {
+        use crate::resource::config::{CustomGame, Integration};
+
+        let custom = CustomGame {
+            name: "game".to_string(),
+            ignore: false,
+            integration: Integration::Override,
+            alias: Some("other".to_string()),
+            prefer_alias: false,
+            files: vec!["<home>/save.dat".to_string()],
+            registry: vec![r"HKEY_CURRENT_USER\Software\Game".to_string()],
+            install_dir: vec!["GameDir".to_string()],
+            wine_prefix: vec!["/prefix/custom".to_string()],
+            executables: vec!["<base>/game.exe".to_string()],
+            expanded: false,
+        };
+
+        let mut config = Config::default();
+        config.custom_games = vec![custom];
+
+        let mut manifest = Manifest::default();
+        manifest.add_custom_games(&config);
+
+        assert_eq!(
+            Game {
+                alias: Some("other".to_string()),
+                files: btree_map! {
+                    "<home>/save.dat".to_string(): GameFileEntry::default(),
+                },
+                install_dir: btree_map! {
+                    "GameDir".to_string(): GameInstallDirEntry::default(),
+                },
+                launch: btree_map! {
+                    "<base>/game.exe".to_string(): vec![],
+                },
+                registry: btree_map! {
+                    r"HKEY_CURRENT_USER\Software\Game".to_string(): GameRegistryEntry::default(),
+                },
+                sources: BTreeSet::from([Source::Custom]),
+                wine_prefix: vec!["/prefix/custom".to_string()],
+                ..Default::default()
+            },
+            manifest.0["game"],
+        );
+    }
+
+    #[test]
+    fn can_incorporate_custom_game_as_override() {
+        use crate::resource::config::{CustomGame, Integration};
+
+        let custom = CustomGame {
+            name: "game".to_string(),
+            ignore: false,
+            integration: Integration::Override,
+            alias: Some("other".to_string()),
+            prefer_alias: false,
+            files: vec!["<home>/save.dat".to_string()],
+            registry: vec![r"HKEY_CURRENT_USER\Software\Game".to_string()],
+            install_dir: vec!["GameDir".to_string()],
+            wine_prefix: vec!["/prefix/custom".to_string()],
+            executables: vec!["<base>/custom.exe".to_string()],
+            expanded: false,
+        };
+        let ignored = CustomGame {
+            name: "game".to_string(),
+            ignore: true,
+            integration: Integration::Override,
+            alias: None,
+            prefer_alias: false,
+            files: vec!["<home>/ignored.dat".to_string()],
+            registry: vec![],
+            install_dir: vec![],
+            wine_prefix: vec!["/prefix/ignored".to_string()],
+            executables: vec!["<base>/ignored.exe".to_string()],
+            expanded: false,
+        };
+
+        let mut config = Config::default();
+        config.custom_games = vec![custom, ignored];
+
+        let mut manifest = Manifest::load_from_string(
+            r#"
+            game:
+              files:
+                <home>/old.dat: {}
+              installDir:
+                OldDir: {}
+              registry:
+                HKEY_CURRENT_USER\Software\Old: {}
+              steam:
+                id: 123
+              cloud:
+                epic: true
+            "#,
+        )
+        .unwrap();
+        manifest.0.get_mut("game").unwrap().sources.insert(Source::Primary);
+        manifest.add_custom_games(&config);
+
+        assert_eq!(
+            Game {
+                alias: Some("other".to_string()),
+                files: btree_map! {
+                    "<home>/save.dat".to_string(): GameFileEntry::default(),
+                },
+                install_dir: btree_map! {
+                    "GameDir".to_string(): GameInstallDirEntry::default(),
+                },
+                launch: btree_map! {
+                    "<base>/custom.exe".to_string(): vec![],
+                },
+                registry: btree_map! {
+                    r"HKEY_CURRENT_USER\Software\Game".to_string(): GameRegistryEntry::default(),
+                },
+                steam: SteamMetadata { id: Some(123) },
+                sources: BTreeSet::from([Source::Primary, Source::Custom]),
+                wine_prefix: vec!["/prefix/custom".to_string()],
+                ..Default::default()
+            },
+            manifest.0["game"],
+        );
+    }
+
+    #[test]
+    fn can_parse_launch_entries() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            game:
+              launch:
+                "<base>/game.exe":
+                  - arguments: "-windowed"
+                    workingDir: "<base>/bin"
+                    when:
+                      - bit: 64
+                        os: windows
+                        store: steam
+                "<base>/game.app":
+                  - when:
+                      - os: mac
+                        store: steam
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            btree_map! {
+                "<base>/game.exe".to_string(): vec![GameLaunchEntry {
+                    when: btree_set! {
+                        GameLaunchConstraint {
+                            os: Some(Os::Windows),
+                        }
+                    },
+                }],
+                "<base>/game.app".to_string(): vec![GameLaunchEntry {
+                    when: btree_set! {
+                        GameLaunchConstraint {
+                            os: Some(Os::Mac),
+                        }
+                    },
+                }],
+            },
+            manifest.0["game"].launch,
         );
     }
 }

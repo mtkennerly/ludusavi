@@ -1,5 +1,6 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -10,8 +11,9 @@ use crate::{
     gui::{
         button,
         common::{
-            BackupPhase, BrowseFileSubject, BrowseSubject, Flags, GameAction, GameSelection, Message, Operation,
-            RestorePhase, Screen, ScrollSubject, UndoSubject, ValidatePhase,
+            AutomaticBackupOutcome, BackupPhase, BrowseFileSubject, BrowseSubject, Flags, GameAction, GameSelection,
+            LastAutomaticBackup, Message, Operation, RestorePhase, Screen, ScrollSubject, UndoSubject, ValidatePhase,
+            WatchEvent, WatchStatus,
         },
         modal::{self, CloudModalState, Modal, ModalField, ModalInputKind},
         notification::Notification,
@@ -34,9 +36,10 @@ use crate::{
         manifest::Manifest,
     },
     scan::{
-        BackupId, Launchers, ScanKind, SteamShortcuts, TitleFinder, game_filter, layout::BackupLayout,
+        BackupId, Launchers, ScanChange, ScanKind, SteamShortcuts, TitleFinder, game_filter, layout::BackupLayout,
         prepare_backup_target, registry::RegistryItem, scan_game_for_backup, semantic,
     },
+    watch,
 };
 
 pub struct Executor(tokio::runtime::Runtime);
@@ -87,6 +90,64 @@ pub struct OperationStep {
     task: Task<Message>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct ActiveAutomaticBackup {
+    requested_games: Vec<String>,
+    backed_up_games: BTreeMap<String, ScanChange>,
+    failed_games: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct WatchState {
+    monitor: watch::Monitor,
+    scanner: Arc<Mutex<watch::Scanner>>,
+    index: Option<Arc<watch::Index>>,
+    index_dirty: bool,
+    scanning: bool,
+    active_backup: Option<ActiveAutomaticBackup>,
+    last_backup: Option<LastAutomaticBackup>,
+}
+
+impl WatchState {
+    fn new(config: &config::AutomaticBackup) -> Self {
+        Self {
+            monitor: watch::Monitor::new(config.exit_delay_duration()),
+            ..Self::default()
+        }
+    }
+
+    fn invalidate_index(&mut self) {
+        self.index_dirty = true;
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.monitor.reset();
+        if enabled {
+            self.index_dirty = true;
+        } else {
+            self.index = None;
+            self.index_dirty = false;
+        }
+    }
+
+    fn set_exit_delay(&mut self, exit_delay: Duration) {
+        self.monitor.set_exit_delay(exit_delay);
+    }
+
+    fn needs_index_build(&self) -> bool {
+        self.index.is_none() || self.index_dirty
+    }
+
+    fn status(&self) -> WatchStatus {
+        WatchStatus {
+            index_built: self.index.is_some(),
+            running_games: self.monitor.running().iter().cloned().collect(),
+            pending_games: self.monitor.pending().map(str::to_string).collect(),
+            last_backup: self.last_backup.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct App {
     flags: Flags,
@@ -116,6 +177,7 @@ pub struct App {
     pending_save: HashMap<SaveKind, Instant>,
     modifiers: keyboard::Modifiers,
     jump_to_game_after_scan: Option<String>,
+    watch: WatchState,
 }
 
 impl App {
@@ -133,6 +195,7 @@ impl App {
         self.operation_should_cancel
             .swap(false, std::sync::atomic::Ordering::Relaxed);
         self.notify_on_single_game_scanned = None;
+        self.watch.active_backup = None;
     }
 
     fn show_modal(&mut self, modal: Modal) -> Task<Message> {
@@ -339,7 +402,7 @@ impl App {
                 }
 
                 Task::batch([
-                    self.close_modal(),
+                    self.close_specific_modal(modal::Kind::ConfirmBackup),
                     if repair {
                         self.switch_screen(Screen::Backup)
                     } else {
@@ -467,7 +530,9 @@ impl App {
                 }
 
                 self.progress.set_max(subjects.len() as f32);
-                self.register_notify_on_single_game_scanned();
+                if self.watch.active_backup.is_none() {
+                    self.register_notify_on_single_game_scanned();
+                }
 
                 let config = std::sync::Arc::new(self.config.clone());
                 let roots = std::sync::Arc::new(config.expanded_roots());
@@ -582,11 +647,25 @@ impl App {
                         scan_info.game_name
                     );
                     self.operation.remove_active_game(&scan_info.game_name);
+                    if let Some(active) = &mut self.watch.active_backup
+                        && let Some(backup_info) = backup_info.as_ref()
+                    {
+                        if backup_info.successful() {
+                            let change = match scan_info.overall_change() {
+                                ScanChange::New => ScanChange::New,
+                                _ => ScanChange::Different,
+                            };
+                            active.backed_up_games.insert(scan_info.game_name.clone(), change);
+                        } else {
+                            active.failed_games.insert(scan_info.game_name.clone());
+                        }
+                    }
                     if scan_info.can_report_game() {
                         if let Some(backup_info) = backup_info.as_ref() {
-                            if scan_info.needs_cloud_sync() {
+                            if scan_info.needs_cloud_sync(backup_info) {
                                 self.operation.add_syncable_game(scan_info.game_name.clone());
                             }
+                            self.invalidate_restore_entry(&scan_info.game_name);
                             scan_info.clear_processed_changes(backup_info, SCAN_KIND);
                         }
 
@@ -696,7 +775,53 @@ impl App {
                 }
 
                 let errors = self.operation.errors().cloned();
+                let active_auto = self.watch.active_backup.take();
                 self.go_idle();
+
+                if let Some(active_auto) = active_auto {
+                    let has_errors = errors.as_ref().is_some_and(|e| !e.is_empty());
+                    let outcome = if !active_auto.failed_games.is_empty() || has_errors {
+                        AutomaticBackupOutcome::Failed
+                    } else if !active_auto.backed_up_games.is_empty() {
+                        if active_auto
+                            .backed_up_games
+                            .values()
+                            .all(|change| *change == ScanChange::New)
+                        {
+                            AutomaticBackupOutcome::New
+                        } else {
+                            AutomaticBackupOutcome::Updated
+                        }
+                    } else {
+                        AutomaticBackupOutcome::Unchanged
+                    };
+                    let games: Vec<String> = match outcome {
+                        AutomaticBackupOutcome::New | AutomaticBackupOutcome::Updated => {
+                            active_auto.backed_up_games.into_keys().collect()
+                        }
+                        AutomaticBackupOutcome::Unchanged => active_auto.requested_games,
+                        AutomaticBackupOutcome::Failed => {
+                            if active_auto.failed_games.is_empty() {
+                                active_auto.requested_games
+                            } else {
+                                active_auto.failed_games.into_iter().collect()
+                            }
+                        }
+                    };
+                    let notification = match outcome {
+                        AutomaticBackupOutcome::New | AutomaticBackupOutcome::Updated => {
+                            TRANSLATOR.automatic_backup_completed(&games)
+                        }
+                        AutomaticBackupOutcome::Unchanged => TRANSLATOR.automatic_backup_no_changes(&games),
+                        AutomaticBackupOutcome::Failed => TRANSLATOR.automatic_backup_failed(&games),
+                    };
+                    self.timed_notification = Some(Notification::new(notification).expires(6));
+                    self.watch.last_backup = Some(LastAutomaticBackup {
+                        games,
+                        when: chrono::Local::now(),
+                        outcome,
+                    });
+                }
 
                 if let Some(errors) = errors
                     && !errors.is_empty()
@@ -1181,6 +1306,219 @@ impl App {
         }
     }
 
+    fn invalidate_watch_index(&mut self) {
+        self.watch.invalidate_index();
+    }
+
+    fn invalidate_restore_entry(&mut self, game: &str) {
+        use crate::{gui::game_list::GameListEntry, scan::ScanInfo};
+
+        let log = &mut self.restore_screen.log;
+        if let Some(index) = log.find_game(game) {
+            log.entries[index] = GameListEntry {
+                scan_info: ScanInfo {
+                    game_name: game.to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            log.collapse_game(game);
+            if log.filter_duplicates_of.as_deref() == Some(game) {
+                log.filter_duplicates_of = None;
+            }
+            let duplicates = self.restore_screen.duplicate_detector.remove_game(game);
+            let expanded_duplicates: Vec<_> = log
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    duplicates.contains(&entry.scan_info.game_name) && log.is_game_expanded(&entry.scan_info.game_name)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for i in expanded_duplicates {
+                log.entries[i].refresh_tree(&self.restore_screen.duplicate_detector, &self.config, ScanKind::Restore);
+            }
+            self.backups_to_restore.remove(game);
+            self.text_histories.backup_comments.remove(game);
+        }
+    }
+
+    fn handle_watch(&mut self, event: WatchEvent) -> Task<Message> {
+        match event {
+            WatchEvent::RefreshIndex => {
+                self.watch.invalidate_index();
+                Task::none()
+            }
+            WatchEvent::Tick => {
+                if !self.config.backup.automatic.enabled
+                    || *crate::prelude::FLATPAK
+                    || self.watch.scanning
+                    || self.exiting
+                {
+                    return Task::none();
+                }
+
+                let revision = self.watch.monitor.revision();
+
+                if self.watch.needs_index_build() {
+                    self.watch.scanning = true;
+                    let config = self.config.clone();
+                    let mut manifest = self.manifest.primary.clone();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                manifest.incorporate_extensions(&config);
+                                let roots = config.expanded_roots();
+                                let layout = BackupLayout::new(config.backup.path.clone());
+                                let existing_backups = layout.restorable_game_set();
+                                let title_finder = TitleFinder::new(&config, &manifest, existing_backups.clone());
+                                let subjects: Vec<_> = manifest.processable_titles().cloned().collect();
+                                let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
+                                let shortcuts = SteamShortcuts::scan(&title_finder);
+                                Arc::new(watch::Index::build(
+                                    &config,
+                                    &manifest,
+                                    &roots,
+                                    &launchers,
+                                    &shortcuts,
+                                    &existing_backups,
+                                    None,
+                                ))
+                            })
+                            .await
+                            .unwrap_or_else(|error| {
+                                log::warn!("Unable to build automatic backup watch index: {error}");
+                                Arc::new(watch::Index::default())
+                            })
+                        },
+                        move |index| Message::Watch(WatchEvent::IndexBuilt { revision, index }),
+                    );
+                }
+
+                let Some(index) = self.watch.index.clone() else {
+                    return Task::none();
+                };
+                if index.is_empty() {
+                    return Task::none();
+                }
+
+                self.watch.scanning = true;
+                let scanner = self.watch.scanner.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || match scanner.lock() {
+                            Ok(mut scanner) => scanner.running_games(&index),
+                            Err(error) => {
+                                log::warn!("Unable to lock process scanner: {error}");
+                                None
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|error| {
+                            log::warn!("Unable to check for running games: {error}");
+                            None
+                        })
+                    },
+                    move |running| Message::Watch(WatchEvent::Scanned { revision, running }),
+                )
+            }
+            WatchEvent::IndexBuilt { revision, index } => {
+                self.watch.scanning = false;
+                if !self.config.backup.automatic.enabled || self.exiting {
+                    return Task::none();
+                }
+                log::debug!(
+                    "Built automatic backup watch index for {} games",
+                    index.watched_game_count()
+                );
+                self.watch.index = Some(index);
+                if revision == self.watch.monitor.revision() {
+                    self.watch.index_dirty = false;
+                }
+                Task::none()
+            }
+            WatchEvent::Scanned { revision, running } => {
+                self.watch.scanning = false;
+                if revision != self.watch.monitor.revision() {
+                    log::trace!("Ignoring stale watch scan result (revision {revision})");
+                    return Task::none();
+                }
+                if !self.config.backup.automatic.enabled || self.exiting {
+                    return Task::none();
+                }
+                let Some(running) = running else {
+                    log::debug!("Skipping watch observation because process scan failed");
+                    return Task::none();
+                };
+                let now = Instant::now();
+                self.watch.monitor.observe(running, now);
+                let ready = self.watch.monitor.ready(now);
+                if ready.is_empty() {
+                    return Task::none();
+                }
+                if !self.operation.idle() {
+                    log::debug!(
+                        "Deferring automatic backup for [{}] while another operation is active",
+                        ready.join(", ")
+                    );
+                    return Task::none();
+                }
+                if self.modals.iter().any(Modal::blocks_automatic_backup) {
+                    log::debug!(
+                        "Deferring automatic backup for [{}] while a blocking modal is open",
+                        ready.join(", ")
+                    );
+                    return Task::none();
+                }
+
+                let mut games_to_back_up = Vec::new();
+                for game in ready {
+                    if self.pending_save.contains_key(&SaveKind::Backup(game.clone())) {
+                        log::debug!("Deferring automatic backup while backup metadata save is pending: {game}");
+                        continue;
+                    }
+                    self.watch.monitor.consume(&game);
+                    if !self.config.is_game_enabled_for_backup(&game) {
+                        log::debug!("Skipping automatic backup for disabled game: {game}");
+                        continue;
+                    }
+                    if let Some(meta) = self.manifest.extended.0.get(&game) {
+                        let has_backup = BackupLayout::new(self.config.backup.path.clone())
+                            .game_layout(&game)
+                            .has_backups();
+                        if self.config.backup.filter.excludes(false, has_backup, &meta.cloud) {
+                            log::debug!("Skipping automatic backup for cloud-filtered game: {game}");
+                            continue;
+                        }
+                    }
+                    games_to_back_up.push(game);
+                }
+
+                if games_to_back_up.is_empty() {
+                    return Task::none();
+                }
+
+                log::info!("Starting automatic backup: {}", games_to_back_up.join(", "));
+                self.watch.active_backup = Some(ActiveAutomaticBackup {
+                    requested_games: games_to_back_up.clone(),
+                    ..Default::default()
+                });
+                let selection = if games_to_back_up.len() == 1 {
+                    GameSelection::single(games_to_back_up.remove(0))
+                } else {
+                    GameSelection::group(games_to_back_up.into_iter().collect())
+                };
+                self.handle_backup(BackupPhase::Start {
+                    preview: false,
+                    repair: false,
+                    jump: false,
+                    games: Some(selection),
+                })
+            }
+        }
+    }
+
     fn transition_from_cloud_step(&mut self) -> Option<Task<Message>> {
         let synced = self.operation.cloud_changes() == 0;
 
@@ -1231,6 +1569,7 @@ impl App {
                 registry: standard.registry.keys().cloned().collect(),
                 install_dir: standard.install_dir.keys().filter(|x| *x != &name).cloned().collect(),
                 wine_prefix: vec![],
+                executables: standard.launch.keys().cloned().collect(),
                 expanded: true,
             }
         } else {
@@ -1244,6 +1583,7 @@ impl App {
                 registry: vec![],
                 install_dir: vec![],
                 wine_prefix: vec![],
+                executables: vec![],
                 expanded: true,
             }
         }
@@ -1254,6 +1594,7 @@ impl App {
 
         self.text_histories.add_custom_game(&game);
         self.config.custom_games.push(game);
+        self.invalidate_watch_index();
         self.save_config();
 
         self.scroll_offsets.insert(
@@ -1274,11 +1615,13 @@ impl App {
             registry: vec![],
             install_dir: vec![],
             wine_prefix: vec![],
+            executables: vec![],
             expanded: true,
         };
 
         self.text_histories.add_custom_game(&game);
         self.config.custom_games.push(game);
+        self.invalidate_watch_index();
         self.save_config();
 
         self.scroll_offsets.insert(
@@ -1483,6 +1826,8 @@ impl App {
             }))
         }
 
+        let watch = WatchState::new(&config.backup.automatic);
+
         (
             Self {
                 backup_screen: screen::Backup::new(&config, &cache),
@@ -1496,6 +1841,7 @@ impl App {
                 flags,
                 screen,
                 pending_save,
+                watch,
                 ..Self::default()
             },
             Task::batch(commands),
@@ -1582,6 +1928,7 @@ impl App {
             }
             Message::Config { event } => {
                 let mut task = None;
+                let invalidates_watch = event.invalidates_watch();
 
                 match event {
                     config::Event::Theme(theme) => {
@@ -1827,6 +2174,29 @@ impl App {
                             self.config.custom_games[game_index].wine_prefix.swap(index, offset);
                         }
                     },
+                    config::Event::CustomGameExecutable(game_index, action) => match action {
+                        EditAction::Add => {
+                            self.text_histories.custom_games[game_index]
+                                .executables
+                                .push(Default::default());
+                            self.config.custom_games[game_index].executables.push("".to_string());
+                        }
+                        EditAction::Change(index, value) => {
+                            self.text_histories.custom_games[game_index].executables[index].push(&value);
+                            self.config.custom_games[game_index].executables[index] = value;
+                        }
+                        EditAction::Remove(index) => {
+                            self.text_histories.custom_games[game_index].executables.remove(index);
+                            self.config.custom_games[game_index].executables.remove(index);
+                        }
+                        EditAction::Move(index, direction) => {
+                            let offset = direction.shift(index);
+                            self.text_histories.custom_games[game_index]
+                                .executables
+                                .swap(index, offset);
+                            self.config.custom_games[game_index].executables.swap(index, offset);
+                        }
+                    },
                     config::Event::ExcludeStoreScreenshots(enabled) => {
                         self.config.backup.filter.exclude_store_screenshots = enabled;
                     }
@@ -2056,8 +2426,23 @@ impl App {
                             entry.scan_info.only_constructive_backups = value;
                         }
                     }
+                    config::Event::AutomaticBackupEnabled(enabled) => {
+                        self.config.backup.automatic.enabled = enabled;
+                        self.watch.set_enabled(enabled);
+                    }
+                    config::Event::AutomaticBackupPollInterval(seconds) => {
+                        self.config.backup.automatic.set_poll_interval(seconds);
+                    }
+                    config::Event::AutomaticBackupExitDelay(seconds) => {
+                        self.config.backup.automatic.exit_delay = seconds;
+                        self.watch
+                            .set_exit_delay(self.config.backup.automatic.exit_delay_duration());
+                    }
                 }
 
+                if invalidates_watch {
+                    self.invalidate_watch_index();
+                }
                 self.save_config();
                 task.unwrap_or_else(Task::none)
             }
@@ -2136,6 +2521,7 @@ impl App {
                             primary: x.clone(),
                             extended: x.with_extensions(&self.config),
                         };
+                        self.invalidate_watch_index();
                     }
                     Err(e) => {
                         errors.push(e);
@@ -2150,6 +2536,7 @@ impl App {
                 Task::batch(tasks)
             }
             Message::Backup(phase) => self.handle_backup(phase),
+            Message::Watch(event) => self.handle_watch(event),
             Message::Restore(phase) => self.handle_restore(phase),
             Message::ValidateBackups(phase) => self.handle_validation(phase),
             Message::CancelOperation => self.cancel_operation(),
@@ -2183,6 +2570,7 @@ impl App {
                     }
                 }
                 self.save_config();
+                self.invalidate_watch_index();
                 self.close_specific_modal(modal::Kind::ConfirmAddMissingRoots)
             }
             Message::SwitchScreen(screen) => self.switch_screen(screen),
@@ -2375,6 +2763,12 @@ impl App {
                     BrowseFileSubject::SecondaryManifest(i) => {
                         self.text_histories.secondary_manifests[i].push(path.raw());
                         self.config.manifest.secondary[i].set(path.raw().into());
+                        self.invalidate_watch_index();
+                    }
+                    BrowseFileSubject::CustomGameExecutable(i, j) => {
+                        self.text_histories.custom_games[i].executables[j].push(path.raw());
+                        self.config.custom_games[i].executables[j] = path.raw().to_string();
+                        self.invalidate_watch_index();
                     }
                 }
                 self.save_config();
@@ -2409,6 +2803,7 @@ impl App {
                     }
                     _ => {}
                 }
+                self.invalidate_watch_index();
                 self.save_config();
                 Task::none()
             }
@@ -2441,6 +2836,7 @@ impl App {
                     }
                     _ => {}
                 }
+                self.invalidate_watch_index();
                 self.save_config();
                 Task::none()
             }
@@ -2493,6 +2889,9 @@ impl App {
                             return Task::none();
                         };
                         path.clone()
+                    }
+                    BrowseFileSubject::CustomGameExecutable(i, j) => {
+                        StrictPath::new(self.config.custom_games[i].executables[j].clone())
                     }
                 };
 
@@ -2605,6 +3004,13 @@ impl App {
                         &mut self.config.custom_games[i].wine_prefix[j],
                         &mut self.text_histories.custom_games[i].wine_prefix[j],
                     ),
+                    UndoSubject::CustomGameExecutable(i, j) => {
+                        shortcut.apply_to_string_field(
+                            &mut self.config.custom_games[i].executables[j],
+                            &mut self.text_histories.custom_games[i].executables[j],
+                        );
+                        self.invalidate_watch_index();
+                    }
                     UndoSubject::BackupFilterIgnoredPath(i) => shortcut.apply_to_strict_path_field(
                         &mut self.config.backup.filter.ignored_paths[i],
                         &mut self.text_histories.backup_filter_ignored_paths[i],
@@ -3032,6 +3438,16 @@ impl App {
             subscriptions.push(iced::time::every(Duration::from_millis(200)).map(|_| Message::Save));
         }
 
+        if self.config.backup.automatic.enabled && !*crate::prelude::FLATPAK {
+            subscriptions.push(
+                iced::time::every(self.config.backup.automatic.poll_interval_duration())
+                    .map(|_| Message::Watch(WatchEvent::Tick)),
+            );
+            subscriptions.push(
+                iced::time::every(watch::INDEX_REFRESH_INTERVAL).map(|_| Message::Watch(WatchEvent::RefreshIndex)),
+            );
+        }
+
         if self.flags.update_manifest {
             subscriptions.push(
                 iced::time::every(Duration::from_secs(60 * 60 * 24)).map(|_| Message::UpdateManifest { force: false }),
@@ -3088,6 +3504,7 @@ impl App {
                     &self.config,
                     &self.cache,
                     &self.operation,
+                    &self.watch.status(),
                     &self.text_histories,
                     &self.modifiers,
                 ),
@@ -3199,5 +3616,198 @@ mod tests {
             };
             assert!(!log.is_filtered());
         }
+    }
+
+    #[test]
+    fn automatic_backup_waits_for_operations_blocking_modals_and_metadata_edits() {
+        use std::collections::BTreeSet;
+
+        use crate::scan::layout::{Backup, FullBackup, GameLayout, IndividualMapping};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let game = "Example".to_string();
+        let disabled_game = "Disabled".to_string();
+        let game_path = StrictPath::from(temporary.path().join("backups").join(&game));
+        let backup = FullBackup {
+            name: "backup-1".into(),
+            ..Default::default()
+        };
+        IndividualMapping {
+            name: game.clone(),
+            backups: [backup.clone()].into(),
+            ..Default::default()
+        }
+        .save(&game_path.joined("mapping.yaml"));
+
+        let mut app = App::default();
+        app.config.backup.path = StrictPath::from(temporary.path().join("backups"));
+        app.config.cloud.synchronize = false;
+        app.config.disable_game_for_backup(&disabled_game);
+
+        // Enabling via config event debounces save instead of writing directly to disk.
+        let _ = app.update(Message::Config {
+            event: config::Event::AutomaticBackupEnabled(true),
+        });
+        assert!(app.config.backup.automatic.enabled);
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+        app.pending_save.remove(&SaveKind::Config);
+
+        app.restore_screen.log.entries.push(GameListEntry {
+            scan_info: ScanInfo {
+                game_name: game.clone(),
+                backup: Some(Backup::Full(backup)),
+                ..Default::default()
+            },
+            game_layout: Some(GameLayout::load(game_path.clone()).unwrap()),
+            scanned: true,
+            ..Default::default()
+        });
+        app.restore_screen.log.filter_duplicates_of = Some(game.clone());
+        app.text_histories
+            .backup_comments
+            .insert(game.clone(), TextHistory::raw("old comment"));
+
+        let past = Instant::now() - Duration::from_secs(10);
+        let revision = app.watch.monitor.revision();
+        app.watch
+            .monitor
+            .observe(BTreeSet::from([disabled_game.clone(), game.clone()]), past);
+        assert_eq!(
+            app.watch.status().running_games,
+            vec![disabled_game.clone(), game.clone()]
+        );
+        app.watch.monitor.observe(BTreeSet::new(), past);
+        assert!(app.watch.status().running_games.is_empty());
+        assert_eq!(
+            app.watch.status().pending_games,
+            vec![disabled_game.clone(), game.clone()]
+        );
+        let scanned = Message::Watch(WatchEvent::Scanned {
+            revision,
+            running: Some(BTreeSet::new()),
+        });
+
+        // Blocked while another operation is running.
+        app.operation = Operation::new_backup(Finality::Preview, None);
+        let _ = app.update(scanned.clone());
+        assert!(app.operation.preview());
+        assert!(app.restore_screen.log.entries[0].scanned);
+
+        // Blocked while a blocking modal is open.
+        app.go_idle();
+        app.modals.push(Modal::ConfirmRestore { games: None });
+        let _ = app.update(scanned.clone());
+        assert!(app.operation.idle());
+        app.modals.clear();
+
+        // Blocked while backup metadata edits for this game are pending save.
+        assert!(app.restore_screen.log.toggle_locked(&game));
+        app.save_backup(&game);
+        let _ = app.update(scanned.clone());
+        assert!(app.operation.idle());
+        assert!(app.restore_screen.log.entries[0].scanned);
+
+        // Once saved, an informational modal (like NoMissingRoots) does not stall automatic backup,
+        // disabled games are skipped without delaying ready enabled games, and restore entry is invalidated.
+        app.modals.push(Modal::NoMissingRoots);
+        *app.pending_save.get_mut(&SaveKind::Backup(game.clone())).unwrap() = past;
+        app.save();
+        let saved = GameLayout::load(game_path).unwrap();
+        assert!(saved.restorable_backups_flattened()[0].locked());
+
+        let _ = app.update(scanned);
+        assert!(app.operation.games().is_some_and(|games| games.contains(&game)));
+        // Unrelated modal is preserved.
+        assert_eq!(app.modals, vec![Modal::NoMissingRoots]);
+        // Restore entry is not invalidated until a backup is actually created.
+        assert!(app.restore_screen.log.entries[0].scanned);
+
+        app.operation_steps_active = 2;
+        let scan_info = ScanInfo {
+            game_name: game.clone(),
+            found_files: HashMap::from([(
+                StrictPath::from("save.dat"),
+                ScannedFile {
+                    change: ScanChange::New,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        // Scanning without creating a new backup keeps the restore entry intact.
+        let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+            scan_info: Some(scan_info.clone()),
+            backup_info: None,
+        }));
+        assert!(app.restore_screen.log.entries[0].scanned);
+
+        // Creating a new backup invalidates the cached restore entry and records completion.
+        let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+            scan_info: Some(scan_info),
+            backup_info: Some(Default::default()),
+        }));
+        let entry = &app.restore_screen.log.entries[0];
+        assert!(!entry.scanned);
+        assert!(entry.scan_info.backup.is_none());
+        assert!(app.restore_screen.log.filter_duplicates_of.is_none());
+        assert!(!app.text_histories.backup_comments.contains_key(&game));
+        assert!(app.timed_notification.is_some());
+        let last = app.watch.status().last_backup.expect("last automatic backup recorded");
+        assert_eq!(last.games, vec![game.clone()]);
+        assert_eq!(last.outcome, AutomaticBackupOutcome::New);
+
+        // Updated outcome when updating an existing backup.
+        app.timed_notification = None;
+        app.operation = Operation::new_backup(Finality::Final, Some(GameSelection::single(game.clone())));
+        app.operation_steps_active = 1;
+        app.watch.active_backup = Some(ActiveAutomaticBackup {
+            requested_games: vec![game.clone()],
+            ..Default::default()
+        });
+        let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+            scan_info: Some(ScanInfo {
+                game_name: game.clone(),
+                has_backups: true,
+                found_files: HashMap::from([(
+                    StrictPath::from("save.dat"),
+                    ScannedFile {
+                        change: ScanChange::Different,
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            }),
+            backup_info: Some(Default::default()),
+        }));
+        let last = app.watch.status().last_backup.expect("updated outcome recorded");
+        assert_eq!(last.games, vec![game.clone()]);
+        assert_eq!(last.outcome, AutomaticBackupOutcome::Updated);
+
+        // Unchanged outcome when backup finishes without writing a new backup.
+        app.timed_notification = None;
+        app.operation = Operation::new_backup(Finality::Final, Some(GameSelection::single(game.clone())));
+        app.watch.active_backup = Some(ActiveAutomaticBackup {
+            requested_games: vec![game.clone()],
+            ..Default::default()
+        });
+        let _ = app.update(Message::Backup(BackupPhase::Done));
+        assert!(app.timed_notification.is_some());
+        let last = app.watch.status().last_backup.expect("unchanged outcome recorded");
+        assert_eq!(last.games, vec![game.clone()]);
+        assert_eq!(last.outcome, AutomaticBackupOutcome::Unchanged);
+
+        // Failed outcome when backup errors occur.
+        app.timed_notification = None;
+        app.operation = Operation::new_backup(Finality::Final, Some(GameSelection::single(game.clone())));
+        app.operation.push_error(Error::SomeEntriesFailed);
+        app.watch.active_backup = Some(ActiveAutomaticBackup {
+            requested_games: vec![game.clone()],
+            ..Default::default()
+        });
+        let _ = app.update(Message::Backup(BackupPhase::Done));
+        assert!(app.timed_notification.is_some());
+        let last = app.watch.status().last_backup.expect("failed outcome recorded");
+        assert_eq!(last.games, vec![game]);
+        assert_eq!(last.outcome, AutomaticBackupOutcome::Failed);
     }
 }

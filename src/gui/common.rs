@@ -1,4 +1,7 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 use iced::{Length, widget::text_input};
 
@@ -106,6 +109,52 @@ pub enum ValidatePhase {
 }
 
 #[derive(Debug, Clone)]
+pub enum WatchEvent {
+    Tick,
+    RefreshIndex,
+    IndexBuilt {
+        revision: u64,
+        index: Arc<crate::watch::Index>,
+    },
+    Scanned {
+        revision: u64,
+        running: Option<BTreeSet<String>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutomaticBackupOutcome {
+    New,
+    Updated,
+    Unchanged,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastAutomaticBackup {
+    pub games: Vec<String>,
+    pub when: chrono::DateTime<chrono::Local>,
+    pub outcome: AutomaticBackupOutcome,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WatchStatus {
+    pub index_built: bool,
+    pub running_games: Vec<String>,
+    pub pending_games: Vec<String>,
+    pub last_backup: Option<LastAutomaticBackup>,
+}
+
+impl WatchStatus {
+    pub fn has_display_info(&self) -> bool {
+        !self.index_built
+            || !self.running_games.is_empty()
+            || !self.pending_games.is_empty()
+            || self.last_backup.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     Ignore,
     Exit {
@@ -133,6 +182,7 @@ pub enum Message {
     },
     ManifestUpdated(Vec<Result<Option<ManifestUpdate>, Error>>),
     Backup(BackupPhase),
+    Watch(WatchEvent),
     Restore(RestorePhase),
     ValidateBackups(ValidatePhase),
     CancelOperation,
@@ -700,6 +750,7 @@ pub enum BrowseFileSubject {
     RcloneExecutable,
     RootLutrisDatabase(usize),
     SecondaryManifest(usize),
+    CustomGameExecutable(usize, usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -720,6 +771,7 @@ pub enum UndoSubject {
     CustomGameRegistry(usize, usize),
     CustomGameInstallDir(usize, usize),
     CustomGameWinePrefix(usize, usize),
+    CustomGameExecutable(usize, usize),
     BackupFilterIgnoredPath(usize),
     BackupFilterIgnoredRegistry(usize),
     RcloneExecutable,
@@ -753,6 +805,7 @@ impl UndoSubject {
             | UndoSubject::CustomGameRegistry(_, _)
             | UndoSubject::CustomGameInstallDir(_, _)
             | UndoSubject::CustomGameWinePrefix(_, _)
+            | UndoSubject::CustomGameExecutable(_, _)
             | UndoSubject::BackupFilterIgnoredPath(_)
             | UndoSubject::BackupFilterIgnoredRegistry(_)
             | UndoSubject::RcloneExecutable

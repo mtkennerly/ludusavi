@@ -39,6 +39,10 @@ pub const INVALID_FILE_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>
 
 pub static STEAM_DECK: LazyLock<bool> =
     LazyLock::new(|| Os::HOST == Os::Linux && StrictPath::new("/home/deck".to_string()).exists());
+pub static FLATPAK: LazyLock<bool> = LazyLock::new(|| {
+    Os::HOST == Os::Linux
+        && (std::env::var_os("FLATPAK_ID").is_some() || StrictPath::new("/.flatpak-info".to_string()).exists())
+});
 pub static OS_USERNAME: LazyLock<String> = LazyLock::new(whoami::username);
 
 pub static AVAILABLE_PARALELLISM: LazyLock<Option<NonZeroUsize>> =
@@ -107,6 +111,13 @@ pub enum Error {
     GameIsUnrecognized,
     SomeEntriesFailed,
     CannotPrepareBackupTarget {
+        path: StrictPath,
+    },
+    UnreadableBackupMapping {
+        path: StrictPath,
+        why: String,
+    },
+    MissingBackupMapping {
         path: StrictPath,
     },
     RestorationSourceInvalid {

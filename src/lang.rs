@@ -29,6 +29,7 @@ const CODE: &str = "code";
 const MESSAGE: &str = "message";
 const APP: &str = "app";
 const GAME: &str = "game";
+const TIME: &str = "time";
 const VERSION: &str = "version";
 
 pub const TRANSLATOR: Translator = Translator {};
@@ -406,6 +407,8 @@ impl Translator {
             Error::GameIsUnrecognized => self.game_is_unrecognized(),
             Error::SomeEntriesFailed => self.some_entries_failed(),
             Error::CannotPrepareBackupTarget { path } => self.cannot_prepare_backup_target(path),
+            Error::UnreadableBackupMapping { path, why } => self.unreadable_backup_mapping(path, why),
+            Error::MissingBackupMapping { path } => self.missing_backup_mapping(path),
             Error::RestorationSourceInvalid { path } => self.restoration_source_is_invalid(path),
             Error::RegistryIssue => self.registry_issue(),
             Error::UnableToOpenDir(path) => self.unable_to_open_dir(path),
@@ -876,6 +879,19 @@ impl Translator {
         translate_args("cannot-prepare-backup-target", &args)
     }
 
+    pub fn unreadable_backup_mapping(&self, path: &StrictPath, why: &str) -> String {
+        let mut args = FluentArgs::new();
+        args.set(PATH, path.render());
+        let message = translate_args("unreadable-backup-mapping", &args);
+        format!("{message} ({why})")
+    }
+
+    pub fn missing_backup_mapping(&self, path: &StrictPath) -> String {
+        let mut args = FluentArgs::new();
+        args.set(PATH, path.render());
+        translate_args("missing-backup-mapping", &args)
+    }
+
     pub fn restoration_source_is_invalid(&self, source: &StrictPath) -> String {
         let mut args = FluentArgs::new();
         args.set(PATH, source.render());
@@ -1333,6 +1349,10 @@ impl Translator {
         translate("label-removed")
     }
 
+    pub fn unchanged_tooltip(&self) -> String {
+        translate("label-unchanged")
+    }
+
     fn consider_doing_a_preview(&self) -> String {
         translate("consider-doing-a-preview")
     }
@@ -1497,6 +1517,48 @@ impl Translator {
 
     pub fn operation_will_only_include_listed_games(&self) -> String {
         translate("operation-will-only-include-listed-games")
+    }
+
+    pub fn automatic_backup_enabled(&self) -> String {
+        translate("automatic-backup-enabled")
+    }
+
+    pub fn automatic_backup_exit_delay(&self) -> String {
+        self.field(&translate("automatic-backup-exit-delay"))
+    }
+
+    pub fn automatic_backup_flatpak_warning(&self) -> String {
+        translate("automatic-backup-flatpak-warning")
+    }
+
+    pub fn automatic_backup_poll_interval(&self) -> String {
+        self.field(&translate("automatic-backup-poll-interval"))
+    }
+
+    pub fn running_label(&self) -> String {
+        translate("label-running")
+    }
+
+    pub fn pending_label(&self) -> String {
+        translate("label-pending")
+    }
+
+    pub fn backup_at_time(&self, time: &str) -> String {
+        let mut args = FluentArgs::new();
+        args.set(TIME, time);
+        translate_args("backup-at-time", &args)
+    }
+
+    pub fn automatic_backup_completed(&self, games: &[String]) -> String {
+        format!("{}: {}", translate("automatic-backup-completed"), games.join(", "))
+    }
+
+    pub fn automatic_backup_no_changes(&self, games: &[String]) -> String {
+        format!("{}: {}", translate("automatic-backup-no-changes"), games.join(", "))
+    }
+
+    pub fn automatic_backup_failed(&self, games: &[String]) -> String {
+        format!("{}: {}", translate("automatic-backup-failed"), games.join(", "))
     }
 }
 

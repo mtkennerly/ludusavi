@@ -540,6 +540,39 @@ impl StrictPath {
         }
     }
 
+    /// Like [`Self::interpret`], except when the path does not exist on disk yet,
+    /// this canonicalizes its nearest existing ancestor and re-attaches the
+    /// remaining path components.
+    pub fn interpret_nearest(&self) -> Result<String, StrictPathError> {
+        match self.canonical() {
+            Canonical::Valid(path) => match StrictPath::new(path).access() {
+                Ok(path) => Ok(path),
+                Err(_) => Ok(self.display()),
+            },
+            Canonical::Unsupported => Err(StrictPathError::Unsupported),
+            Canonical::Inaccessible => {
+                let resolved = self.access()?;
+                let mut cursor = StrictPath::new(&resolved);
+                let mut tail = Vec::new();
+                while let Some(parent) = cursor.parent() {
+                    let Some(leaf) = cursor.leaf_lexical() else {
+                        break;
+                    };
+                    tail.push(leaf);
+                    if let Canonical::Valid(canonical_parent) = parent.canonical() {
+                        let mut joined = StrictPath::new(canonical_parent);
+                        for part in tail.into_iter().rev() {
+                            joined = joined.joined(&part);
+                        }
+                        return Ok(joined.access().unwrap_or_else(|_| joined.display()));
+                    }
+                    cursor = parent;
+                }
+                Ok(resolved)
+            }
+        }
+    }
+
     /// This is for a special case when we're scanning a dummy root.
     pub fn interpret_unless_skip(&self) -> Result<String, StrictPathError> {
         if self.raw == SKIP {
@@ -591,12 +624,29 @@ impl StrictPath {
         self.as_std_path_buf().map(|x| x.is_dir()).unwrap_or_default()
     }
 
+    pub fn is_symlink(&self) -> bool {
+        // Use `access()` instead of `as_std_path_buf()`/`interpret()` because
+        // canonicalization resolves symlinks and would return false for valid links.
+        self.access()
+            .map(|x| std::path::Path::new(&x).is_symlink())
+            .unwrap_or_default()
+    }
+
     pub fn exists(&self) -> bool {
         self.is_file() || self.is_dir()
     }
 
     pub fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
         self.as_std_path_buf()?.metadata()
+    }
+
+    pub fn symlink_metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        // Use `access()` instead of `as_std_path_buf()`/`interpret()` because
+        // canonicalization resolves symlinks instead of inspecting the link itself.
+        let path = self
+            .access()
+            .map_err(|_| std::io::Error::other(format!("Cannot access path: {:?}", self)))?;
+        std::fs::symlink_metadata(path)
     }
 
     pub fn get_mtime(&self) -> std::io::Result<std::time::SystemTime> {
@@ -861,6 +911,12 @@ impl StrictPath {
             .ok()?
             .file_name()
             .map(|x| x.to_string_lossy().to_string())
+    }
+
+    /// Return the final path component lexically, without accessing the filesystem
+    /// or requiring the path to match the host OS format.
+    pub fn leaf_lexical(&self) -> Option<String> {
+        self.analyze().parts.pop()
     }
 
     pub fn is_absolute(&self) -> bool {
@@ -1331,6 +1387,83 @@ mod tests {
             assert!(StrictPath::new(repo()).exists());
             assert!(StrictPath::new(format!("{}/README.md", repo())).exists());
             assert!(!StrictPath::new(format!("{}/fake", repo())).exists());
+        }
+
+        #[test]
+        fn can_check_if_it_is_a_symlink() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = StrictPath::from(tmp.path());
+            let file = dir.joined("file.txt");
+            std::fs::File::create(tmp.path().join("file.txt")).unwrap();
+            let missing = dir.joined("missing");
+
+            assert!(!dir.is_symlink());
+            assert!(!file.is_symlink());
+            assert!(!missing.is_symlink());
+
+            #[cfg(unix)]
+            {
+                let target_dir = tmp.path().join("target");
+                std::fs::create_dir(&target_dir).unwrap();
+
+                let valid_link = tmp.path().join("pfx");
+                std::os::unix::fs::symlink(&target_dir, &valid_link).unwrap();
+
+                let broken_link = tmp.path().join("broken");
+                std::os::unix::fs::symlink(tmp.path().join("nonexistent"), &broken_link).unwrap();
+
+                assert!(StrictPath::from(valid_link.as_path()).is_symlink());
+                assert!(StrictPath::from(broken_link.as_path()).is_symlink());
+            }
+        }
+
+        #[test]
+        fn interpret_nearest_resolves_existing_ancestors_and_stops_at_root() {
+            let tmp = tempfile::tempdir().unwrap();
+            let existing_dir = StrictPath::from(tmp.path());
+            let canonical_dir = existing_dir.interpret().unwrap();
+
+            // Existing path matches `interpret()`.
+            assert_eq!(Ok(canonical_dir.clone()), existing_dir.interpret_nearest());
+
+            // Non-existent nested path under an existing directory inherits the canonical ancestor.
+            let nested = existing_dir.joined("missing").joined("file.dat");
+            let expected_nested = StrictPath::new(&canonical_dir)
+                .joined("missing")
+                .joined("file.dat")
+                .try_resolve()
+                .unwrap();
+            assert_eq!(Ok(expected_nested), nested.interpret_nearest());
+
+            // Relative path without basis returns the same error as `interpret()`.
+            let relative = StrictPath::new("relative/path");
+            assert_eq!(Err(StrictPathError::Unsupported), relative.interpret_nearest());
+            assert_eq!(relative.interpret(), relative.interpret_nearest());
+
+            // Bare roots and non-existent paths reaching root terminate cleanly.
+            #[cfg(windows)]
+            {
+                assert_eq!(Ok(r"C:\".to_string()), StrictPath::new("C:/").interpret_nearest());
+                // Unmounted drive letter has no existing ancestor and falls back to resolved path.
+                let unmounted = StrictPath::new("Q:/nonexistent/deep/file.dat");
+                if !StrictPath::new("Q:/").exists() {
+                    assert_eq!(unmounted.try_resolve(), unmounted.interpret_nearest());
+                }
+            }
+            #[cfg(unix)]
+            {
+                assert_eq!(Ok("/".to_string()), StrictPath::new("/").interpret_nearest());
+
+                // Non-existent path under a symlinked ancestor resolves through the symlink.
+                let real_dir = tmp.path().join("real");
+                std::fs::create_dir(&real_dir).unwrap();
+                let link_dir = tmp.path().join("link");
+                std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+                let through_link = StrictPath::from(link_dir.join("missing").join("game.bin"));
+                let through_real = StrictPath::from(real_dir.join("missing").join("game.bin"));
+                assert_eq!(through_real.interpret_nearest(), through_link.interpret_nearest());
+            }
         }
 
         #[test]
@@ -1887,6 +2020,24 @@ mod tests {
                 Some(StrictPath::new("C:/foo".to_string())),
                 StrictPath::new("C:/foo/bar".to_string()).parent()
             );
+        }
+
+        #[test]
+        fn leaf_lexical_returns_final_component_cross_platform() {
+            assert_eq!(Some(s("pfx")), StrictPath::new("/home/deck/prefix/pfx").leaf_lexical());
+            assert_eq!(Some(s("pfx")), StrictPath::new("/home/deck/prefix/pfx/").leaf_lexical());
+            assert_eq!(
+                Some(s("pfx")),
+                StrictPath::new("/home/deck/prefix/other/../pfx").leaf_lexical()
+            );
+            assert_eq!(
+                Some(s("save.dat")),
+                StrictPath::new(r"C:\Users\Alice\save.dat").leaf_lexical()
+            );
+            assert_eq!(None, StrictPath::new("/").leaf_lexical());
+            assert_eq!(None, StrictPath::new("C:").leaf_lexical());
+            assert_eq!(None, StrictPath::new("C:/").leaf_lexical());
+            assert_eq!(None, StrictPath::new("").leaf_lexical());
         }
 
         #[test]

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::{
     cloud::WebDavProvider,
     prelude::StrictPath,
-    resource::config::{BackupFormat, Sort, SortKey, ZipCompression},
+    resource::config::{AutomaticBackup, BackupFormat, Sort, SortKey, ZipCompression},
 };
 
 use clap::{ArgGroup, Args, ValueEnum};
@@ -527,6 +527,80 @@ pub enum Subcommand {
         #[clap(required = true)]
         commands: Vec<String>,
     },
+    /// Watch for running games and automatically back them up when they exit.
+    ///
+    /// This command automatically updates the manifest if necessary.
+    Watch {
+        /// List out what would be backed up, without actually performing backups.
+        #[clap(long)]
+        preview: bool,
+
+        /// Directory in which to store backups.
+        /// When not specified, this defers to the config file.
+        #[clap(long, value_parser = parse_strict_path)]
+        path: Option<StrictPath>,
+
+        /// Format in which to store new backups.
+        /// When not specified, this defers to the config file.
+        #[clap(long, value_parser = possible_values!(BackupFormat, ALL_NAMES))]
+        format: Option<BackupFormat>,
+
+        /// Compression method to use for new zip backups.
+        /// When not specified, this defers to the config file.
+        #[clap(long, value_parser = possible_values!(ZipCompression, ALL_NAMES))]
+        compression: Option<ZipCompression>,
+
+        /// Compression level to use for new zip backups.
+        /// When not specified, this defers to the config file.
+        /// Valid ranges: 1 to 9 for deflate/bzip2, -7 to 22 for zstd.
+        #[clap(long, allow_hyphen_values(true))]
+        compression_level: Option<i32>,
+
+        /// Maximum number of full backups to retain per game.
+        /// Must be between 1 and 255 (inclusive).
+        /// When not specified, this defers to the config file.
+        #[clap(long, value_parser = clap::value_parser!(u8).range(1..))]
+        full_limit: Option<u8>,
+
+        /// Maximum number of differential backups to retain per full backup.
+        /// Must be between 0 and 255 (inclusive).
+        /// When not specified, this defers to the config file.
+        #[clap(long)]
+        differential_limit: Option<u8>,
+
+        /// Upload any changes to the cloud when a backup is complete.
+        /// If the local and cloud backups are not in sync to begin with,
+        /// then nothing will be uploaded.
+        /// This has no effect on previews.
+        /// When not specified, this defers to the config file.
+        #[clap(long)]
+        cloud_sync: bool,
+
+        /// Don't perform any cloud checks or synchronization.
+        /// When not specified, this defers to the config file.
+        #[clap(long, conflicts_with("cloud_sync"))]
+        no_cloud_sync: bool,
+
+        /// By default, disabled games are skipped unless you name them explicitly.
+        /// You can use this option to include all disabled games.
+        #[clap(long)]
+        include_disabled: bool,
+
+        /// How often to check for running games, in seconds.
+        /// When not specified, this defers to the config file.
+        #[clap(long, value_parser = clap::value_parser!(u64).range(AutomaticBackup::MIN_POLL_INTERVAL..))]
+        poll_interval: Option<u64>,
+
+        /// How long to wait after a game exits before backing it up, in seconds.
+        /// When not specified, this defers to the config file.
+        #[clap(long)]
+        exit_delay: Option<u64>,
+
+        /// Only watch these specific games.
+        /// Alternatively supports stdin (one value per line).
+        #[clap()]
+        games: Vec<String>,
+    },
     /// Execute bulk requests using JSON input.
     ///
     /// If there is a problem with the entire input
@@ -576,6 +650,7 @@ impl Subcommand {
             Self::Config { .. } => false,
             Self::Cloud { sub } => sub.force(),
             Self::Wrap { force, .. } => *force,
+            Self::Watch { .. } => true,
             Self::Api { .. } => false,
             Self::Schema { .. } => false,
             Self::Gui { .. } => false,
@@ -593,6 +668,7 @@ impl Subcommand {
             Self::Config { .. } => false,
             Self::Cloud { sub } => sub.gui(),
             Self::Wrap { gui, .. } => *gui,
+            Self::Watch { .. } => false,
             Self::Api { .. } => false,
             Self::Schema { .. } => false,
             Self::Gui { .. } => true,
@@ -1562,5 +1638,160 @@ mod tests {
                 }),
             },
         );
+    }
+
+    #[test]
+    fn accepts_cli_wrap_with_gui() {
+        let parsed = Cli::parse_from([
+            "ludusavi",
+            "wrap",
+            "--name",
+            "GAME NAME",
+            "--gui",
+            "--force",
+            "--no-restore",
+            "--",
+            r"C:\path\to\game.exe",
+        ]);
+        let expected = Cli {
+            config: None,
+            no_manifest_update: false,
+            try_manifest_update: false,
+            debug: false,
+            sub: Some(Subcommand::Wrap {
+                name_source: WrapSubcommand {
+                    infer: None,
+                    name: Some(s("GAME NAME")),
+                },
+                force: true,
+                force_backup: false,
+                force_restore: false,
+                no_backup: false,
+                no_restore: true,
+                no_force_cloud_conflict: false,
+                gui: true,
+                path: None,
+                format: None,
+                compression: None,
+                compression_level: None,
+                full_limit: None,
+                differential_limit: None,
+                cloud_sync: false,
+                no_cloud_sync: false,
+                ask_downgrade: false,
+                commands: vec![s(r"C:\path\to\game.exe")],
+            }),
+        };
+        assert_eq!(expected, parsed);
+        assert!(parsed.sub.as_ref().unwrap().gui());
+    }
+
+    #[test]
+    fn accepts_cli_wrap_without_gui() {
+        let parsed = Cli::parse_from(["ludusavi", "wrap", "--infer", "steam", "--", "game.exe", "--windowed"]);
+        let expected = Cli {
+            config: None,
+            no_manifest_update: false,
+            try_manifest_update: false,
+            debug: false,
+            sub: Some(Subcommand::Wrap {
+                name_source: WrapSubcommand {
+                    infer: Some(Launcher::Steam),
+                    name: None,
+                },
+                force: false,
+                force_backup: false,
+                force_restore: false,
+                no_backup: false,
+                no_restore: false,
+                no_force_cloud_conflict: false,
+                gui: false,
+                path: None,
+                format: None,
+                compression: None,
+                compression_level: None,
+                full_limit: None,
+                differential_limit: None,
+                cloud_sync: false,
+                no_cloud_sync: false,
+                ask_downgrade: false,
+                commands: vec![s("game.exe"), s("--windowed")],
+            }),
+        };
+        assert_eq!(expected, parsed);
+        assert!(!parsed.sub.as_ref().unwrap().gui());
+    }
+
+    #[test]
+    fn accepts_cli_watch_with_defaults() {
+        let parsed = Cli::parse_from(["ludusavi", "watch"]);
+        let expected = Cli {
+            config: None,
+            no_manifest_update: false,
+            try_manifest_update: false,
+            debug: false,
+            sub: Some(Subcommand::Watch {
+                preview: false,
+                path: None,
+                format: None,
+                compression: None,
+                compression_level: None,
+                full_limit: None,
+                differential_limit: None,
+                cloud_sync: false,
+                no_cloud_sync: false,
+                include_disabled: false,
+                poll_interval: None,
+                exit_delay: None,
+                games: vec![],
+            }),
+        };
+        assert_eq!(expected, parsed);
+        assert!(parsed.sub.as_ref().unwrap().force());
+        assert!(!parsed.sub.as_ref().unwrap().gui());
+    }
+
+    #[test]
+    fn accepts_cli_watch_with_options() {
+        let parsed = Cli::parse_from([
+            "ludusavi",
+            "watch",
+            "--preview",
+            "--poll-interval",
+            "5",
+            "--exit-delay",
+            "10",
+            "--no-cloud-sync",
+            "--include-disabled",
+            "Game One",
+            "Game Two",
+        ]);
+        let expected = Cli {
+            config: None,
+            no_manifest_update: false,
+            try_manifest_update: false,
+            debug: false,
+            sub: Some(Subcommand::Watch {
+                preview: true,
+                path: None,
+                format: None,
+                compression: None,
+                compression_level: None,
+                full_limit: None,
+                differential_limit: None,
+                cloud_sync: false,
+                no_cloud_sync: true,
+                include_disabled: true,
+                poll_interval: Some(5),
+                exit_delay: Some(10),
+                games: vec![s("Game One"), s("Game Two")],
+            }),
+        };
+        assert_eq!(expected, parsed);
+    }
+
+    #[test]
+    fn rejects_cli_watch_with_zero_poll_interval() {
+        assert!(Cli::try_parse_from(["ludusavi", "watch", "--poll-interval", "0"]).is_err());
     }
 }

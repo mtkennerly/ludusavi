@@ -63,6 +63,8 @@ config-is-invalid = Error: The config file is invalid.
 manifest-is-invalid = Error: The manifest file is invalid.
 manifest-cannot-be-updated = Error: Unable to check for an update to the manifest file. Is your Internet connection down?
 cannot-prepare-backup-target = Error: Unable to prepare backup target (either creating or emptying the folder). If you have the folder open in your file browser, try closing it: {$path}
+unreadable-backup-mapping = Error: Unable to read this game's backup history, so it will not be backed up. Repair this file or move the game's backup folder to continue: {$path}
+missing-backup-mapping = Error: This game's backup history file is missing, so it will not be backed up. Restore this file or move the game's backup folder to continue: {$path}
 restoration-source-is-invalid = Error: The restoration source is invalid (either doesn't exist or isn't a directory). Please double check the location: {$path}
 registry-issue = Error: Some registry entries were skipped.
 unable-to-browse-file-system = Error: Unable to browse on your system.
@@ -165,6 +167,8 @@ label-primary-manifest = Primary manifest
 label-integration = Integration
 # This is a folder name where a specific game is installed
 label-installed-name = Installed name
+label-running = Running
+label-pending = Pending
 
 store-ea = EA
 store-epic = Epic
@@ -297,3 +301,13 @@ custom-game-will-override = This custom game overrides a manifest entry
 custom-game-will-extend = This custom game extends a manifest entry
 
 operation-will-only-include-listed-games = This will only process the games that are currently listed
+
+automatic-backup-enabled = Back up enabled games automatically when they close while Ludusavi is running
+automatic-backup-exit-delay = Delay after exit (seconds)
+automatic-backup-flatpak-warning = Automatic backup cannot detect games outside the Flatpak sandbox.
+automatic-backup-poll-interval = Check interval (seconds)
+automatic-backup-completed = Automatic backup completed
+automatic-backup-no-changes = Automatic backup found no changes
+automatic-backup-failed = Automatic backup failed
+# {$time} is a clock time, such as 14:30.
+backup-at-time = Backup at {$time}

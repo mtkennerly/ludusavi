@@ -202,6 +202,27 @@ impl Modal {
         }
     }
 
+    pub fn blocks_automatic_backup(&self) -> bool {
+        match self {
+            Modal::Exiting
+            | Modal::ConfirmBackup { .. }
+            | Modal::ConfirmRestore { .. }
+            | Modal::UpdatingManifest
+            | Modal::ConfirmCloudSync { .. }
+            | Modal::ConfigureFtpRemote
+            | Modal::ConfigureSmbRemote
+            | Modal::ConfigureWebDavRemote { .. } => true,
+            Modal::Error { .. }
+            | Modal::Errors { .. }
+            | Modal::NoMissingRoots
+            | Modal::ConfirmAddMissingRoots(..)
+            | Modal::BackupValidation { .. }
+            | Modal::AppUpdate { .. }
+            | Modal::GameNotes { .. }
+            | Modal::ActiveScanGames => false,
+        }
+    }
+
     /// Should we allow two of the same kind back-to-back in the list?
     pub fn stackable(&self) -> bool {
         match self {
