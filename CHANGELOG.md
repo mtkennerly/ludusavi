@@ -68,6 +68,9 @@
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
+  * If a game had multiple confirmed install folders within the same root,
+    only one of those folders was scanned.
+    This mainly applied to episodic games.
   * GUI: Creating a new backup for a game now invalidates its cached entry on the Restore screen.
 * Changed:
   * When several backed up files would be restored to the same path, such as because of redirects,

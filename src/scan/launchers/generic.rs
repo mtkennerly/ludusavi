@@ -74,97 +74,106 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
         .filter_map(|name| {
             let expected_install_dirs = manifest.0[name].install_dir.keys().chain(std::iter::once(name));
 
-            let mut best: Option<(i64, &String)> = None;
-            'dirs: for expected_dir in expected_install_dirs {
+            let mut exact = HashSet::<&String>::new();
+            let mut best_fuzzy: Option<(i64, &String)> = None;
+
+            for expected_dir in expected_install_dirs {
                 log::trace!("[{name}] looking for install dir: {expected_dir}");
 
                 if expected_dir.contains(['/', '\\']) {
-                    if root.path().joined(expected_dir).is_dir() {
-                        log::trace!("[{name}] using exact nested install dir");
-                        best = Some((i64::MAX, expected_dir));
-                        break;
-                    } else {
-                        continue;
+                    if install_parent.joined(expected_dir).is_dir() {
+                        log::trace!("[{name}] using exact nested install dir: {expected_dir}");
+                        exact.insert(expected_dir);
                     }
+                    continue;
                 }
 
                 let ideal = matcher.fuzzy_match(expected_dir, expected_dir);
                 for actual_dir in &actual_dirs {
                     let score = fuzzy_match(&matcher, expected_dir, actual_dir, ideal);
                     if let Some(score) = score {
-                        if let Some((previous, _)) = best {
-                            if score > previous {
-                                log::trace!("[{name}] score {score} beats previous {previous}: {actual_dir}");
-                                best = Some((score, actual_dir));
+                        if score == i64::MAX {
+                            log::trace!("[{name}] exact install dir match: {actual_dir}");
+                            exact.insert(actual_dir);
+                            break;
+                        } else if exact.is_empty() {
+                            if let Some((previous, _)) = best_fuzzy {
+                                if score > previous {
+                                    log::trace!("[{name}] score {score} beats previous {previous}: {actual_dir}");
+                                    best_fuzzy = Some((score, actual_dir));
+                                }
+                            } else {
+                                log::trace!("[{name}] new score {score}: {actual_dir}");
+                                best_fuzzy = Some((score, actual_dir));
                             }
-                        } else {
-                            log::trace!("[{name}] new score {score}: {actual_dir}");
-                            best = Some((score, actual_dir));
                         }
-                    } else {
-                        // irrelevant
-                    }
-                    if score == Some(i64::MAX) {
-                        break 'dirs;
                     }
                 }
             }
-            best.map(|(score, subdir)| {
-                log::debug!("[{name}] selecting subdir with score {score}: {subdir}");
-                (score, name, subdir)
-            })
+
+            if !exact.is_empty() {
+                let matches: Vec<_> = exact.into_iter().map(|subdir| (i64::MAX, name, subdir)).collect();
+                log::debug!(
+                    "[{name}] selecting exact subdirs: {}",
+                    matches
+                        .iter()
+                        .map(|(_, _, subdir)| subdir.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                );
+                Some(matches)
+            } else {
+                best_fuzzy.map(|(score, subdir)| {
+                    log::debug!("[{name}] selecting subdir with score {score}: {subdir}");
+                    vec![(score, name, subdir)]
+                })
+            }
         })
+        .flatten()
         .collect();
 
-    let mut by_title = HashMap::<String, (i64, String)>::new();
-    for (score, name, subdir) in &scores {
+    let mut by_title = HashMap::<&str, Vec<(i64, &str)>>::new();
+    let mut by_subdir_best = HashMap::<&str, (i64, &str)>::new();
+    for &(score, name, subdir) in &scores {
         by_title
-            .entry(name.to_string())
-            .and_modify(|(stored_score, stored_subdir)| {
-                if score > stored_score {
-                    *stored_score = *score;
-                    *stored_subdir = subdir.to_string();
+            .entry(name.as_str())
+            .or_default()
+            .push((score, subdir.as_str()));
+        by_subdir_best
+            .entry(subdir.as_str())
+            .and_modify(|(best_score, best_name)| {
+                if score > *best_score {
+                    *best_score = score;
+                    *best_name = name.as_str();
                 }
             })
-            .or_insert((*score, subdir.to_string()));
-    }
-
-    let mut by_subdir = HashMap::<String, Vec<String>>::new();
-    for (_score, name, subdir) in &scores {
-        by_subdir
-            .entry(subdir.to_string())
-            .and_modify(|names| {
-                names.push(name.to_string());
-            })
-            .or_insert(vec![name.to_string()]);
+            .or_insert((score, name.as_str()));
     }
 
     subjects
         .iter()
         .filter_map(|name| {
-            let (score, subdir) = by_title.get(name)?;
-
-            if *score < i64::MAX
-                && let Some(competitors) = by_subdir.get(subdir)
-            {
-                for competitor in competitors {
-                    if let Some((competitor_score, _)) = by_title.get(competitor)
+            let entries = by_title.get(name.as_str())?;
+            let games: HashSet<_> = entries
+                .iter()
+                .filter_map(|&(score, subdir)| {
+                    if score < i64::MAX
+                        && let Some(&(competitor_score, competitor)) = by_subdir_best.get(subdir)
                         && competitor_score > score
                     {
                         log::debug!("[{name}] outranked by '{competitor}' for subdir '{subdir}'");
                         return None;
                     }
-                }
-            }
 
-            Some((
-                name.clone(),
-                HashSet::from_iter([LauncherGame {
-                    install_dir: Some(install_parent.joined(subdir)),
-                    prefix: None,
-                    platform: None,
-                }]),
-            ))
+                    Some(LauncherGame {
+                        install_dir: Some(install_parent.joined(subdir)),
+                        prefix: None,
+                        platform: None,
+                    })
+                })
+                .collect();
+
+            (!games.is_empty()).then(|| (name.clone(), games))
         })
         .collect()
 }
@@ -211,5 +220,104 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn scan_returns_multiple_exact_install_dirs_in_same_root() {
+        use crate::resource::{ResourceFile, manifest::Store};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_common = tmp.path().join("steamapps/common");
+        std::fs::create_dir_all(steam_common.join("Episodic Game Episode 1")).unwrap();
+        std::fs::create_dir_all(steam_common.join("Episodic Game Episode 2")).unwrap();
+        std::fs::create_dir_all(steam_common.join("Episodic Game Episode 3")).unwrap();
+        std::fs::create_dir_all(steam_common.join("Episodic Game Episode 99")).unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            Episodic Game:
+              installDir:
+                Episodic Game Episode 1: {}
+                Episodic Game Episode 2: {}
+                episodic game episode 3: {}
+            Episodic Game Episode 2 Bonus:
+              files:
+                <base>/save.dat: {}
+            "#,
+        )
+        .unwrap();
+
+        let root = Root::new(tmp.path().to_string_lossy().into_owned(), Store::Steam);
+        let subjects: Vec<_> = manifest.0.keys().cloned().collect();
+        let scanned = scan(&root, &manifest, &subjects);
+
+        let expected_common = root.games_path();
+        assert_eq!(
+            HashMap::from([(
+                "Episodic Game".to_string(),
+                HashSet::from([
+                    LauncherGame {
+                        install_dir: Some(expected_common.joined("Episodic Game Episode 1")),
+                        prefix: None,
+                        platform: None,
+                    },
+                    LauncherGame {
+                        install_dir: Some(expected_common.joined("Episodic Game Episode 2")),
+                        prefix: None,
+                        platform: None,
+                    },
+                    LauncherGame {
+                        install_dir: Some(expected_common.joined("Episodic Game Episode 3")),
+                        prefix: None,
+                        platform: None,
+                    },
+                ]),
+            )]),
+            scanned,
+        );
+    }
+
+    #[test]
+    fn scan_returns_multiple_nested_exact_install_dirs() {
+        use crate::resource::{ResourceFile, manifest::Store};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_common = tmp.path().join("steamapps/common");
+        std::fs::create_dir_all(steam_common.join("Trilogy/Episode 1")).unwrap();
+        std::fs::create_dir_all(steam_common.join("Trilogy/Episode 2")).unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            Episodic Trilogy:
+              installDir:
+                Trilogy/Episode 1: {}
+                Trilogy/Episode 2: {}
+            "#,
+        )
+        .unwrap();
+
+        let root = Root::new(tmp.path().to_string_lossy().into_owned(), Store::Steam);
+        let subjects: Vec<_> = manifest.0.keys().cloned().collect();
+        let scanned = scan(&root, &manifest, &subjects);
+
+        let expected_common = root.games_path();
+        assert_eq!(
+            HashMap::from([(
+                "Episodic Trilogy".to_string(),
+                HashSet::from([
+                    LauncherGame {
+                        install_dir: Some(expected_common.joined("Trilogy/Episode 1")),
+                        prefix: None,
+                        platform: None,
+                    },
+                    LauncherGame {
+                        install_dir: Some(expected_common.joined("Trilogy/Episode 2")),
+                        prefix: None,
+                        platform: None,
+                    },
+                ]),
+            )]),
+            scanned,
+        );
     }
 }
