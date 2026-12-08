@@ -266,6 +266,7 @@ impl Index {
         steam_shortcuts: &SteamShortcuts,
         existing_backups: &BTreeSet<String>,
         only_games: Option<&HashSet<String>>,
+        include_disabled: bool,
     ) -> Self {
         Self::build_inner(
             Os::HOST,
@@ -276,6 +277,7 @@ impl Index {
             steam_shortcuts,
             existing_backups,
             only_games,
+            include_disabled,
         )
     }
 
@@ -288,6 +290,7 @@ impl Index {
         steam_shortcuts: &SteamShortcuts,
         existing_backups: &BTreeSet<String>,
         only_games: Option<&HashSet<String>>,
+        include_disabled: bool,
     ) -> Self {
         let mut index = Self {
             host_os,
@@ -349,7 +352,7 @@ impl Index {
                 continue;
             }
             if only_games.is_none() {
-                if !config.is_game_enabled_for_backup(game_name) {
+                if !include_disabled && !config.is_game_enabled_for_backup(game_name) {
                     log::trace!("[{game_name}] skipped from watch index: disabled for backup");
                     continue;
                 }
@@ -866,7 +869,16 @@ mod tests {
             },
         );
 
-        let index = Index::build(&config, &manifest, &[], &launchers, &shortcuts, &BTreeSet::new(), None);
+        let index = Index::build(
+            &config,
+            &manifest,
+            &[],
+            &launchers,
+            &shortcuts,
+            &BTreeSet::new(),
+            None,
+            false,
+        );
         assert_eq!(index.match_steam_id(12345), Some("My Game"));
         assert_eq!(index.match_exe_path(&install_dir.join("MyGame.exe")), vec!["My Game"]);
         assert_eq!(
@@ -900,6 +912,7 @@ mod tests {
             &SteamShortcuts::default(),
             &BTreeSet::new(),
             None,
+            false,
         );
 
         assert_eq!(
@@ -952,6 +965,7 @@ mod tests {
             &SteamShortcuts::default(),
             &BTreeSet::new(),
             None,
+            false,
         );
 
         assert_eq!(
@@ -1008,6 +1022,7 @@ mod tests {
             &SteamShortcuts::default(),
             &BTreeSet::new(),
             None,
+            false,
         );
 
         let mut scanner = Scanner::new();
@@ -1072,6 +1087,7 @@ mod tests {
             &SteamShortcuts::default(),
             &BTreeSet::new(),
             None,
+            false,
         );
         assert!(index.is_empty());
 
@@ -1089,9 +1105,97 @@ mod tests {
             &SteamShortcuts::default(),
             &existing,
             None,
+            false,
         );
         assert_eq!(index.match_steam_id(100), Some("Steam Only No Files"));
         assert_eq!(index.match_steam_id(200), Some("Other OS Only"));
         assert_eq!(index.match_steam_id(300), Some("Cloud Filtered"));
+    }
+
+    #[test]
+    fn index_include_disabled_still_respects_cloud_filter() {
+        use crate::resource::manifest::{CloudMetadata, SteamMetadata};
+
+        let mut manifest = Manifest::default();
+        manifest.0.insert(
+            "Disabled Local".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                steam: SteamMetadata { id: Some(100) },
+                ..Default::default()
+            },
+        );
+        manifest.0.insert(
+            "Enabled Cloud".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                steam: SteamMetadata { id: Some(200) },
+                cloud: CloudMetadata {
+                    steam: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        manifest.0.insert(
+            "Disabled Cloud".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                steam: SteamMetadata { id: Some(300) },
+                cloud: CloudMetadata {
+                    steam: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let mut config = Config::default();
+        config.disable_game_for_backup("Disabled Local");
+        config.disable_game_for_backup("Disabled Cloud");
+        config.backup.filter.cloud.exclude = true;
+        config.backup.filter.cloud.steam = true;
+
+        let default_index = Index::build_inner(
+            Os::Windows,
+            &config,
+            &manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+        assert!(default_index.is_empty());
+
+        let include_disabled_index = Index::build_inner(
+            Os::Windows,
+            &config,
+            &manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+            true,
+        );
+        assert_eq!(include_disabled_index.match_steam_id(100), Some("Disabled Local"));
+        assert_eq!(include_disabled_index.match_steam_id(200), None);
+        assert_eq!(include_disabled_index.match_steam_id(300), None);
+
+        let explicit = HashSet::from(["Disabled Cloud".to_string()]);
+        let explicit_index = Index::build_inner(
+            Os::Windows,
+            &config,
+            &manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            Some(&explicit),
+            false,
+        );
+        assert_eq!(explicit_index.match_steam_id(300), Some("Disabled Cloud"));
     }
 }

@@ -1340,13 +1340,7 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
                 }
             };
 
-            let only_games: Option<HashSet<String>> = if games_specified {
-                Some(games.into_iter().collect())
-            } else if include_disabled {
-                Some(manifest.processable_titles().cloned().collect())
-            } else {
-                None
-            };
+            let only_games: Option<HashSet<String>> = games_specified.then(|| games.into_iter().collect());
 
             let build_index = |config: &Config, manifest: &Manifest| {
                 let roots = config.expanded_roots();
@@ -1371,6 +1365,7 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
                     &shortcuts,
                     &existing_backups,
                     only_games.as_ref(),
+                    include_disabled,
                 )
             };
 
@@ -1409,10 +1404,7 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
                     for game in monitor.ready(now) {
                         monitor.consume(&game);
 
-                        if !games_specified
-                            && !include_disabled
-                            && let Some(meta) = manifest.0.get(&game)
-                        {
+                        if !games_specified && let Some(meta) = manifest.0.get(&game) {
                             let has_backup = layout.game_layout(&game).has_backups();
                             if config.backup.filter.excludes(false, has_backup, &meta.cloud) {
                                 log::debug!("Skipping automatic backup for cloud-filtered game: {game}");

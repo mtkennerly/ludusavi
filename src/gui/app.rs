@@ -1386,6 +1386,7 @@ impl App {
                                     &shortcuts,
                                     &existing_backups,
                                     None,
+                                    false,
                                 ))
                             })
                             .await
