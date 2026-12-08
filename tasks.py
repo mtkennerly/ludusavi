@@ -108,11 +108,13 @@ def docs_cli(ctx):
         "backups --help",
         "find --help",
         "manifest --help",
+        "config --help",
         "cloud --help",
         "wrap --help",
         "watch --help",
         "api --help",
         "schema --help",
+        "gui --help",
     ]
 
     lines = [

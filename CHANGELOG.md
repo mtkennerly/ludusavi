@@ -38,10 +38,6 @@
     ([Contributed by a1156883061](https://github.com/mtkennerly/ludusavi/pull/641))
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.
     ([Contributed by ChrisJr404](https://github.com/mtkennerly/ludusavi/pull/645))
-* Changed:
-  * When several backed up files would be restored to the same path, such as because of redirects,
-    Ludusavi now restores only one of them and skips the others.
-    This also applies when `scan.redirectWine` is off.
 * Fixed:
   * If any save file or registry key fails to back up while previous backups already exist,
     then Ludusavi now leaves the existing backups in place and discards the incomplete backup.
@@ -74,6 +70,9 @@
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
   * GUI: Creating a new backup for a game now invalidates its cached entry on the Restore screen.
 * Changed:
+  * When several backed up files would be restored to the same path, such as because of redirects,
+    Ludusavi now restores only one of them and skips the others.
+    This also applies when `scan.redirectWine` is off.
   * Loading the primary manifest is faster after the first load.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/661))
   * By default, the primary manifest is now downloaded from

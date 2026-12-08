@@ -44,9 +44,9 @@ along with the root's type:
 -->
 * For the "other" root type and the remaining store-specific roots,
   this should be a folder whose direct children are individual games.
-  For example, in the Epic Games store, this would be what you choose as the
-  "install location" for your games (e.g., if you choose `D:/Epic` and it
-  creates a subfolder for `D:/Epic/Celeste`, then the root would be `D:/Epic`).
+  For example, for GOG, this would be the folder containing your installed
+  games (e.g., if you install games into `C:/GOG Games/Celeste`, then the
+  root would be `C:/GOG Games`).
 * For a home folder root, you may specify any folder. Whenever Ludusavi
   normally checks your standard home folder (Windows: `%USERPROFILE%`,
   Linux/Mac: `~`), it will additionally check this root. This is useful if
@@ -81,7 +81,7 @@ whereas `<game>` would only scan the prefix that applies to each game.
 
 The order of the configured roots is not significant.
 The only case where it may make a difference is if Ludusavi finds secondary manifests (`.ludusavi.yaml` files)
-*and* those manfiests contain overlapping entries for the same game,
+*and* those manifests contain overlapping entries for the same game,
 in which case Ludusavi will merge the data together in the order that it finds them.
 
 [globs]: https://en.wikipedia.org/wiki/Glob_(programming)

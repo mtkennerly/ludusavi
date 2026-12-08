@@ -28,13 +28,14 @@ As this is an experimental feature, you must enable it via the [config file](/do
 by setting `scan.redirectWine: true`.
 
 A game must have a "preferred" Wine prefix.
-For now, that means it must have a custom game entry,
-and the preferred prefix is simply the first one defined by the custom game entry.
+Ludusavi uses the first valid prefix configured on a matching custom game entry,
+or else falls back to a valid prefix detected from a launcher or Steam
+(including non-Steam shortcuts).
 
 There are some exclusions where the automatic Wine redirects will not apply:
 
 * No preferred Wine prefix
 * Wine prefix does not already exist
-* Wine prefix has multiple potential user folders
+* Wine prefix has multiple non-system user folders (unless one is `steamuser`)
 * Windows path is on a complex UNC drive instead of a simple drive letter
 -->
