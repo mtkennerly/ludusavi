@@ -119,6 +119,7 @@ impl From<&str> for Os {
     serde::Serialize,
     serde::Deserialize,
     schemars::JsonSchema,
+    strum::VariantArray,
 )]
 #[serde(rename_all = "camelCase")]
 pub enum Store {
@@ -146,26 +147,7 @@ pub enum Store {
 }
 
 impl Store {
-    pub const ALL: &'static [Self] = &[
-        Store::Ea,
-        Store::Epic,
-        Store::Gog,
-        Store::GogGalaxy,
-        Store::Heroic,
-        Store::Legendary,
-        Store::Lutris,
-        Store::Microsoft,
-        Store::Origin,
-        Store::Prime,
-        Store::Steam,
-        Store::Uplay,
-        Store::OtherHome,
-        Store::OtherWine,
-        Store::OtherWindows,
-        Store::OtherLinux,
-        Store::OtherMac,
-        Store::Other,
-    ];
+    pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
 }
 
 impl ToString for Store {
