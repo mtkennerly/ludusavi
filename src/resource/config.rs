@@ -42,6 +42,7 @@ pub enum Event {
     CustomGameIntegration(usize, Integration),
     Redirect(EditAction, Option<RedirectEditActionField>),
     ReverseRedirectsOnRestore(bool),
+    RedirectWine(bool),
     CustomGame(EditAction),
     CustomGameAlias(usize, String),
     CustomGaleAliasDisplay(usize, bool),
@@ -135,6 +136,7 @@ impl Event {
             | Self::RedirectKind(_, _)
             | Self::Redirect(_, _)
             | Self::ReverseRedirectsOnRestore(_)
+            | Self::RedirectWine(_)
             | Self::CustomGaleAliasDisplay(_, _)
             | Self::CustomGameFile(_, _)
             | Self::CustomGameRegistry(_, _)

@@ -224,11 +224,19 @@ pub fn redirect<'a>(config: &Config, histories: &TextHistories, modifiers: &keyb
     let redirects = config.get_redirects();
 
     let wrapper = Container::new({
-        let mut content = Column::new().padding(5).spacing(4).push(checkbox(
-            TRANSLATOR.reverse_redirects_when_restoring(),
-            config.restore.reverse_redirects,
-            Message::config(config::Event::ReverseRedirectsOnRestore),
-        ));
+        let mut content = Column::new()
+            .padding(5)
+            .spacing(4)
+            .push(checkbox(
+                TRANSLATOR.reverse_redirects_when_restoring(),
+                config.restore.reverse_redirects,
+                Message::config(config::Event::ReverseRedirectsOnRestore),
+            ))
+            .push(checkbox(
+                TRANSLATOR.redirect_wine(),
+                config.scan.redirect_wine,
+                Message::config(config::Event::RedirectWine),
+            ));
 
         content = config.redirects.iter().enumerate().fold(content, |parent, (i, _)| {
             parent.push(

@@ -212,6 +212,7 @@ theme-dark = Dark
 
 redirect-bidirectional = Bidirectional
 reverse-redirects-when-restoring = Reverse sequence of redirects when restoring
+redirect-wine = Automatically redirect between Windows and Wine
 
 show-disabled-games = Show disabled games
 show-unchanged-games = Show unchanged games
@@ -272,6 +273,9 @@ suffix-no-confirmation = no confirmation
 
 # This is shown when a setting will only take effect after closing and reopening Ludusavi.
 suffix-restart-required = restart required
+
+# This is shown next to experimental settings, like "Redirect Wine (experimental)".
+suffix-experimental = experimental
 
 prefix-error = Error: {$message}
 prefix-warning = Warning: {$message}

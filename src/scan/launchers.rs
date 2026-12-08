@@ -5,7 +5,7 @@ pub mod heroic;
 mod legendary;
 mod lutris;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::{
     prelude::StrictPath,
@@ -18,11 +18,11 @@ use crate::{
 
 #[derive(Clone, Default, Debug)]
 pub struct Launchers {
-    games: HashMap<Root, HashMap<String, HashSet<LauncherGame>>>,
-    empty: HashSet<LauncherGame>,
+    games: HashMap<Root, HashMap<String, BTreeSet<LauncherGame>>>,
+    empty: BTreeSet<LauncherGame>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Ord, Hash)]
 pub struct LauncherGame {
     pub install_dir: Option<StrictPath>,
     pub prefix: Option<StrictPath>,
@@ -106,7 +106,10 @@ impl Launchers {
             });
             log::debug!("launcher games found ({:?}): {:#?}", root, found);
             if !found.is_empty() {
-                instance.games.entry(root.clone()).or_default().extend(found);
+                let root_games = instance.games.entry(root.clone()).or_default();
+                for (game, entries) in found {
+                    root_games.entry(game).or_default().extend(entries);
+                }
             }
         }
 

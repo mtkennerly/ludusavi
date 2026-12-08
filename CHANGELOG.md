@@ -12,7 +12,7 @@
     ([Contributed by matheusfaustino](https://github.com/mtkennerly/ludusavi/pull/654))
 
     For more information, see [the help documentation](/docs/help/transfer-between-operating-systems.md).
-    As it is an experimental feature, it requires some manual configuration and has some caveats.
+    As it is an experimental feature, it has some caveats outlined there.
   * Ludusavi can now detect saves and Wine prefixes for the Faugus game launcher.
     It will automatically detect the standard Faugus root locations as well.
   * Epic roots now support the new Epic launcher (which is in beta as of this writing).

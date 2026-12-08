@@ -2050,6 +2050,9 @@ impl App {
                     config::Event::ReverseRedirectsOnRestore(enabled) => {
                         self.config.restore.reverse_redirects = enabled;
                     }
+                    config::Event::RedirectWine(enabled) => {
+                        self.config.scan.redirect_wine = enabled;
+                    }
                     config::Event::CustomGame(action) => {
                         let mut snap = false;
                         match action {

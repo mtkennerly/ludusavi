@@ -24,13 +24,11 @@ https://github.com/mtkennerly/ludusavi/issues/194
 Ludusavi supports an experimental feature to translate between Windows paths and Wine prefixes.
 This currently only supports files, not registry values.
 
-As this is an experimental feature, you must enable it via the [config file](/docs/help/configuration-file.md),
-by setting `scan.redirectWine: true`.
+You can enable this feature in the GUI under `Other` -> `Redirects`.
 
 A game must have a "preferred" Wine prefix.
 Ludusavi uses the first valid prefix configured on a matching custom game entry,
-or else falls back to a valid prefix detected from a launcher or Steam
-(including non-Steam shortcuts).
+or else falls back to the first valid prefix detected from your configured roots (in order).
 
 There are some exclusions where the automatic Wine redirects will not apply:
 

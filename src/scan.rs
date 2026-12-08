@@ -1005,21 +1005,21 @@ pub(crate) fn detected_game_prefixes(
     steam_shortcut: Option<&SteamShortcut>,
 ) -> Vec<StrictPath> {
     let mut prefixes = Vec::new();
-
-    for root in roots {
-        for game_info in launchers.get_game(root, game_name) {
-            prefixes.extend(game_info.prefix_candidates());
-        }
-    }
-
     let shortcut = steam_shortcut.map(|x| x.id);
     let steam_ids: Vec<_> = match game {
         Some(x) => x.all_ids().steam(shortcut).collect(),
         None => shortcut.into_iter().collect(),
     };
-    for root in roots.iter().filter(|x| x.store() == Store::Steam) {
-        for id in &steam_ids {
-            prefixes.push(root.path().joined(steam::compatdata_subpath(*id)));
+
+    for root in roots {
+        for game_info in launchers.get_game(root, game_name) {
+            prefixes.extend(game_info.prefix_candidates());
+        }
+
+        if root.store() == Store::Steam {
+            for id in &steam_ids {
+                prefixes.push(root.path().joined(steam::compatdata_subpath(*id)));
+            }
         }
     }
 

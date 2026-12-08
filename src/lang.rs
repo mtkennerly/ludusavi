@@ -1084,6 +1084,10 @@ impl Translator {
         translate("reverse-redirects-when-restoring")
     }
 
+    pub fn redirect_wine(&self) -> String {
+        format!("{} ({})", translate("redirect-wine"), self.suffix_experimental())
+    }
+
     pub fn game_label(&self) -> String {
         translate("label-game")
     }
@@ -1421,6 +1425,10 @@ impl Translator {
 
     pub fn suffix_restart_required(&self) -> String {
         translate("suffix-restart-required")
+    }
+
+    pub fn suffix_experimental(&self) -> String {
+        translate("suffix-experimental")
     }
 
     pub fn prefix_error(&self, message: &str) -> String {
