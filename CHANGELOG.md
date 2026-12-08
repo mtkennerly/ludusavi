@@ -43,6 +43,13 @@
     Ludusavi now restores only one of them and skips the others.
     This also applies when `scan.redirectWine` is off.
 * Fixed:
+  * If a save file could not be read during a backup,
+    Ludusavi would still prune the previous backup that had the last good copy of it.
+    A read failure now leaves the existing backups and the mapping untouched:
+    new files are written to temporary names and only renamed into place after every file was read.
+    The zip format writes a temporary archive before moving it into place.
+    The first backup for a game is still recorded with the files that could be read.
+    The next backup without failures applies the retention limit as usual.
   * If a game's backup history file (`mapping.yaml`) could not be read or parsed
     (or was missing while existing backups were present),
     the next backup of that game treated the existing backups as leftovers and deleted them,
