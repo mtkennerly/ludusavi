@@ -8,7 +8,9 @@ Ludusavi stores its configuration/logs/etc in the following locations:
 
 Alternatively, if you'd like Ludusavi to store its configuration in the same
 place as the executable, then simply create a file called `ludusavi.portable`
-in the directory that contains the executable file. You might want to do that
+in the directory that contains the executable file.
+<!-- On Mac, create `ludusavi.portable` in the directory that contains `Ludusavi.app`. -->
+You might want to do that
 if you're going to run Ludusavi from a flash drive on multiple computers.
 
 Ludusavi also stores `manifest.yaml` (info on what to back up) here.

@@ -172,18 +172,41 @@ impl CommandError {
     }
 }
 
+fn macos_app_bundle_parent(exe_dir: &StrictPath) -> Option<StrictPath> {
+    let rendered = exe_dir.render().to_ascii_lowercase();
+    let prefix = rendered.strip_suffix(".app/contents/macos")?;
+    if prefix.is_empty() || prefix.ends_with('/') {
+        return None;
+    }
+
+    exe_dir.parent()?.parent()?.parent()
+}
+
+fn portable_app_dir(exe: &StrictPath, check_macos_bundle: bool) -> Option<StrictPath> {
+    let exe_dir = exe.parent()?;
+    if exe_dir.joined(PORTABLE_FLAG_FILE_NAME).exists() {
+        return Some(exe_dir);
+    }
+
+    if check_macos_bundle
+        && let Some(bundle_parent) = macos_app_bundle_parent(&exe_dir)
+        && bundle_parent.joined(PORTABLE_FLAG_FILE_NAME).exists()
+    {
+        return Some(bundle_parent);
+    }
+
+    None
+}
+
 pub fn app_dir() -> StrictPath {
     if let Some(dir) = CONFIG_DIR.lock().unwrap().as_ref() {
         return StrictPath::from(dir.clone());
     }
 
-    if let Ok(mut flag) = std::env::current_exe() {
-        flag.pop();
-        flag.push(PORTABLE_FLAG_FILE_NAME);
-        if flag.exists() {
-            flag.pop();
-            return StrictPath::from(flag);
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = portable_app_dir(&StrictPath::from(exe), cfg!(target_os = "macos"))
+    {
+        return dir;
     }
 
     StrictPath::new(format!("{}/{}", CommonPath::Config.get().unwrap(), APP_DIR_NAME))
@@ -431,5 +454,63 @@ pub fn get_reqwest_blocking_client(security: Security) -> reqwest::blocking::Cli
             .danger_accept_invalid_hostnames(true)
             .build()
             .unwrap(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root() -> (tempfile::TempDir, StrictPath) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::new(StrictPath::from(tmp.path()).render());
+        (tmp, root)
+    }
+
+    #[test]
+    fn portable_app_dir_detects_flag_next_to_exe() {
+        let (_tmp, root) = temp_root();
+        let exe = root.joined("ludusavi");
+        root.joined(PORTABLE_FLAG_FILE_NAME).write_with_content("").unwrap();
+
+        assert_eq!(portable_app_dir(&exe, false), Some(root));
+    }
+
+    #[test]
+    fn portable_app_dir_detects_flag_next_to_macos_app_bundle() {
+        let (_tmp, root) = temp_root();
+        let macos_dir = root.joined("Ludusavi.app/Contents/MacOS");
+        macos_dir.create_dirs().unwrap();
+        let exe = macos_dir.joined("Ludusavi");
+        root.joined(PORTABLE_FLAG_FILE_NAME).write_with_content("").unwrap();
+
+        assert_eq!(portable_app_dir(&exe, true), Some(root));
+        assert_eq!(portable_app_dir(&exe, false), None);
+    }
+
+    #[test]
+    fn portable_app_dir_prefers_exe_dir_over_macos_bundle_parent() {
+        let (_tmp, root) = temp_root();
+        let macos_dir = root.joined("Ludusavi.app/Contents/MacOS");
+        macos_dir.create_dirs().unwrap();
+        let exe = macos_dir.joined("Ludusavi");
+        root.joined(PORTABLE_FLAG_FILE_NAME).write_with_content("").unwrap();
+        macos_dir
+            .joined(PORTABLE_FLAG_FILE_NAME)
+            .write_with_content("")
+            .unwrap();
+
+        assert_eq!(portable_app_dir(&exe, true), Some(macos_dir));
+    }
+
+    #[test]
+    fn portable_app_dir_ignores_non_bundle_ancestors() {
+        let (_tmp, root) = temp_root();
+        let nested_dir = root.joined("not-a-bundle/Contents/MacOS");
+        nested_dir.create_dirs().unwrap();
+        let exe = nested_dir.joined("Ludusavi");
+        root.joined(PORTABLE_FLAG_FILE_NAME).write_with_content("").unwrap();
+
+        assert_eq!(portable_app_dir(&exe, true), None);
     }
 }
