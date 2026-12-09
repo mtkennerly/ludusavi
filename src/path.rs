@@ -562,7 +562,9 @@ impl StrictPath {
                     };
                     tail.push(leaf);
                     if let Canonical::Valid(canonical_parent) = parent.canonical() {
-                        let mut joined = StrictPath::new(canonical_parent);
+                        // Trim trailing separators so that a root ancestor like `/`
+                        // doesn't produce `//leaf` after joining.
+                        let mut joined = StrictPath::new(canonical_parent.trim_end_matches(['/', '\\']));
                         for part in tail.into_iter().rev() {
                             joined = joined.joined(&part);
                         }
@@ -1505,6 +1507,12 @@ mod tests {
             #[cfg(unix)]
             {
                 assert_eq!(Ok("/".to_string()), StrictPath::new("/").interpret_nearest());
+
+                // Non-existent path whose nearest existing ancestor is the root isn't double-slashed.
+                assert_eq!(
+                    Ok("/ludusavi-nonexistent/deep/file.dat".to_string()),
+                    StrictPath::new("/ludusavi-nonexistent/deep/file.dat").interpret_nearest()
+                );
 
                 // Non-existent path under a symlinked ancestor resolves through the symlink.
                 let real_dir = tmp.path().join("real");
