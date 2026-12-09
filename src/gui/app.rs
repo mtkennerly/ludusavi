@@ -1269,12 +1269,8 @@ impl App {
                                     return (name, true);
                                 }
 
-                                let Some(layout) = layout.try_game_layout(&name) else {
-                                    return (name, false);
-                                };
-
                                 // TODO: Add an option to validate all backups at once.
-                                let valid = layout.validate(backup_id);
+                                let valid = layout.validate_game(&name, backup_id);
                                 (name, valid)
                             },
                             move |(game, valid)| Message::ValidateBackups(ValidatePhase::GameScanned { game, valid }),

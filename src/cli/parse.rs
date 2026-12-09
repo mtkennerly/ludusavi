@@ -318,6 +318,21 @@ pub enum Subcommand {
         #[clap()]
         games: Vec<String>,
     },
+    /// Validate the latest backup for each game
+    Validate {
+        /// Directory in which to find backups.
+        /// When unset, this defaults to the restore path from the config file.
+        #[clap(long, value_parser = parse_existing_strict_path)]
+        path: Option<StrictPath>,
+
+        /// Print information to stdout in machine-readable JSON.
+        #[clap(long)]
+        api: bool,
+
+        /// Only validate these specific games.
+        /// Alternatively supports stdin (one value per line).
+        games: Vec<String>,
+    },
     /// Generate shell completion scripts
     Complete {
         #[clap(subcommand)]
@@ -659,6 +674,7 @@ impl Subcommand {
         match self {
             Self::Backup { force, .. } => *force,
             Self::Restore { force, .. } => *force,
+            Self::Validate { .. } => false,
             Self::Complete { .. } => false,
             Self::Backups { .. } => false,
             Self::Find { .. } => false,
@@ -677,6 +693,7 @@ impl Subcommand {
         match self {
             Self::Backup { gui, .. } => *gui,
             Self::Restore { gui, .. } => *gui,
+            Self::Validate { .. } => false,
             Self::Complete { .. } => false,
             Self::Backups { .. } => false,
             Self::Find { .. } => false,
@@ -944,7 +961,7 @@ pub enum SchemaSubcommand {
     #[clap(about = "Schema for config.yaml")]
     Config,
     #[clap(
-        about = "Schema for general command output in --api mode (`backup`, `restore`, `backups`, `find`, `cloud upload`, `cloud download`)"
+        about = "Schema for general command output in --api mode (`backup`, `restore`, `validate`, `backups`, `find`, `cloud upload`, `cloud download`)"
     )]
     GeneralOutput,
 }

@@ -2552,6 +2552,13 @@ impl BackupLayout {
         })
     }
 
+    pub fn validate_game(&self, name: &str, backup_id: BackupId) -> bool {
+        self.games.contains_key(name)
+            && self
+                .try_game_layout(name)
+                .is_some_and(|layout| layout.validate(backup_id))
+    }
+
     fn contains_game(&self, name: &str) -> bool {
         self.games.contains_key(name)
             || (!Os::HOST.is_case_sensitive() && self.games_lowercase.contains_key(&name.to_lowercase()))

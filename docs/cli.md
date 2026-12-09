@@ -11,6 +11,8 @@ Commands:
           Back up data
   restore
           Restore data
+  validate
+          Validate the latest backup for each game
   complete
           Generate shell completion scripts
   backups
@@ -215,6 +217,26 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+```
+
+## `validate --help`
+```
+Validate the latest backup for each game
+
+Usage: ludusavi.exe validate [OPTIONS] [GAMES]...
+
+Arguments:
+  [GAMES]...
+          Only validate these specific games. Alternatively supports stdin (one value per line)
+
+Options:
+      --path <PATH>
+          Directory in which to find backups. When unset, this defaults to the restore path from the
+          config file
+      --api
+          Print information to stdout in machine-readable JSON
+  -h, --help
+          Print help
 ```
 
 ## `complete --help`
@@ -481,8 +503,8 @@ Commands:
   config
           Schema for config.yaml
   general-output
-          Schema for general command output in --api mode (`backup`, `restore`, `backups`, `find`,
-          `cloud upload`, `cloud download`)
+          Schema for general command output in --api mode (`backup`, `restore`, `validate`,
+          `backups`, `find`, `cloud upload`, `cloud download`)
   help
           Print this message or the help of the given subcommand(s)
 

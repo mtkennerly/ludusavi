@@ -171,6 +171,13 @@ definitions:
             type: array
             items:
               $ref: "#/definitions/ApiBackup"
+      - description: "Used by the `validate` command."
+        type: object
+        required:
+          - valid
+        properties:
+          valid:
+            type: boolean
       - description: "Used by the `find` command."
         type: object
         properties:

@@ -155,6 +155,14 @@ pub fn evaluate_games(
     requested: Vec<String>,
     title_finder: &TitleFinder,
 ) -> Result<Vec<String>, Vec<String>> {
+    evaluate_games_with(default, requested, |name, _| title_finder.find_one_by_name(name))
+}
+
+fn evaluate_games_with(
+    default: BTreeSet<String>,
+    requested: Vec<String>,
+    resolve: impl Fn(&str, &BTreeSet<String>) -> Option<String>,
+) -> Result<Vec<String>, Vec<String>> {
     if requested.is_empty() {
         return Ok(default.into_iter().collect());
     }
@@ -163,7 +171,7 @@ pub fn evaluate_games(
     let mut invalid = BTreeSet::new();
 
     for game in requested {
-        match title_finder.find_one_by_name(&game) {
+        match resolve(&game, &default) {
             Some(found) => {
                 valid.insert(found);
             }
@@ -884,6 +892,39 @@ fn run_inner(
                 reporter.print(&restore_dir);
             }
         },
+        Subcommand::Validate { path, api, games } => {
+            let path = path.unwrap_or_else(|| config.restore.path.clone());
+            if !path.is_dir() {
+                return Err(Error::RestorationSourceInvalid { path });
+            }
+
+            let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
+            reporter.suppress_overall();
+            let layout = BackupLayout::new(path.clone());
+            let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
+            let aliases = manifest.aliases();
+            let selected = evaluate_games_with(layout.restorable_game_set(), parse_games(games), |name, discovered| {
+                discovered
+                    .get(name)
+                    .or_else(|| discovered.get(aliases.get(name)?))
+                    .cloned()
+            });
+            let games = match selected {
+                Ok(games) => games,
+                Err(games) => {
+                    reporter.trip_unknown_games(games.clone());
+                    reporter.print_failure();
+                    return Err(Error::CliUnrecognizedGames { games });
+                }
+            };
+
+            for name in games {
+                let valid = layout.validate_game(&name, BackupId::Latest);
+                reporter.add_validation(&name, valid);
+                failed |= !valid;
+            }
+            reporter.print(&path);
+        }
         Subcommand::Find {
             api,
             multiple,
