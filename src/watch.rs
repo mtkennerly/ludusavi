@@ -1198,4 +1198,650 @@ mod tests {
         );
         assert_eq!(explicit_index.match_steam_id(300), Some("Disabled Cloud"));
     }
+
+    #[test]
+    fn index_matches_linux_wine_drive_c_from_launcher_and_custom_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let games_json = serde_json::json!([
+            {
+                "gameid": "launcher-wine",
+                "title": "Launcher Wine Game",
+                "path": "/prefixes/LauncherPfx/drive_c/Program Files/LauncherGame/Play.exe",
+                "prefix": "/prefixes/LauncherPfx"
+            }
+        ]);
+        std::fs::write(tmp.path().join("games.json"), games_json.to_string()).unwrap();
+
+        let mut config = Config::default();
+        config.custom_games.push(CustomGame {
+            name: "Custom Wine Game".to_string(),
+            files: vec!["/home/user/save.dat".to_string()],
+            wine_prefix: vec!["/prefixes/CustomPfx".to_string()],
+            executables: vec!["/prefixes/CustomPfx/drive_c/Games/Custom/Game.exe".to_string()],
+            ..Default::default()
+        });
+        let mut manifest = Manifest::default().with_extensions(&config);
+        manifest.0.insert(
+            "Launcher Wine Game".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                ..Default::default()
+            },
+        );
+
+        let title_finder = crate::scan::TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let launchers = Launchers::scan(
+            &[Root::new(StrictPath::from(tmp.path()), Store::Faugus)],
+            &manifest,
+            &[],
+            &title_finder,
+            None,
+        );
+
+        let index = Index::build_inner(
+            Os::Linux,
+            &config,
+            &manifest,
+            &[],
+            &launchers,
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+
+        // Launcher-provided Wine prefix (case-insensitive, backslash and forward slash).
+        assert_eq!(
+            index.match_linux_process(None, &[r"C:\Program Files\LauncherGame\PLAY.EXE".to_string()], &[]),
+            vec!["Launcher Wine Game"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &["c:/program files/launchergame/play.exe".to_string()], &[]),
+            vec!["Launcher Wine Game"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &[r#""C:\Program Files\LauncherGame\play.exe""#.to_string()], &[],),
+            vec!["Launcher Wine Game"],
+        );
+
+        // Custom game `wine_prefix` (case-insensitive, backslash, forward slash, and quoted).
+        assert_eq!(
+            index.match_linux_process(None, &[r"C:\Games\Custom\GAME.EXE".to_string()], &[]),
+            vec!["Custom Wine Game"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &["c:/games/custom/game.exe".to_string()], &[]),
+            vec!["Custom Wine Game"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &[r#""c:\games\custom\Game.exe""#.to_string()], &[]),
+            vec!["Custom Wine Game"],
+        );
+    }
+
+    #[test]
+    fn index_matches_linux_steam_game_id_rejects_zero_and_handles_direct_and_quoted_args() {
+        let mut config = Config::default();
+        config.custom_games.push(CustomGame {
+            name: "Wine Game".to_string(),
+            files: vec!["/home/user/save.dat".to_string()],
+            executables: vec!["/games/WineGame/Game.exe".to_string()],
+            ..Default::default()
+        });
+        let mut manifest = Manifest::default().with_extensions(&config);
+        manifest.0.insert(
+            "Steam Game".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                steam: crate::resource::manifest::SteamMetadata { id: Some(420) },
+                ..Default::default()
+            },
+        );
+        manifest.0.insert(
+            "Zero Id Game".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                steam: crate::resource::manifest::SteamMetadata { id: Some(0) },
+                ..Default::default()
+            },
+        );
+
+        let index = Index::build_inner(
+            Os::Linux,
+            &config,
+            &manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+
+        // SteamGameId= matches.
+        assert_eq!(
+            index.match_linux_process(None, &[], &["SteamGameId=420".to_string()]),
+            vec!["Steam Game"],
+        );
+        // SteamAppId=0 (and other zero/invalid IDs) are rejected even if 0 is in steam_ids.
+        assert!(
+            index
+                .match_linux_process(None, &[], &["SteamAppId=0".to_string()])
+                .is_empty()
+        );
+        assert!(
+            index
+                .match_linux_process(None, &[], &["STEAMAPPID=0".to_string()])
+                .is_empty()
+        );
+        assert!(
+            index
+                .match_linux_process(None, &[], &["SteamGameId=0".to_string()])
+                .is_empty()
+        );
+        assert!(
+            index
+                .match_linux_process(None, &[], &["SteamAppId=abc".to_string()])
+                .is_empty()
+        );
+
+        // Direct `/path/to/game.exe` cmd arg (exact and case-insensitive, plain and quoted).
+        assert_eq!(
+            index.match_linux_process(None, &["/games/WineGame/game.exe".to_string()], &[]),
+            vec!["Wine Game"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &[r#""/games/WineGame/GAME.EXE""#.to_string()], &[]),
+            vec!["Wine Game"],
+        );
+        // Quoted Z: cmd args (backslash and forward slash).
+        assert_eq!(
+            index.match_linux_process(None, &[r#""Z:\games\WineGame\game.exe""#.to_string()], &[]),
+            vec!["Wine Game"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &[r#""z:/games/winegame/game.exe""#.to_string()], &[]),
+            vec!["Wine Game"],
+        );
+        // Non-.exe direct path and unrelated drive letters do not match.
+        assert!(
+            index
+                .match_linux_process(None, &["/games/WineGame/game.bin".to_string()], &[])
+                .is_empty()
+        );
+        assert!(
+            index
+                .match_linux_process(None, &[r"D:\games\WineGame\game.exe".to_string()], &[])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn index_uses_longest_prefix_for_nested_install_dirs_and_app_bundles() {
+        // Nested install_dirs and install_dirs_ci on Linux.
+        let tmp = tempfile::tempdir().unwrap();
+        let games_json = serde_json::json!([
+            { "gameid": "parent", "title": "Parent Game", "path": "/games/Suite/parent.exe" },
+            { "gameid": "child", "title": "Child Game", "path": "/games/Suite/Expansion/child.exe" }
+        ]);
+        std::fs::write(tmp.path().join("games.json"), games_json.to_string()).unwrap();
+
+        let config = Config::default();
+        let mut manifest = Manifest::default();
+        for name in ["Parent Game", "Child Game"] {
+            manifest.0.insert(
+                name.to_string(),
+                Game {
+                    files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let title_finder = crate::scan::TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let launchers = Launchers::scan(
+            &[Root::new(StrictPath::from(tmp.path()), Store::Faugus)],
+            &manifest,
+            &[],
+            &title_finder,
+            None,
+        );
+        let linux_index = Index::build_inner(
+            Os::Linux,
+            &config,
+            &manifest,
+            &[],
+            &launchers,
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+
+        assert_eq!(
+            linux_index.match_exe_path(Path::new("/games/Suite/Expansion/bin/play")),
+            vec!["Child Game"],
+        );
+        assert_eq!(
+            linux_index.match_exe_path(Path::new("/games/Suite/bin/play")),
+            vec!["Parent Game"],
+        );
+        assert_eq!(
+            linux_index.match_linux_process(None, &[r"Z:\games\suite\expansion\bin\play.exe".to_string()], &[]),
+            vec!["Child Game"],
+        );
+        assert_eq!(
+            linux_index.match_linux_process(None, &[r"Z:\games\suite\bin\play.exe".to_string()], &[]),
+            vec!["Parent Game"],
+        );
+
+        // Nested macOS app bundles.
+        let mut mac_config = Config::default();
+        mac_config.custom_games.push(CustomGame {
+            name: "Outer App".to_string(),
+            files: vec!["/Users/test/outer.dat".to_string()],
+            executables: vec!["/Applications/Outer.app".to_string()],
+            ..Default::default()
+        });
+        mac_config.custom_games.push(CustomGame {
+            name: "Inner App".to_string(),
+            files: vec!["/Users/test/inner.dat".to_string()],
+            executables: vec!["/Applications/Outer.app/Contents/MacOS/Inner.app".to_string()],
+            ..Default::default()
+        });
+        let mac_manifest = Manifest::default().with_extensions(&mac_config);
+        let mac_index = Index::build_inner(
+            Os::Mac,
+            &mac_config,
+            &mac_manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+
+        assert_eq!(
+            mac_index.match_exe_path(Path::new(
+                "/Applications/Outer.app/Contents/MacOS/Inner.app/Contents/MacOS/InnerBin"
+            )),
+            vec!["Inner App"],
+        );
+        assert_eq!(
+            mac_index.match_exe_path(Path::new("/Applications/Outer.app/Contents/MacOS/OuterBin")),
+            vec!["Outer App"],
+        );
+    }
+
+    #[test]
+    fn index_excludes_root_games_path_home_and_filesystem_roots_as_install_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = StrictPath::from(tmp.path()).interpreted().unwrap().rendered();
+        let steam_root_dir = base.joined("Steam");
+        let steam_root = Root::new(steam_root_dir.clone(), Store::Steam);
+        let games_path = steam_root.games_path();
+        let valid_game_dir = games_path.joined("ValidGame");
+
+        let mut entries = vec![
+            serde_json::json!({
+                "gameid": "1",
+                "title": "At Root",
+                "path": steam_root_dir.joined("game.exe").render(),
+            }),
+            serde_json::json!({
+                "gameid": "2",
+                "title": "At Games Path",
+                "path": games_path.joined("game.exe").render(),
+            }),
+            serde_json::json!({
+                "gameid": "3",
+                "title": "Valid Game",
+                "path": valid_game_dir.joined("game.exe").render(),
+            }),
+        ];
+        if let Some(home) = CommonPath::Home.get() {
+            entries.push(serde_json::json!({
+                "gameid": "4",
+                "title": "At Home",
+                "path": StrictPath::new(home).joined("game.exe").render(),
+            }));
+        }
+
+        let faugus_dir = base.joined("faugus");
+        faugus_dir.create_dirs().unwrap();
+        faugus_dir
+            .joined("games.json")
+            .write_with_content(&serde_json::Value::Array(entries).to_string())
+            .unwrap();
+
+        let config = Config::default();
+        let mut manifest = Manifest::default();
+        for name in ["At Root", "At Games Path", "At Home", "Valid Game"] {
+            manifest.0.insert(
+                name.to_string(),
+                Game {
+                    files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let title_finder = crate::scan::TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let launchers = Launchers::scan(
+            &[Root::new(faugus_dir, Store::Faugus)],
+            &manifest,
+            &[],
+            &title_finder,
+            None,
+        );
+
+        let index = Index::build_inner(
+            Os::HOST,
+            &config,
+            &manifest,
+            &[steam_root],
+            &launchers,
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+        assert_eq!(index.install_dirs.len(), 1);
+        assert_eq!(index.install_dirs[0].game, "Valid Game");
+
+        // Bare `/` on Linux is rejected.
+        let mut root_manifest = Manifest::default();
+        root_manifest.0.insert(
+            "Root Slash".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                ..Default::default()
+            },
+        );
+        let linux_shortcuts = SteamShortcuts::with(
+            "Root Slash",
+            SteamShortcut {
+                id: 10,
+                start_dir: Some(StrictPath::new("/")),
+                exe: None,
+            },
+        );
+        let linux_index = Index::build_inner(
+            Os::Linux,
+            &config,
+            &root_manifest,
+            &[],
+            &Launchers::default(),
+            &linux_shortcuts,
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+        assert!(linux_index.install_dirs.is_empty());
+        assert!(linux_index.install_dirs_ci.is_empty());
+
+        // Bare `C:/` on Windows is rejected.
+        let win_shortcuts = SteamShortcuts::with(
+            "Root Slash",
+            SteamShortcut {
+                id: 11,
+                start_dir: Some(StrictPath::new("C:/")),
+                exe: None,
+            },
+        );
+        let win_index = Index::build_inner(
+            Os::Windows,
+            &config,
+            &root_manifest,
+            &[],
+            &Launchers::default(),
+            &win_shortcuts,
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+        assert!(win_index.install_dirs.is_empty());
+    }
+
+    #[test]
+    fn index_returns_all_games_sharing_an_exact_executable() {
+        let mut config = Config::default();
+        for name in ["Game Beta", "Game Alpha"] {
+            config.custom_games.push(CustomGame {
+                name: name.to_string(),
+                files: vec!["/home/user/save.dat".to_string()],
+                executables: vec!["/games/Shared/Launcher.exe".to_string()],
+                ..Default::default()
+            });
+        }
+        let manifest = Manifest::default().with_extensions(&config);
+        let index = Index::build_inner(
+            Os::Linux,
+            &config,
+            &manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+
+        assert_eq!(
+            index.match_exe_path(Path::new("/games/Shared/Launcher.exe")),
+            vec!["Game Alpha".to_string(), "Game Beta".to_string()],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &[r"Z:\games\shared\launcher.exe".to_string()], &[]),
+            vec!["Game Alpha".to_string(), "Game Beta".to_string()],
+        );
+    }
+
+    #[test]
+    fn path_key_normalizes_unc_roots_slashes_and_rejects_relative() {
+        // Verbatim UNC and standard UNC normalize to `//Server/Share/...` (using `Os::Other`
+        // to avoid filesystem canonicalization / SMB timeouts on nonexistent hosts).
+        assert_eq!(
+            Some("//Server/Share/Game".to_string()),
+            path_key(&StrictPath::new(r"\\?\UNC\Server\Share\Game\"), Os::Other),
+        );
+        assert_eq!(
+            Some("//Server/Share/Game".to_string()),
+            path_key(&StrictPath::new(r"\\?\UNC\Server\Share/Game/"), Os::Other),
+        );
+        assert_eq!(
+            Some("//Server/Share/Game".to_string()),
+            path_key(&StrictPath::new(r"\\Server\Share\Game\"), Os::Other),
+        );
+        assert_eq!(
+            Some("c:/games/mygame".to_string()),
+            path_key(&StrictPath::new(r"\\?\C:\Games\MyGame\"), Os::Windows),
+        );
+
+        // Root paths `/` and `C:/` are preserved instead of trimmed empty.
+        assert_eq!(Some("/".to_string()), path_key(&StrictPath::new("/"), Os::Linux));
+        assert_eq!(Some("c:/".to_string()), path_key(&StrictPath::new("C:/"), Os::Windows));
+        assert_eq!(Some("c:/".to_string()), path_key(&StrictPath::new(r"C:\"), Os::Windows));
+
+        // Trailing slashes stripped and case sensitivity matches OS.
+        assert_eq!(
+            Some("/Games/MyGame".to_string()),
+            path_key(&StrictPath::new("/Games/MyGame/"), Os::Linux),
+        );
+        assert_eq!(
+            Some("/applications/mygame".to_string()),
+            path_key(&StrictPath::new("/Applications/MyGame/"), Os::Mac),
+        );
+
+        // Relative and empty paths are rejected.
+        assert_eq!(None, path_key(&StrictPath::new("relative/game.exe"), Os::Windows));
+        assert_eq!(None, path_key(&StrictPath::new("relative/game.exe"), Os::Linux));
+        assert_eq!(None, path_key(&StrictPath::new("./game.exe"), Os::Linux));
+        assert_eq!(None, path_key(&StrictPath::new(""), Os::Windows));
+        assert_eq!(None, path_key(&StrictPath::new(""), Os::Linux));
+    }
+
+    #[test]
+    fn launch_entries_match_os_and_game_has_data_to_back_up_cover_all_rules() {
+        use crate::resource::manifest::{GameFileConstraint, GameRegistryEntry, IdMetadata, SteamMetadata};
+
+        // launch_entries_match_os
+        assert!(launch_entries_match_os(&[], Os::Windows));
+        assert!(launch_entries_match_os(&[], Os::Linux));
+        assert!(launch_entries_match_os(&[], Os::Mac));
+
+        let unconstrained = [GameLaunchEntry::default()];
+        assert!(launch_entries_match_os(&unconstrained, Os::Mac));
+
+        let none_os = [GameLaunchEntry {
+            when: BTreeSet::from([GameLaunchConstraint { os: None }]),
+        }];
+        assert!(launch_entries_match_os(&none_os, Os::Mac));
+
+        let win_only = [GameLaunchEntry {
+            when: BTreeSet::from([GameLaunchConstraint { os: Some(Os::Windows) }]),
+        }];
+        assert!(launch_entries_match_os(&win_only, Os::Windows));
+        assert!(launch_entries_match_os(&win_only, Os::Linux));
+        assert!(!launch_entries_match_os(&win_only, Os::Mac));
+
+        let mac_only = [GameLaunchEntry {
+            when: BTreeSet::from([GameLaunchConstraint { os: Some(Os::Mac) }]),
+        }];
+        assert!(launch_entries_match_os(&mac_only, Os::Mac));
+        assert!(!launch_entries_match_os(&mac_only, Os::Windows));
+        assert!(!launch_entries_match_os(&mac_only, Os::Linux));
+
+        // game_has_data_to_back_up
+        assert!(!game_has_data_to_back_up(
+            &Game::default(),
+            None,
+            Os::Windows,
+            true,
+            true
+        ));
+
+        let win_file_game = Game {
+            files: BTreeMap::from([(
+                "<base>/save.dat".to_string(),
+                GameFileEntry {
+                    when: BTreeSet::from([GameFileConstraint {
+                        os: Some(Os::Windows),
+                        store: None,
+                    }]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        assert!(game_has_data_to_back_up(
+            &win_file_game,
+            None,
+            Os::Windows,
+            false,
+            false
+        ));
+        assert!(game_has_data_to_back_up(&win_file_game, None, Os::Linux, false, false));
+        assert!(!game_has_data_to_back_up(&win_file_game, None, Os::Mac, false, false));
+
+        // Registry-only game: Windows/Linux always, Mac only with wine root or wine_prefix.
+        let reg_game = Game {
+            registry: BTreeMap::from([("HKEY_CURRENT_USER/Key".to_string(), GameRegistryEntry::default())]),
+            ..Default::default()
+        };
+        assert!(game_has_data_to_back_up(&reg_game, None, Os::Windows, false, false));
+        assert!(game_has_data_to_back_up(&reg_game, None, Os::Linux, false, false));
+        assert!(!game_has_data_to_back_up(&reg_game, None, Os::Mac, false, false));
+        assert!(game_has_data_to_back_up(&reg_game, None, Os::Mac, false, true));
+
+        let mut reg_with_prefix = reg_game;
+        reg_with_prefix.wine_prefix.push("/pfx".to_string());
+        assert!(game_has_data_to_back_up(&reg_with_prefix, None, Os::Mac, false, false));
+
+        // Steam ID only (primary, extra, or shortcut): requires a Steam root.
+        let steam_game = Game {
+            steam: SteamMetadata { id: Some(42) },
+            ..Default::default()
+        };
+        assert!(!game_has_data_to_back_up(&steam_game, None, Os::Mac, false, false));
+        assert!(game_has_data_to_back_up(&steam_game, None, Os::Mac, true, false));
+
+        let steam_extra_game = Game {
+            id: IdMetadata {
+                steam_extra: BTreeSet::from([99]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(game_has_data_to_back_up(&steam_extra_game, None, Os::Mac, true, false));
+
+        let shortcut = SteamShortcut {
+            id: 777,
+            start_dir: None,
+            exe: None,
+        };
+        assert!(!game_has_data_to_back_up(
+            &Game::default(),
+            Some(&shortcut),
+            Os::Mac,
+            false,
+            false
+        ));
+        assert!(game_has_data_to_back_up(
+            &Game::default(),
+            Some(&shortcut),
+            Os::Mac,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn monitor_handles_zero_exit_delay_revision_and_staggered_exits() {
+        let mut monitor = Monitor::new(Duration::ZERO);
+        let t0 = Instant::now();
+        assert_eq!(0, monitor.revision());
+
+        // Zero exit delay makes exited games ready immediately.
+        monitor.observe(BTreeSet::from(["Alpha".to_string()]), t0);
+        assert_eq!(&BTreeSet::from(["Alpha".to_string()]), monitor.running());
+        assert!(monitor.pending().next().is_none());
+
+        let t1 = t0 + Duration::from_secs(1);
+        monitor.observe(BTreeSet::new(), t1);
+        assert_eq!(vec!["Alpha".to_string()], monitor.ready(t1));
+        assert_eq!(vec!["Alpha"], monitor.pending().collect::<Vec<_>>());
+
+        // reset() increments revision and clears running & pending state.
+        monitor.reset();
+        assert_eq!(1, monitor.revision());
+        assert!(monitor.running().is_empty());
+        assert!(monitor.pending().next().is_none());
+
+        monitor.reset();
+        assert_eq!(2, monitor.revision());
+
+        // Staggered exits become ready independently at their respective deadlines.
+        monitor.set_exit_delay(Duration::from_secs(4));
+        monitor.observe(BTreeSet::from(["A".to_string(), "B".to_string()]), t0);
+        monitor.observe(BTreeSet::from(["B".to_string()]), t0 + Duration::from_secs(1));
+        monitor.observe(BTreeSet::new(), t0 + Duration::from_secs(3));
+
+        assert!(monitor.ready(t0 + Duration::from_secs(4)).is_empty());
+        assert_eq!(vec!["A".to_string()], monitor.ready(t0 + Duration::from_secs(5)));
+        monitor.consume("A");
+        assert!(monitor.ready(t0 + Duration::from_secs(6)).is_empty());
+        assert_eq!(vec!["B".to_string()], monitor.ready(t0 + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn scanner_short_circuits_on_empty_index() {
+        let mut scanner = Scanner::new();
+        let index = Index::default();
+
+        assert!(index.is_empty());
+        assert_eq!(0, index.watched_game_count());
+        assert_eq!(Some(BTreeSet::new()), scanner.running_games(&index));
+    }
 }

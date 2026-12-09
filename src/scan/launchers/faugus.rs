@@ -239,4 +239,72 @@ mod tests {
             scan_spec(spec, &title_finder())["Exact Match"].iter().next().unwrap(),
         );
     }
+
+    #[test]
+    fn scan_handles_malformed_games_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let games_json = tmp.path().join(library::PATH);
+        std::fs::write(&games_json, "{not valid json").unwrap();
+
+        assert!(read_spec(&StrictPath::from(games_json.as_path())).is_none());
+        let root = root::Faugus {
+            path: StrictPath::from(tmp.path()),
+        };
+        assert_eq!(HashMap::new(), scan(&root, &title_finder()));
+    }
+
+    #[test]
+    fn scan_spec_skips_missing_and_unrecognized_titles() {
+        let spec = library::Data(vec![
+            library::Game {
+                id: Some("no-title".to_string()),
+                title: None,
+                exe: Some(StrictPath::new("/install/a.exe")),
+                prefix: Some(StrictPath::new("/prefix/a")),
+            },
+            library::Game {
+                id: Some("unknown".to_string()),
+                title: Some("Not In Manifest".to_string()),
+                exe: Some(StrictPath::new("/install/b.exe")),
+                prefix: Some(StrictPath::new("/prefix/b")),
+            },
+            library::Game {
+                id: Some("exact-match".to_string()),
+                title: Some("Exact Match".to_string()),
+                exe: Some(StrictPath::new("/install/c.exe")),
+                prefix: None,
+            },
+        ]);
+
+        assert_eq!(
+            hash_map! {
+                "Exact Match".to_string(): hash_set![LauncherGame {
+                    install_dir: Some(StrictPath::new("/install")),
+                    prefix: None,
+                    platform: Some(Os::HOST),
+                }],
+            },
+            scan_spec(spec, &title_finder()),
+        );
+    }
+
+    #[test]
+    fn can_scan_spec_with_relative_exe_and_no_prefix() {
+        let spec = library::Data(vec![library::Game {
+            id: Some("exact-match".to_string()),
+            title: Some("Exact Match".to_string()),
+            exe: Some(StrictPath::new("install/launcher.exe")),
+            prefix: None,
+        }]);
+        assert_eq!(
+            hash_map! {
+                "Exact Match".to_string(): hash_set![LauncherGame {
+                    install_dir: None,
+                    prefix: None,
+                    platform: Some(Os::HOST),
+                }],
+            },
+            scan_spec(spec, &title_finder()),
+        );
+    }
 }

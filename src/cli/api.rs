@@ -363,4 +363,339 @@ mod tests {
         .trim();
         assert_eq!(expected, serialized);
     }
+
+    #[test]
+    fn serde_round_trips_for_omitted_config_requests_and_responses() {
+        let input_json = r#"
+        {
+          "requests": [
+            {
+              "editBackup": {
+                "game": "Game 1",
+                "backup": "backup-1",
+                "locked": true,
+                "comment": "keep me"
+              }
+            },
+            {
+              "checkAppUpdate": {}
+            }
+          ]
+        }
+        "#;
+        let parsed: Input = serde_json::from_str(input_json).unwrap();
+        assert_eq!(
+            Input {
+                config: ConfigOverride { backup_path: None },
+                requests: vec![
+                    Request::EditBackup(request::EditBackup {
+                        game: "Game 1".to_string(),
+                        backup: Some("backup-1".to_string()),
+                        locked: Some(true),
+                        comment: Some("keep me".to_string()),
+                    }),
+                    Request::CheckAppUpdate(request::CheckAppUpdate {}),
+                ],
+            },
+            parsed,
+        );
+
+        let failure = Output::Failure {
+            error: response::Error {
+                message: "top-level failure".to_string(),
+            },
+        };
+        let failure_json = serde_json::to_string(&failure).unwrap();
+        assert_eq!(failure, serde_json::from_str::<Output>(&failure_json).unwrap());
+
+        let success = Output::Success {
+            responses: vec![
+                Response::Error(response::Error {
+                    message: "bad request".to_string(),
+                }),
+                Response::EditBackup(response::EditBackup {}),
+                Response::CheckAppUpdate(response::CheckAppUpdate { update: None }),
+                Response::CheckAppUpdate(response::CheckAppUpdate {
+                    update: Some(response::AppUpdate {
+                        version: "9.9.9".to_string(),
+                        url: "https://example.com/release".to_string(),
+                    }),
+                }),
+            ],
+        };
+        let success_json = serde_json::to_string(&success).unwrap();
+        assert_eq!(success, serde_json::from_str::<Output>(&success_json).unwrap());
+    }
+
+    #[test]
+    fn process_returns_err_on_malformed_json() {
+        let result = process(
+            Some("{ not valid json".to_string()),
+            &Config::default(),
+            &Manifest::default(),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn process_find_title_handles_ranking_aliases_contexts_and_backup_path_override() {
+        use std::collections::VecDeque;
+
+        use velcro::btree_map;
+
+        use crate::{
+            resource::manifest::{Game, GameFileEntry},
+            scan::layout::{FullBackup, IndividualMapping},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let default_restore_dir = root.joined("default-restore");
+        let override_backup_dir = root.joined("override-backup");
+
+        // Back up a game in default_restore_dir and another in override_backup_dir.
+        let default_game_dir = default_restore_dir.joined("Default Only");
+        default_game_dir.create_dirs().unwrap();
+        IndividualMapping {
+            name: "Default Only".to_string(),
+            backups: VecDeque::from([FullBackup {
+                name: ".".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+        .save(&default_game_dir.joined("mapping.yaml"));
+
+        let override_game_dir = override_backup_dir.joined("Override Only");
+        override_game_dir.create_dirs().unwrap();
+        IndividualMapping {
+            name: "Override Only".to_string(),
+            backups: VecDeque::from([FullBackup {
+                name: ".".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+        .save(&override_game_dir.joined("mapping.yaml"));
+
+        let manifest = Manifest(btree_map! {
+            "Star".to_string(): Game {
+                files: btree_map! { "/tmp/a".to_string(): GameFileEntry::default() },
+                ..Default::default()
+            },
+            "Starbound".to_string(): Game {
+                files: btree_map! { "/tmp/b".to_string(): GameFileEntry::default() },
+                ..Default::default()
+            },
+            "Celestial".to_string(): Game {
+                alias: Some("Star".to_string()),
+                ..Default::default()
+            },
+        });
+
+        let mut config = Config::default();
+        config.restore.path = default_restore_dir;
+
+        // Without config.backupPath override, falls back to config.restore.path.
+        let input_default = serde_json::to_string(&Input {
+            config: ConfigOverride { backup_path: None },
+            requests: vec![
+                // Ranked fuzzy match: exact/better match first.
+                Request::FindTitle(request::FindTitle {
+                    multiple: true,
+                    fuzzy: true,
+                    names: vec!["Star".to_string()],
+                    ..Default::default()
+                }),
+                // Alias resolves to primary title.
+                Request::FindTitle(request::FindTitle {
+                    names: vec!["Celestial".to_string()],
+                    ..Default::default()
+                }),
+                // Restore context finds game in default_restore_dir.
+                Request::FindTitle(request::FindTitle {
+                    restore: true,
+                    names: vec!["Default Only".to_string()],
+                    ..Default::default()
+                }),
+                // Unmatched query returns empty titles, not an error.
+                Request::FindTitle(request::FindTitle {
+                    names: vec!["Totally Unknown Game".to_string()],
+                    ..Default::default()
+                }),
+            ],
+        })
+        .unwrap();
+
+        let out_default = process(Some(input_default), &config, &manifest).unwrap();
+        assert_eq!(
+            Output::Success {
+                responses: vec![
+                    Response::FindTitle(response::FindTitle {
+                        titles: vec!["Star".to_string(), "Starbound".to_string()],
+                    }),
+                    Response::FindTitle(response::FindTitle {
+                        titles: vec!["Star".to_string()],
+                    }),
+                    Response::FindTitle(response::FindTitle {
+                        titles: vec!["Default Only".to_string()],
+                    }),
+                    Response::FindTitle(response::FindTitle { titles: vec![] }),
+                ],
+            },
+            out_default,
+        );
+
+        // With config.backupPath override, uses override_backup_dir instead of config.restore.path.
+        let input_override = serde_json::to_string(&Input {
+            config: ConfigOverride {
+                backup_path: Some(override_backup_dir),
+            },
+            requests: vec![
+                Request::FindTitle(request::FindTitle {
+                    restore: true,
+                    names: vec!["Override Only".to_string()],
+                    ..Default::default()
+                }),
+                Request::FindTitle(request::FindTitle {
+                    restore: true,
+                    names: vec!["Default Only".to_string()],
+                    ..Default::default()
+                }),
+            ],
+        })
+        .unwrap();
+
+        let out_override = process(Some(input_override), &config, &manifest).unwrap();
+        assert_eq!(
+            Output::Success {
+                responses: vec![
+                    Response::FindTitle(response::FindTitle {
+                        titles: vec!["Override Only".to_string()],
+                    }),
+                    Response::FindTitle(response::FindTitle { titles: vec![] }),
+                ],
+            },
+            out_override,
+        );
+    }
+
+    #[test]
+    fn process_edit_backup_persists_changes_and_isolates_batch_errors() {
+        use std::collections::VecDeque;
+
+        use velcro::btree_map;
+
+        use crate::scan::layout::{DifferentialBackup, FullBackup, IndividualMapping, IndividualMappingFile};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backup_dir = StrictPath::from(tmp.path()).joined("backups");
+        let game_dir = backup_dir.joined("Game 1");
+        game_dir.create_dirs().unwrap();
+        IndividualMapping {
+            name: "Game 1".to_string(),
+            backups: VecDeque::from([FullBackup {
+                name: "backup-full".to_string(),
+                files: btree_map! {
+                    "/tmp/save.txt".to_string(): IndividualMappingFile {
+                        hash: "abc".to_string(),
+                        size: 3,
+                    },
+                },
+                children: VecDeque::from([DifferentialBackup {
+                    name: "backup-diff".to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+        .save(&game_dir.joined("mapping.yaml"));
+
+        let input = serde_json::to_string(&Input {
+            config: ConfigOverride {
+                backup_path: Some(backup_dir.clone()),
+            },
+            requests: vec![
+                // 0: unrecognized game -> Response::Error (batch continues)
+                Request::EditBackup(request::EditBackup {
+                    game: "No Such Game".to_string(),
+                    ..Default::default()
+                }),
+                // 1: invalid backup ID -> Response::Error (batch continues)
+                Request::EditBackup(request::EditBackup {
+                    game: "Game 1".to_string(),
+                    backup: Some("nonexistent-id".to_string()),
+                    locked: Some(true),
+                    comment: None,
+                }),
+                // 2: edit latest (backup-diff)
+                Request::EditBackup(request::EditBackup {
+                    game: "Game 1".to_string(),
+                    backup: None,
+                    locked: Some(true),
+                    comment: Some("latest comment".to_string()),
+                }),
+                // 3: edit named full backup
+                Request::EditBackup(request::EditBackup {
+                    game: "Game 1".to_string(),
+                    backup: Some("backup-full".to_string()),
+                    locked: Some(true),
+                    comment: Some("full comment".to_string()),
+                }),
+                // 4: clear comment on latest with empty string
+                Request::EditBackup(request::EditBackup {
+                    game: "Game 1".to_string(),
+                    backup: None,
+                    locked: None,
+                    comment: Some(String::new()),
+                }),
+                // 5: trailing FindTitle confirms batch kept going
+                Request::FindTitle(request::FindTitle {
+                    restore: true,
+                    names: vec!["Game 1".to_string()],
+                    ..Default::default()
+                }),
+            ],
+        })
+        .unwrap();
+
+        let output = process(Some(input), &Config::default(), &Manifest::default()).unwrap();
+        let Output::Success { responses } = output else {
+            panic!("expected Output::Success, got {output:?}");
+        };
+        assert_eq!(6, responses.len());
+        assert_eq!(
+            Response::Error(response::Error {
+                message: TRANSLATOR.game_is_unrecognized(),
+            }),
+            responses[0],
+        );
+        assert_eq!(
+            Response::Error(response::Error {
+                message: TRANSLATOR.handle_error(&Error::CliInvalidBackupId),
+            }),
+            responses[1],
+        );
+        assert_eq!(Response::EditBackup(response::EditBackup {}), responses[2]);
+        assert_eq!(Response::EditBackup(response::EditBackup {}), responses[3]);
+        assert_eq!(Response::EditBackup(response::EditBackup {}), responses[4]);
+        assert_eq!(
+            Response::FindTitle(response::FindTitle {
+                titles: vec!["Game 1".to_string()],
+            }),
+            responses[5],
+        );
+
+        // Reload from disk and verify edits persisted.
+        let mut reloaded = BackupLayout::new(backup_dir).game_layout("Game 1");
+        let backups = reloaded.get_backups();
+        assert_eq!(2, backups.len());
+        assert_eq!("backup-full", backups[0].name());
+        assert!(backups[0].locked());
+        assert_eq!(Some("full comment"), backups[0].comment().map(String::as_str));
+        assert_eq!("backup-diff", backups[1].name());
+        assert!(backups[1].locked());
+        assert_eq!(None, backups[1].comment());
+    }
 }

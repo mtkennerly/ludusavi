@@ -525,4 +525,32 @@ mod tests {
         assert_eq!(parse_clamped("", &(1..=600)), None);
         assert_eq!(parse_clamped("-", &(-7..=22)), None);
     }
+
+    #[test]
+    fn is_allowed_char_respects_digits_and_range_sign() {
+        for digit in '0'..='9' {
+            assert!(is_allowed_char(digit, &(1..=600)));
+            assert!(is_allowed_char(digit, &(0..=10)));
+            assert!(is_allowed_char(digit, &(-7..=22)));
+        }
+
+        assert!(is_allowed_char('-', &(-7..=22)));
+        assert!(is_allowed_char('-', &(-1..=0)));
+        assert!(!is_allowed_char('-', &(0..=600)));
+        assert!(!is_allowed_char('-', &(1..=600)));
+
+        for invalid in ['+', '.', ',', ' ', 'a', 'A', '\n'] {
+            assert!(!is_allowed_char(invalid, &(-7..=22)));
+            assert!(!is_allowed_char(invalid, &(1..=600)));
+        }
+    }
+
+    #[test]
+    fn default_width_scales_with_longest_bound_with_minimum() {
+        assert_eq!(default_width(&(1..=9)), 50.0);
+        assert_eq!(default_width(&(0..=600)), 50.0);
+        assert_eq!(default_width(&(1..=1000)), 60.0);
+        assert_eq!(default_width(&(-7..=22)), 50.0);
+        assert_eq!(default_width(&(-1000..=10)), 70.0);
+    }
 }

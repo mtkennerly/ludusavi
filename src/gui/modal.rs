@@ -801,3 +801,497 @@ impl Modal {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use velcro::btree_set;
+
+    use super::*;
+    use crate::{resource::manifest::Store, scan::ScanChange};
+
+    fn cloud_sync_modal(direction: SyncDirection, state: CloudModalState, changes: Vec<CloudChange>) -> Modal {
+        Modal::ConfirmCloudSync {
+            local: "/local".to_string(),
+            cloud: "remote:backup".to_string(),
+            direction,
+            changes,
+            page: 0,
+            state,
+        }
+    }
+
+    fn sample_release() -> crate::metadata::Release {
+        crate::metadata::Release {
+            version: semver::Version::new(1, 2, 3),
+            url: "https://example.com/release".to_string(),
+        }
+    }
+
+    #[test]
+    fn cloud_modal_state_idle_and_done() {
+        let cases = [
+            (CloudModalState::Initial, true, false),
+            (CloudModalState::Previewing, false, false),
+            (CloudModalState::Previewed, true, false),
+            (CloudModalState::Syncing, false, false),
+            (CloudModalState::Synced, true, true),
+            (CloudModalState::NoChanges, true, true),
+        ];
+
+        for (state, expected_idle, expected_done) in cases {
+            assert_eq!(state.idle(), expected_idle, "idle for {state:?}");
+            assert_eq!(state.done(), expected_done, "done for {state:?}");
+        }
+    }
+
+    #[test]
+    fn finish_cloud_scan_transitions() {
+        let change = CloudChange {
+            path: "game/save.dat".to_string(),
+            change: ScanChange::New,
+        };
+
+        let mut preview_empty = cloud_sync_modal(SyncDirection::Upload, CloudModalState::Previewing, vec![]);
+        preview_empty.finish_cloud_scan();
+        assert_eq!(
+            preview_empty,
+            cloud_sync_modal(SyncDirection::Upload, CloudModalState::NoChanges, vec![])
+        );
+
+        let mut preview_changes =
+            cloud_sync_modal(SyncDirection::Upload, CloudModalState::Previewing, vec![change.clone()]);
+        preview_changes.finish_cloud_scan();
+        assert_eq!(
+            preview_changes,
+            cloud_sync_modal(SyncDirection::Upload, CloudModalState::Previewed, vec![change.clone()],)
+        );
+
+        let mut sync_empty = cloud_sync_modal(SyncDirection::Download, CloudModalState::Syncing, vec![]);
+        sync_empty.finish_cloud_scan();
+        assert_eq!(
+            sync_empty,
+            cloud_sync_modal(SyncDirection::Download, CloudModalState::NoChanges, vec![])
+        );
+
+        let mut sync_changes =
+            cloud_sync_modal(SyncDirection::Download, CloudModalState::Syncing, vec![change.clone()]);
+        sync_changes.finish_cloud_scan();
+        assert_eq!(
+            sync_changes,
+            cloud_sync_modal(SyncDirection::Download, CloudModalState::Synced, vec![change.clone()])
+        );
+
+        // Non-active states remain unchanged.
+        for state in [
+            CloudModalState::Initial,
+            CloudModalState::Previewed,
+            CloudModalState::Synced,
+            CloudModalState::NoChanges,
+        ] {
+            let mut modal = cloud_sync_modal(SyncDirection::Upload, state, vec![change.clone()]);
+            let before = modal.clone();
+            modal.finish_cloud_scan();
+            assert_eq!(modal, before);
+        }
+
+        // Other modal variants are no-ops.
+        let mut other = Modal::NoMissingRoots;
+        other.finish_cloud_scan();
+        assert_eq!(other, Modal::NoMissingRoots);
+    }
+
+    #[test]
+    fn add_cloud_change_sorts_and_ignores_other_variants() {
+        let mut modal = cloud_sync_modal(SyncDirection::Upload, CloudModalState::Previewing, vec![]);
+        let c1 = CloudChange {
+            path: "z/file.sav".to_string(),
+            change: ScanChange::New,
+        };
+        let c2 = CloudChange {
+            path: "a/file.sav".to_string(),
+            change: ScanChange::Different,
+        };
+        let c3 = CloudChange {
+            path: "a/file.sav".to_string(),
+            change: ScanChange::New,
+        };
+        let c4 = CloudChange {
+            path: "m/file.sav".to_string(),
+            change: ScanChange::Removed,
+        };
+
+        modal.add_cloud_change(c1.clone());
+        modal.add_cloud_change(c2.clone());
+        modal.add_cloud_change(c3.clone());
+        modal.add_cloud_change(c4.clone());
+
+        assert_eq!(
+            modal,
+            cloud_sync_modal(SyncDirection::Upload, CloudModalState::Previewing, vec![c3, c2, c4, c1],)
+        );
+
+        let mut other = Modal::ConfigureFtpRemote;
+        other.add_cloud_change(CloudChange {
+            path: "ignored".to_string(),
+            change: ScanChange::New,
+        });
+        assert_eq!(other, Modal::ConfigureFtpRemote);
+    }
+
+    #[test]
+    fn message_validates_ftp_smb_and_webdav_forms() {
+        // FTP validation.
+        let mut histories = TextHistories::default();
+        assert!(Modal::ConfigureFtpRemote.message(&histories).is_none());
+
+        histories.modal.host.push("ftp.example.com");
+        histories.modal.port.push("not-a-port");
+        histories.modal.username.push("alice");
+        assert!(Modal::ConfigureFtpRemote.message(&histories).is_none());
+
+        histories.modal.port.push("21");
+        histories.modal.host.clear();
+        assert!(Modal::ConfigureFtpRemote.message(&histories).is_none());
+
+        histories.modal.host.push("ftp.example.com");
+        histories.modal.username.clear();
+        assert!(Modal::ConfigureFtpRemote.message(&histories).is_none());
+
+        // Empty password is valid once host, numeric port, and username are set.
+        histories.modal.username.push("alice");
+        assert!(matches!(
+            Modal::ConfigureFtpRemote.message(&histories),
+            Some(Message::FinalizeRemote(Remote::Ftp {
+                id,
+                host,
+                port: 21,
+                username,
+                password,
+            })) if !id.is_empty() && host == "ftp.example.com" && username == "alice" && password.is_empty()
+        ));
+
+        histories.modal.port.push("2121");
+        histories.modal.password.push("s3cr3t");
+        assert!(matches!(
+            Modal::ConfigureFtpRemote.message(&histories),
+            Some(Message::FinalizeRemote(Remote::Ftp {
+                id,
+                host,
+                port: 2121,
+                username,
+                password,
+            })) if !id.is_empty() && host == "ftp.example.com" && username == "alice" && password == "s3cr3t"
+        ));
+
+        // SMB validation.
+        let mut smb_histories = TextHistories::default();
+        assert!(Modal::ConfigureSmbRemote.message(&smb_histories).is_none());
+
+        smb_histories.modal.host.push("nas.local");
+        smb_histories.modal.port.push("bad");
+        smb_histories.modal.username.push("bob");
+        assert!(Modal::ConfigureSmbRemote.message(&smb_histories).is_none());
+
+        smb_histories.modal.port.push("445");
+        smb_histories.modal.host.clear();
+        assert!(Modal::ConfigureSmbRemote.message(&smb_histories).is_none());
+
+        smb_histories.modal.host.push("nas.local");
+        smb_histories.modal.username.clear();
+        assert!(Modal::ConfigureSmbRemote.message(&smb_histories).is_none());
+
+        smb_histories.modal.username.push("bob");
+        smb_histories.modal.password.push("pw");
+        assert!(matches!(
+            Modal::ConfigureSmbRemote.message(&smb_histories),
+            Some(Message::FinalizeRemote(Remote::Smb {
+                id,
+                host,
+                port: 445,
+                username,
+                password,
+            })) if !id.is_empty() && host == "nas.local" && username == "bob" && password == "pw"
+        ));
+
+        // WebDAV validation.
+        let webdav = Modal::ConfigureWebDavRemote {
+            provider: WebDavProvider::Nextcloud,
+        };
+        let mut dav_histories = TextHistories::default();
+        assert!(webdav.message(&dav_histories).is_none());
+
+        dav_histories.modal.url.push("https://cloud.example.com/dav");
+        assert!(webdav.message(&dav_histories).is_none());
+
+        dav_histories.modal.url.clear();
+        dav_histories.modal.username.push("carol");
+        assert!(webdav.message(&dav_histories).is_none());
+
+        dav_histories.modal.url.push("https://cloud.example.com/dav");
+        assert!(matches!(
+            webdav.message(&dav_histories),
+            Some(Message::FinalizeRemote(Remote::WebDav {
+                id,
+                url,
+                username,
+                password,
+                provider: WebDavProvider::Nextcloud,
+            })) if !id.is_empty()
+                && url == "https://cloud.example.com/dav"
+                && username == "carol"
+                && password.is_empty()
+        ));
+
+        dav_histories.modal.password.push("tok");
+        assert!(matches!(
+            webdav.message(&dav_histories),
+            Some(Message::FinalizeRemote(Remote::WebDav {
+                url,
+                username,
+                password,
+                provider: WebDavProvider::Nextcloud,
+                ..
+            })) if url == "https://cloud.example.com/dav" && username == "carol" && password == "tok"
+        ));
+    }
+
+    #[test]
+    fn message_confirm_cloud_sync_gating_and_other_variants() {
+        let histories = TextHistories::default();
+
+        // ConfirmCloudSync gating by CloudModalState.
+        for state in [CloudModalState::Initial, CloudModalState::Previewed] {
+            let modal = cloud_sync_modal(SyncDirection::Upload, state, vec![]);
+            assert!(matches!(
+                modal.message(&histories),
+                Some(Message::SynchronizeCloud {
+                    direction: SyncDirection::Upload,
+                    finality: Finality::Final,
+                })
+            ));
+        }
+        for state in [CloudModalState::Previewing, CloudModalState::Syncing] {
+            let modal = cloud_sync_modal(SyncDirection::Download, state, vec![]);
+            assert!(modal.message(&histories).is_none());
+        }
+        for state in [CloudModalState::Synced, CloudModalState::NoChanges] {
+            let modal = cloud_sync_modal(SyncDirection::Download, state, vec![]);
+            assert!(matches!(modal.message(&histories), Some(Message::CloseModal)));
+        }
+
+        // Loading modals produce no confirm message.
+        assert!(Modal::Exiting.message(&histories).is_none());
+        assert!(Modal::UpdatingManifest.message(&histories).is_none());
+
+        // Info modals close the modal.
+        for modal in [
+            Modal::Error {
+                variant: Error::NoSaveDataFound,
+            },
+            Modal::Errors {
+                errors: vec![Error::NoSaveDataFound],
+            },
+            Modal::NoMissingRoots,
+            Modal::BackupValidation { games: BTreeSet::new() },
+            Modal::GameNotes {
+                game: "G".to_string(),
+                notes: vec![],
+            },
+            Modal::ActiveScanGames,
+        ] {
+            assert!(matches!(modal.message(&histories), Some(Message::CloseModal)));
+        }
+
+        let sel = Some(GameSelection::single("Game 1".to_string()));
+        assert!(matches!(
+            Modal::ConfirmBackup { games: sel.clone() }.message(&histories),
+            Some(Message::Backup(BackupPhase::Start {
+                preview: false,
+                repair: false,
+                jump: false,
+                games,
+            })) if games == sel
+        ));
+        assert!(matches!(
+            Modal::ConfirmRestore { games: sel.clone() }.message(&histories),
+            Some(Message::Restore(RestorePhase::Start { preview: false, games })) if games == sel
+        ));
+
+        let roots = vec![Root::new("/steam", Store::Steam)];
+        assert!(matches!(
+            Modal::ConfirmAddMissingRoots(roots.clone()).message(&histories),
+            Some(Message::ConfirmAddMissingRoots(r)) if r == roots
+        ));
+
+        let release = sample_release();
+        assert!(matches!(
+            Modal::AppUpdate { release: release.clone() }.message(&histories),
+            Some(Message::OpenUrlAndCloseModal(url)) if url == release.url
+        ));
+    }
+
+    #[test]
+    fn blocks_automatic_backup_stackable_variant_is_cloud_active_and_set_page() {
+        let error_modal = Modal::Error {
+            variant: Error::NoSaveDataFound,
+        };
+        let errors_modal = Modal::Errors {
+            errors: vec![Error::NoSaveDataFound],
+        };
+        let confirm_backup = Modal::ConfirmBackup { games: None };
+        let confirm_restore = Modal::ConfirmRestore { games: None };
+        let missing_roots = Modal::ConfirmAddMissingRoots(vec![]);
+        let validation_empty = Modal::BackupValidation { games: BTreeSet::new() };
+        let validation_invalid = Modal::BackupValidation {
+            games: btree_set!["Bad Game".to_string()],
+        };
+        let app_update = Modal::AppUpdate {
+            release: sample_release(),
+        };
+        let webdav = Modal::ConfigureWebDavRemote {
+            provider: WebDavProvider::Other,
+        };
+        let game_notes = Modal::GameNotes {
+            game: "G".to_string(),
+            notes: vec![manifest::Note {
+                message: "hello".to_string(),
+                source: None,
+            }],
+        };
+        let cloud_initial = cloud_sync_modal(SyncDirection::Upload, CloudModalState::Initial, vec![]);
+        let cloud_previewing = cloud_sync_modal(SyncDirection::Upload, CloudModalState::Previewing, vec![]);
+        let cloud_previewed = cloud_sync_modal(SyncDirection::Upload, CloudModalState::Previewed, vec![]);
+        let cloud_syncing = cloud_sync_modal(SyncDirection::Upload, CloudModalState::Syncing, vec![]);
+        let cloud_synced = cloud_sync_modal(SyncDirection::Upload, CloudModalState::Synced, vec![]);
+        let cloud_no_changes = cloud_sync_modal(SyncDirection::Upload, CloudModalState::NoChanges, vec![]);
+
+        // blocks_automatic_backup
+        for modal in [
+            &Modal::Exiting,
+            &confirm_backup,
+            &confirm_restore,
+            &Modal::UpdatingManifest,
+            &cloud_initial,
+            &Modal::ConfigureFtpRemote,
+            &Modal::ConfigureSmbRemote,
+            &webdav,
+        ] {
+            assert!(modal.blocks_automatic_backup(), "expected block for {:?}", modal.kind());
+        }
+        for modal in [
+            &error_modal,
+            &errors_modal,
+            &Modal::NoMissingRoots,
+            &missing_roots,
+            &validation_empty,
+            &app_update,
+            &game_notes,
+            &Modal::ActiveScanGames,
+        ] {
+            assert!(
+                !modal.blocks_automatic_backup(),
+                "expected no block for {:?}",
+                modal.kind()
+            );
+        }
+
+        // stackable
+        assert!(error_modal.stackable());
+        assert!(errors_modal.stackable());
+        for modal in [
+            &Modal::Exiting,
+            &confirm_backup,
+            &confirm_restore,
+            &Modal::NoMissingRoots,
+            &missing_roots,
+            &validation_empty,
+            &app_update,
+            &Modal::UpdatingManifest,
+            &cloud_initial,
+            &Modal::ConfigureFtpRemote,
+            &Modal::ConfigureSmbRemote,
+            &webdav,
+            &game_notes,
+            &Modal::ActiveScanGames,
+        ] {
+            assert!(!modal.stackable(), "expected non-stackable for {:?}", modal.kind());
+        }
+
+        // variant
+        assert!(matches!(Modal::Exiting.variant(), ModalVariant::Loading));
+        assert!(matches!(Modal::UpdatingManifest.variant(), ModalVariant::Loading));
+
+        for modal in [
+            &error_modal,
+            &errors_modal,
+            &Modal::NoMissingRoots,
+            &game_notes,
+            &Modal::ActiveScanGames,
+            &validation_empty,
+            &cloud_synced,
+            &cloud_no_changes,
+        ] {
+            assert!(
+                matches!(modal.variant(), ModalVariant::Info),
+                "expected Info for {modal:?}"
+            );
+        }
+
+        for modal in [
+            &confirm_backup,
+            &confirm_restore,
+            &missing_roots,
+            &Modal::ConfigureFtpRemote,
+            &Modal::ConfigureSmbRemote,
+            &webdav,
+            &app_update,
+            &validation_invalid,
+            &cloud_initial,
+            &cloud_previewing,
+            &cloud_previewed,
+            &cloud_syncing,
+        ] {
+            assert!(
+                matches!(modal.variant(), ModalVariant::Confirm),
+                "expected Confirm for {modal:?}"
+            );
+        }
+
+        // is_cloud_active
+        assert!(cloud_previewing.is_cloud_active());
+        assert!(cloud_syncing.is_cloud_active());
+        assert!(!cloud_initial.is_cloud_active());
+        assert!(!cloud_previewed.is_cloud_active());
+        assert!(!cloud_synced.is_cloud_active());
+        assert!(!cloud_no_changes.is_cloud_active());
+        for modal in [
+            &error_modal,
+            &errors_modal,
+            &Modal::Exiting,
+            &confirm_backup,
+            &confirm_restore,
+            &Modal::NoMissingRoots,
+            &missing_roots,
+            &validation_empty,
+            &app_update,
+            &Modal::UpdatingManifest,
+            &Modal::ConfigureFtpRemote,
+            &Modal::ConfigureSmbRemote,
+            &webdav,
+            &game_notes,
+            &Modal::ActiveScanGames,
+        ] {
+            assert!(!modal.is_cloud_active(), "expected inactive for {:?}", modal.kind());
+        }
+
+        // set_page
+        let mut paged = cloud_initial.clone();
+        paged.set_page(3);
+        assert!(matches!(paged, Modal::ConfirmCloudSync { page: 3, .. }));
+
+        let mut other = Modal::ActiveScanGames;
+        other.set_page(5);
+        assert_eq!(other, Modal::ActiveScanGames);
+    }
+}

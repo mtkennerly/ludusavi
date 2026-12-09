@@ -377,7 +377,7 @@ impl DuplicateDetector {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use velcro::hash_map;
+    use velcro::{hash_map, hash_set};
 
     use super::*;
     use crate::{scan::ScannedRegistry, testing::s};
@@ -618,5 +618,362 @@ mod tests {
             Duplication::Resolved,
             detector.is_file_duplicated(&StrictPath::from("file1"), &ScannedFile::default())
         );
+    }
+
+    #[test]
+    fn can_remove_game_and_refresh_duplicates() {
+        let mut detector = DuplicateDetector::default();
+
+        let shared_file = StrictPath::from("shared.sav");
+        let unique1 = StrictPath::from("unique1.sav");
+        let unique2 = StrictPath::from("unique2.sav");
+        let shared_reg = RegistryItem::from("HKEY_CURRENT_USER/Software/Shared");
+
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game1"),
+                found_files: hash_map! {
+                    shared_file.clone(): ScannedFile::new(1, "h1").change_new(),
+                    unique1.clone(): ScannedFile::new(1, "h2").change_new(),
+                },
+                found_registry_keys: hash_map! {
+                    shared_reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("shared_val")
+                        .with_value_new("only1"),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game2"),
+                found_files: hash_map! {
+                    shared_file.clone(): ScannedFile::new(1, "h1").change_new(),
+                    unique2.clone(): ScannedFile::new(1, "h3").change_new(),
+                },
+                found_registry_keys: hash_map! {
+                    shared_reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("shared_val")
+                        .with_value_new("only2"),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+
+        assert_eq!(Duplication::Duplicate, detector.overall());
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("game1"));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("game2"));
+
+        let stale = detector.remove_game("game1");
+        assert_eq!(hash_set![s("game2")], stale);
+        assert_eq!(Duplication::Unique, detector.is_game_duplicated("game1"));
+        assert_eq!(Duplication::Unique, detector.is_game_duplicated("game2"));
+        assert_eq!(Duplication::Unique, detector.overall());
+        assert_eq!(
+            Duplication::Unique,
+            detector.is_file_duplicated(&shared_file, &ScannedFile::default())
+        );
+        assert_eq!(Duplication::Unique, detector.is_registry_duplicated(&shared_reg));
+        assert_eq!(
+            Duplication::Unique,
+            detector.is_registry_value_duplicated(&shared_reg, "shared_val")
+        );
+        assert_eq!(hash_set![], detector.duplicate_games("game1"));
+        assert_eq!(hash_set![], detector.duplicate_games("game2"));
+        assert!(!detector.game_files.contains_key("game1"));
+        assert!(!detector.game_registry.contains_key("game1"));
+        assert!(!detector.game_registry_values.contains_key("game1"));
+
+        // Removing a non-existent game is a no-op.
+        assert_eq!(hash_set![], detector.remove_game("nonexistent"));
+
+        // Re-add game1 and remove with refresh=false to verify cached counts are deferred.
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game1"),
+                found_files: hash_map! {
+                    shared_file.clone(): ScannedFile::new(1, "h1").change_new(),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("game2"));
+
+        let stale = detector.remove_game_and_refresh("game1", false);
+        assert_eq!(hash_set![s("game2")], stale);
+        assert_eq!(Duplication::Unique, detector.is_game_duplicated("game1"));
+        assert_eq!(
+            Duplication::Unique,
+            detector.is_file_duplicated(&shared_file, &ScannedFile::default())
+        );
+        // Without refresh, game2's cached count was not recomputed yet.
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("game2"));
+    }
+
+    #[test]
+    fn re_adding_game_with_changed_files_updates_partners() {
+        let mut detector = DuplicateDetector::default();
+
+        let shared_a = StrictPath::from("shared_a.sav");
+        let shared_b = StrictPath::from("shared_b.sav");
+        let unique_c = StrictPath::from("unique_c.sav");
+
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game1"),
+                found_files: hash_map! {
+                    shared_a.clone(): ScannedFile::new(1, "a").change_new(),
+                    shared_b.clone(): ScannedFile::new(1, "b").change_new(),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game2"),
+                found_files: hash_map! {
+                    shared_a.clone(): ScannedFile::new(1, "a").change_new(),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game3"),
+                found_files: hash_map! {
+                    shared_b.clone(): ScannedFile::new(1, "b").change_new(),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+
+        assert_eq!(hash_set![s("game2"), s("game3")], detector.duplicate_games("game1"));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("game3"));
+
+        // Re-add game1 without shared_b and with a new unique_c.
+        let stale = detector.add_game(
+            &ScanInfo {
+                game_name: s("game1"),
+                found_files: hash_map! {
+                    shared_a.clone(): ScannedFile::new(1, "a").change_new(),
+                    unique_c.clone(): ScannedFile::new(1, "c").change_new(),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+
+        assert_eq!(hash_set![s("game2"), s("game3")], stale);
+        assert_eq!(hash_set![s("game2")], detector.duplicate_games("game1"));
+        assert_eq!(hash_set![], detector.duplicate_games("game3"));
+        assert_eq!(Duplication::Unique, detector.is_game_duplicated("game3"));
+        assert_eq!(
+            Duplication::Unique,
+            detector.is_file_duplicated(&shared_b, &ScannedFile::default())
+        );
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("game1"));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("game2"));
+
+        // Disabling game1 on re-add resolves the remaining duplication with game2.
+        let stale = detector.add_game(
+            &ScanInfo {
+                game_name: s("game1"),
+                found_files: hash_map! {
+                    shared_a.clone(): ScannedFile::new(1, "a").change_new(),
+                    unique_c: ScannedFile::new(1, "c").change_new(),
+                },
+                ..Default::default()
+            },
+            false,
+        );
+
+        assert_eq!(hash_set![s("game2")], stale);
+        assert_eq!(Duplication::Resolved, detector.is_game_duplicated("game1"));
+        assert_eq!(Duplication::Resolved, detector.is_game_duplicated("game2"));
+        assert_eq!(Duplication::Resolved, detector.overall());
+    }
+
+    #[test]
+    fn can_detect_registry_value_duplication() {
+        let mut detector = DuplicateDetector::default();
+
+        let reg = RegistryItem::from("HKEY_CURRENT_USER/Software/Game");
+        let missing_reg = RegistryItem::from("HKEY_CURRENT_USER/Software/Missing");
+
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game1"),
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value("val_shared", ScanChange::New, false)
+                        .with_value("val_only1", ScanChange::New, false),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game2"),
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::Different)
+                        .with_value("val_shared", ScanChange::Different, false)
+                        .with_value("val_only2", ScanChange::New, false),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+
+        assert_eq!(
+            Duplication::Duplicate,
+            detector.is_registry_value_duplicated(&reg, "val_shared")
+        );
+        assert_eq!(
+            hash_map! {
+                s("game1"): DuplicateDetectorEntry { enabled: true, change: ScanChange::New },
+                s("game2"): DuplicateDetectorEntry { enabled: true, change: ScanChange::Different },
+            },
+            detector.registry_value(&reg, "val_shared")
+        );
+        assert_eq!(
+            Duplication::Unique,
+            detector.is_registry_value_duplicated(&reg, "val_only1")
+        );
+        assert_eq!(
+            Duplication::Unique,
+            detector.is_registry_value_duplicated(&reg, "val_only2")
+        );
+        assert_eq!(
+            Duplication::Unique,
+            detector.is_registry_value_duplicated(&missing_reg, "val_shared")
+        );
+        assert_eq!(hash_map! {}, detector.registry_value(&missing_reg, "val_shared"));
+        assert_eq!(
+            Some(&hash_map! {
+                reg.clone(): hash_set![s("val_shared"), s("val_only1")],
+            }),
+            detector.game_registry_values.get("game1")
+        );
+        assert_eq!(
+            Some(&hash_map! {
+                reg.clone(): hash_set![s("val_shared"), s("val_only2")],
+            }),
+            detector.game_registry_values.get("game2")
+        );
+        assert_eq!(hash_set![s("game2")], detector.duplicate_games("game1"));
+        assert_eq!(hash_set![s("game1")], detector.duplicate_games("game2"));
+
+        // Ignoring the shared registry key and value on game2 resolves duplication.
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game2"),
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .ignored()
+                        .change_as(ScanChange::Different)
+                        .with_value("val_shared", ScanChange::Different, true),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+
+        assert_eq!(
+            Duplication::Resolved,
+            detector.is_registry_value_duplicated(&reg, "val_shared")
+        );
+        assert_eq!(
+            hash_map! {
+                s("game1"): DuplicateDetectorEntry { enabled: true, change: ScanChange::New },
+                s("game2"): DuplicateDetectorEntry { enabled: false, change: ScanChange::Removed },
+            },
+            detector.registry_value(&reg, "val_shared")
+        );
+        assert_eq!(
+            Some(&hash_map! {
+                reg.clone(): hash_set![s("val_shared")],
+            }),
+            detector.game_registry_values.get("game2")
+        );
+        assert_eq!(Duplication::Resolved, detector.is_game_duplicated("game1"));
+        assert_eq!(Duplication::Resolved, detector.overall());
+    }
+
+    #[test]
+    fn overall_and_duplicate_games_reflect_duplication_state() {
+        let mut detector = DuplicateDetector::default();
+
+        assert_eq!(Duplication::Unique, detector.overall());
+        assert!(detector.overall().unique());
+        assert!(detector.overall().resolved());
+        assert_eq!(hash_set![], detector.duplicate_games("missing"));
+
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g1"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_new() },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g2"),
+                found_files: hash_map! { "f2".into(): ScannedFile::new(1, "h2").change_new() },
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(Duplication::Unique, detector.overall());
+        assert_eq!(hash_set![], detector.duplicate_games("g1"));
+
+        // Introduce a resolved conflict between g1 and g2 (g2 disabled).
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g2"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_new() },
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(Duplication::Resolved, detector.overall());
+        assert!(!detector.overall().unique());
+        assert!(detector.overall().resolved());
+        assert_eq!(hash_set![s("g2")], detector.duplicate_games("g1"));
+        assert_eq!(hash_set![s("g1")], detector.duplicate_games("g2"));
+
+        // Introduce an unresolved conflict between g3 and g4; overall becomes Duplicate.
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g3"),
+                found_files: hash_map! { "f3".into(): ScannedFile::new(1, "h3").change_new() },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g4"),
+                found_files: hash_map! { "f3".into(): ScannedFile::new(1, "h3").change_new() },
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(Duplication::Duplicate, detector.overall());
+        assert!(!detector.overall().unique());
+        assert!(!detector.overall().resolved());
+        assert_eq!(hash_set![s("g4")], detector.duplicate_games("g3"));
+        assert_eq!(hash_set![s("g3")], detector.duplicate_games("g4"));
     }
 }

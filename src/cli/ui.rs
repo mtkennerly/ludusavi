@@ -141,6 +141,16 @@ pub fn confirm(games: &[String], gui: bool, force: bool, preview: bool, msg: &st
     }
 }
 
+fn parse_response(raw: &str) -> Option<SyncDirection> {
+    if raw == TRANSLATOR.download_button() {
+        Some(SyncDirection::Download)
+    } else if raw == TRANSLATOR.upload_button() {
+        Some(SyncDirection::Upload)
+    } else {
+        None
+    }
+}
+
 pub fn ask_cloud_conflict(
     games: &[String],
     gui: bool,
@@ -159,16 +169,6 @@ pub fn ask_cloud_conflict(
 
     if force || preview {
         return Ok(None);
-    }
-
-    fn parse_response(raw: &str) -> Option<SyncDirection> {
-        if raw == TRANSLATOR.download_button() {
-            Some(SyncDirection::Download)
-        } else if raw == TRANSLATOR.upload_button() {
-            Some(SyncDirection::Upload)
-        } else {
-            None
-        }
     }
 
     if gui {
@@ -211,5 +211,79 @@ pub fn ask_cloud_conflict(
                 Err(Error::CliUnableToRequestConfirmation)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn get_separator_matches_gui_mode() {
+        assert_eq!("\n\n", get_separator(true));
+        assert_eq!("\n", get_separator(false));
+    }
+
+    #[test]
+    fn title_formats_for_zero_one_and_multiple_games() {
+        assert_eq!(TRANSLATOR.app_name(), title(&[]));
+        assert_eq!(
+            format!("{} - Game A", TRANSLATOR.app_name()),
+            title(&["Game A".to_string()]),
+        );
+        assert_eq!(
+            format!("{} - {}: 2", TRANSLATOR.app_name(), TRANSLATOR.total_games()),
+            title(&["Game A".to_string(), "Game B".to_string()]),
+        );
+        assert_eq!(
+            format!("{} - {}: 3", TRANSLATOR.app_name(), TRANSLATOR.total_games()),
+            title(&["Game A".to_string(), "Game B".to_string(), "Game C".to_string()]),
+        );
+    }
+
+    #[test]
+    fn confirm_short_circuits_when_force_or_preview() {
+        assert_eq!(Ok(true), confirm(&[], false, true, false, "Proceed?"));
+        assert_eq!(Ok(true), confirm(&[], true, true, false, "Proceed?"));
+        assert_eq!(Ok(true), confirm(&[], false, false, true, "Proceed?"));
+        assert_eq!(Ok(true), confirm(&[], true, false, true, "Proceed?"));
+        assert_eq!(Ok(true), confirm(&[], true, true, true, "Proceed?"));
+        assert_eq!(
+            Ok(true),
+            confirm_with_question(&[], false, true, false, "Notice", "Proceed?"),
+        );
+    }
+
+    #[test]
+    fn ask_cloud_conflict_short_circuits_when_force_or_preview() {
+        assert_eq!(Ok(None), ask_cloud_conflict(&[], false, true, false));
+        assert_eq!(Ok(None), ask_cloud_conflict(&[], true, true, false));
+        assert_eq!(Ok(None), ask_cloud_conflict(&[], false, false, true));
+        assert_eq!(Ok(None), ask_cloud_conflict(&[], true, false, true));
+        assert_eq!(Ok(None), ask_cloud_conflict(&[], true, true, true));
+    }
+
+    #[test]
+    fn alert_non_interactive_paths_succeed_when_forced() {
+        assert_eq!(Ok(()), alert(&[], false, true, "Test alert"));
+        assert_eq!(Ok(()), alert_with_raw_error(&[], false, true, "Failed", "raw details"));
+        assert_eq!(
+            Ok(()),
+            alert_with_error(&[], false, true, "Failed", &Error::CloudConflict),
+        );
+    }
+
+    #[test]
+    fn parse_response_recognizes_localized_buttons_and_ignores_unknown() {
+        assert_eq!(
+            Some(SyncDirection::Download),
+            parse_response(&TRANSLATOR.download_button())
+        );
+        assert_eq!(Some(SyncDirection::Upload), parse_response(&TRANSLATOR.upload_button()));
+        assert_eq!(None, parse_response(&TRANSLATOR.ignore_button()));
+        assert_eq!(None, parse_response("Something else"));
+        assert_eq!(None, parse_response(""));
     }
 }

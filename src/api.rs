@@ -639,3 +639,543 @@ fn evaluate_games(
 
     Ok(valid.into_iter().collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use velcro::{btree_map, btree_set};
+
+    use super::*;
+    use crate::{
+        report::ApiGame,
+        resource::{
+            config::Retention,
+            manifest::{CloudMetadata, Game, GameFileEntry, SteamMetadata},
+        },
+        scan::ScanChange,
+        testing::s,
+    };
+
+    fn write_file(path: &StrictPath, content: &[u8]) {
+        path.create_parent_dir().unwrap();
+        std::fs::write(path.as_std_path_buf().unwrap(), content).unwrap();
+    }
+
+    fn read_file(path: &StrictPath) -> Vec<u8> {
+        std::fs::read(path.as_std_path_buf().unwrap()).unwrap()
+    }
+
+    fn make_manifest(entries: Vec<(&str, Game)>) -> Manifest {
+        Manifest(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    fn game_with_file(file: &StrictPath) -> Game {
+        Game {
+            files: btree_map! {
+                file.render(): GameFileEntry::default(),
+            },
+            ..Default::default()
+        }
+    }
+
+    fn make_config(backup_dir: StrictPath) -> Config {
+        let mut config = Config::default();
+        config.backup.path = backup_dir.clone();
+        config.restore.path = backup_dir;
+        config.roots.clear();
+        config
+    }
+
+    #[test]
+    fn evaluate_games_handles_defaults_aliases_dedup_and_unrecognized() {
+        let manifest = make_manifest(vec![
+            ("Alpha", Game::default()),
+            ("Beta", Game::default()),
+            (
+                "Alpha Alias",
+                Game {
+                    alias: Some(s("Alpha")),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let config = Config::default();
+        let finder = TitleFinder::new(&config, &manifest, BTreeSet::new());
+
+        assert_eq!(
+            Ok(vec![s("Alpha"), s("Beta")]),
+            evaluate_games(btree_set! { s("Beta"), s("Alpha") }, vec![], &finder),
+        );
+
+        assert_eq!(
+            Ok(vec![s("Alpha"), s("Beta")]),
+            evaluate_games(BTreeSet::new(), vec![s("Alpha Alias"), s("Alpha"), s("Beta")], &finder,),
+        );
+
+        assert_eq!(
+            Err(Error::CliUnrecognizedGames {
+                games: vec![s("Missing A"), s("Missing Z")],
+            }),
+            evaluate_games(
+                BTreeSet::new(),
+                vec![s("Missing Z"), s("Alpha"), s("Missing A")],
+                &finder,
+            ),
+        );
+    }
+
+    #[test]
+    fn back_up_preview_and_final_refresh_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let save = root.joined("saves/game1/save.txt");
+        let backup_dir = root.joined("backups");
+        write_file(&save, b"hello");
+
+        let manifest = make_manifest(vec![("Game 1", game_with_file(&save))]);
+        let mut api = Ludusavi::new(make_config(backup_dir.clone()), manifest);
+
+        // Preview does not create backup dir or write any backup.
+        let preview = api
+            .back_up(parameters::BackUp {
+                finality: Finality::Preview,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!backup_dir.exists());
+        match preview.games.get("Game 1") {
+            Some(ApiGame::Operative {
+                decision,
+                change,
+                files,
+                ..
+            }) => {
+                assert_eq!(&OperationStepDecision::Processed, decision);
+                assert_eq!(&ScanChange::New, change);
+                assert_eq!(1, files.len());
+            }
+            other => panic!("expected operative game output, got {other:?}"),
+        }
+        let listed_before = api.list_backups(parameters::ListBackups::default()).unwrap();
+        assert!(listed_before.games.is_empty());
+
+        // Final writes backup and calls refresh() so list_backups sees it immediately.
+        let final_out = api
+            .back_up(parameters::BackUp {
+                finality: Finality::Final,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(backup_dir.is_dir());
+        assert!(final_out.games.contains_key("Game 1"));
+
+        let listed_after = api.list_backups(parameters::ListBackups::default()).unwrap();
+        assert!(listed_after.games.contains_key("Game 1"));
+
+        // Unrecognized game returns error.
+        let err = api
+            .back_up(parameters::BackUp {
+                games: vec![s("No Such Game")],
+                finality: Finality::Preview,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(
+            Error::CliUnrecognizedGames {
+                games: vec![s("No Such Game")],
+            },
+            err,
+        );
+    }
+
+    #[test]
+    fn back_up_respects_disabled_games_filter_and_skip_downgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let save_disabled = root.joined("saves/disabled/save.txt");
+        let save_cloud = root.joined("saves/cloud/save.txt");
+        let backup_dir = root.joined("backups");
+        write_file(&save_disabled, b"v1");
+        write_file(&save_cloud, b"cloud-v1");
+
+        let mut cloud_game = game_with_file(&save_cloud);
+        cloud_game.cloud = CloudMetadata {
+            epic: false,
+            gog: false,
+            origin: false,
+            steam: true,
+            uplay: false,
+        };
+
+        let manifest = make_manifest(vec![
+            ("Disabled Game", game_with_file(&save_disabled)),
+            ("Cloud Game", cloud_game),
+        ]);
+        let mut config = make_config(backup_dir.clone());
+        config.disable_game_for_backup("Disabled Game");
+        config.backup.filter.cloud.exclude = true;
+        config.backup.filter.cloud.steam = true;
+
+        let mut api = Ludusavi::new(config, manifest);
+
+        // With no games specified and include_disabled = false:
+        // - Disabled Game is reported as Ignored and not backed up
+        // - Cloud Game is excluded by filter
+        let out = api
+            .back_up(parameters::BackUp {
+                finality: Finality::Final,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!out.games.contains_key("Cloud Game"));
+        match out.games.get("Disabled Game") {
+            Some(ApiGame::Operative { decision, .. }) => {
+                assert_eq!(&OperationStepDecision::Ignored, decision);
+            }
+            other => panic!("expected ignored Disabled Game, got {other:?}"),
+        }
+        assert!(
+            api.list_backups(parameters::ListBackups::default())
+                .unwrap()
+                .games
+                .is_empty()
+        );
+
+        // Explicitly naming a cloud-filtered game overrides the filter.
+        let cloud_out = api
+            .back_up(parameters::BackUp {
+                games: vec![s("Cloud Game")],
+                finality: Finality::Final,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(cloud_out.games.contains_key("Cloud Game"));
+
+        // include_disabled = true backs up Disabled Game.
+        let enabled_out = api
+            .back_up(parameters::BackUp {
+                finality: Finality::Final,
+                include_disabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        match enabled_out.games.get("Disabled Game") {
+            Some(ApiGame::Operative { decision, .. }) => {
+                assert_eq!(&OperationStepDecision::Processed, decision);
+            }
+            other => panic!("expected processed Disabled Game, got {other:?}"),
+        }
+
+        // skip_downgrade skips backup when live file mtime is older than the previous backup.
+        write_file(&save_disabled, b"older-v2");
+        let old_mtime: std::time::SystemTime = (chrono::Utc::now() - chrono::Duration::hours(2)).into();
+        save_disabled.set_mtime(old_mtime).unwrap();
+
+        api.back_up(parameters::BackUp {
+            games: vec![s("Disabled Game")],
+            finality: Finality::Final,
+            skip_downgrade: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Restore to verify the backup still has v1 (older-v2 was skipped).
+        write_file(&save_disabled, b"corrupted");
+        api.restore(parameters::Restore {
+            games: vec![s("Disabled Game")],
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(b"v1", read_file(&save_disabled).as_slice());
+
+        // Without skip_downgrade, the older-mtime edit IS backed up.
+        write_file(&save_disabled, b"older-v2");
+        save_disabled.set_mtime(old_mtime).unwrap();
+        api.back_up(parameters::BackUp {
+            games: vec![s("Disabled Game")],
+            finality: Finality::Final,
+            skip_downgrade: false,
+            ..Default::default()
+        })
+        .unwrap();
+        write_file(&save_disabled, b"corrupted");
+        api.restore(parameters::Restore {
+            games: vec![s("Disabled Game")],
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(b"older-v2", read_file(&save_disabled).as_slice());
+    }
+
+    #[test]
+    fn restore_handles_validation_preview_disabled_skip_downgrade_and_named_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let save = root.joined("saves/game1/save.txt");
+        let backup_dir = root.joined("backups");
+        write_file(&save, b"v1");
+
+        let manifest = make_manifest(vec![("Game 1", game_with_file(&save)), ("Game 2", Game::default())]);
+        let mut config = make_config(backup_dir);
+        config.backup.retention = Retention {
+            full: 1,
+            differential: 1,
+            force_new_full: false,
+        };
+        let mut api = Ludusavi::new(config, manifest);
+
+        // Named backup requires exactly 1 game (rejects 0 and 2+).
+        assert_eq!(
+            Err(Error::CliBackupIdWithMultipleGames),
+            api.restore(parameters::Restore {
+                games: vec![],
+                backup: Some(s("b1")),
+                ..Default::default()
+            })
+            .map(|_| ()),
+        );
+        assert_eq!(
+            Err(Error::CliBackupIdWithMultipleGames),
+            api.restore(parameters::Restore {
+                games: vec![s("Game 1"), s("Game 2")],
+                backup: Some(s("b1")),
+                ..Default::default()
+            })
+            .map(|_| ()),
+        );
+
+        // Create two distinct backups (full v1, then differential v2).
+        api.back_up(parameters::BackUp {
+            games: vec![s("Game 1")],
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+        write_file(&save, b"v2");
+        api.back_up(parameters::BackUp {
+            games: vec![s("Game 1")],
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let listed = api.list_backups(parameters::ListBackups::default()).unwrap();
+        let backups = match listed.games.get("Game 1") {
+            Some(ApiGame::Stored { backups, .. }) => backups,
+            other => panic!("expected stored backups, got {other:?}"),
+        };
+        assert_eq!(2, backups.len());
+        let first_backup_id = backups[0].name.clone();
+
+        // Invalid named backup ID fails with CliInvalidBackupId.
+        assert_eq!(
+            Err(Error::CliInvalidBackupId),
+            api.restore(parameters::Restore {
+                games: vec![s("Game 1")],
+                backup: Some(s("does-not-exist")),
+                finality: Finality::Final,
+                ..Default::default()
+            })
+            .map(|_| ()),
+        );
+
+        // Preview leaves live file untouched.
+        write_file(&save, b"live-change");
+        api.restore(parameters::Restore {
+            games: vec![s("Game 1")],
+            finality: Finality::Preview,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(b"live-change", read_file(&save).as_slice());
+
+        // Disabled game is skipped when games=[] and include_disabled=false.
+        api.config.disable_game_for_restore("Game 1");
+        let disabled_out = api
+            .restore(parameters::Restore {
+                finality: Finality::Final,
+                include_disabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+        match disabled_out.games.get("Game 1") {
+            Some(ApiGame::Operative { decision, .. }) => {
+                assert_eq!(&OperationStepDecision::Ignored, decision);
+            }
+            other => panic!("expected ignored Game 1, got {other:?}"),
+        }
+        assert_eq!(b"live-change", read_file(&save).as_slice());
+
+        // skip_downgrade skips restore when live file mtime is newer than backup.
+        let future_mtime: std::time::SystemTime = (chrono::Utc::now() + chrono::Duration::hours(2)).into();
+        save.set_mtime(future_mtime).unwrap();
+        api.restore(parameters::Restore {
+            finality: Finality::Final,
+            include_disabled: true,
+            skip_downgrade: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(b"live-change", read_file(&save).as_slice());
+
+        // Restoring the specific older named backup ID restores v1.
+        api.restore(parameters::Restore {
+            games: vec![s("Game 1")],
+            backup: Some(first_backup_id),
+            finality: Finality::Final,
+            skip_downgrade: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(b"v1", read_file(&save).as_slice());
+    }
+
+    #[test]
+    fn list_backups_edit_backup_and_find_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let save = root.joined("saves/game1/save.txt");
+        let backup_dir = root.joined("backups");
+        write_file(&save, b"v1");
+
+        let manifest = make_manifest(vec![
+            (
+                "Game 1",
+                Game {
+                    files: btree_map! {
+                        save.render(): GameFileEntry::default(),
+                    },
+                    steam: SteamMetadata { id: Some(4242) },
+                    ..Default::default()
+                },
+            ),
+            (
+                "Game 1 Alias",
+                Game {
+                    alias: Some(s("Game 1")),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let mut config = make_config(backup_dir);
+        config.backup.retention = Retention {
+            full: 1,
+            differential: 1,
+            force_new_full: false,
+        };
+        let mut api = Ludusavi::new(config, manifest);
+
+        // Errors before any backups exist:
+        assert_eq!(
+            Err(Error::GameIsUnrecognized),
+            api.edit_backup(parameters::EditBackup {
+                game: s("Unknown"),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            Err(Error::NoSaveDataFound),
+            api.edit_backup(parameters::EditBackup {
+                game: s("Game 1"),
+                backup: None,
+                locked: Some(true),
+                comment: None,
+            }),
+        );
+        assert_eq!(
+            Err(Error::CliInvalidBackupId),
+            api.edit_backup(parameters::EditBackup {
+                game: s("Game 1"),
+                backup: Some(s("nope")),
+                locked: Some(true),
+                comment: None,
+            }),
+        );
+
+        // Create two backups (full + differential) and edit both latest and named.
+        api.back_up(parameters::BackUp {
+            games: vec![s("Game 1")],
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+        write_file(&save, b"v2");
+        api.back_up(parameters::BackUp {
+            games: vec![s("Game 1")],
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let listed = api
+            .list_backups(parameters::ListBackups {
+                games: vec![s("Game 1 Alias")],
+            })
+            .unwrap();
+        assert!(listed.overall.is_none());
+        let first_id = match listed.games.get("Game 1") {
+            Some(ApiGame::Stored { backups, .. }) => backups[0].name.clone(),
+            other => panic!("expected stored backups, got {other:?}"),
+        };
+
+        api.edit_backup(parameters::EditBackup {
+            game: s("Game 1 Alias"),
+            backup: None,
+            locked: Some(true),
+            comment: Some(s("latest note")),
+        })
+        .unwrap();
+        api.edit_backup(parameters::EditBackup {
+            game: s("Game 1"),
+            backup: Some(first_id),
+            locked: Some(true),
+            comment: Some(s("first note")),
+        })
+        .unwrap();
+        // Clear comment on latest with empty string.
+        api.edit_backup(parameters::EditBackup {
+            game: s("Game 1"),
+            backup: None,
+            locked: None,
+            comment: Some(s("")),
+        })
+        .unwrap();
+
+        let listed_after = api.list_backups(parameters::ListBackups::default()).unwrap();
+        match listed_after.games.get("Game 1") {
+            Some(ApiGame::Stored { backups, .. }) => {
+                assert_eq!(2, backups.len());
+                assert!(backups[0].locked);
+                assert_eq!(Some(s("first note")), backups[0].comment);
+                assert!(backups[1].locked);
+                assert_eq!(None, backups[1].comment);
+            }
+            other => panic!("expected stored backups, got {other:?}"),
+        }
+
+        // Unrecognized game in list_backups returns error.
+        assert_eq!(
+            Err(Error::CliUnrecognizedGames {
+                games: vec![s("Missing")],
+            }),
+            api.list_backups(parameters::ListBackups {
+                games: vec![s("Missing")],
+            })
+            .map(|_| ()),
+        );
+
+        // find_title delegates to TitleFinder (Steam ID + alias).
+        let by_steam = api.find_title(TitleQuery {
+            steam_id: Some(4242),
+            ..Default::default()
+        });
+        assert_eq!(vec![s("Game 1")], by_steam.keys().cloned().collect::<Vec<_>>());
+        let by_alias = api.find_title(TitleQuery {
+            names: vec![s("Game 1 Alias")],
+            ..Default::default()
+        });
+        assert_eq!(vec![s("Game 1")], by_alias.keys().cloned().collect::<Vec<_>>());
+    }
+}

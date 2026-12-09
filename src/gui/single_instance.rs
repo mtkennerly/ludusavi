@@ -492,4 +492,96 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert!(matches!(acquire_for(&dir, &Activation::default()), Acquire::Primary(_)));
     }
+
+    #[test]
+    fn encode_and_decode_activation_handles_valid_partial_and_invalid_inputs() {
+        let full = Activation {
+            custom_game: Some("My Game".to_string()),
+            show_window: false,
+        };
+        let encoded = encode_activation(&full).expect("activation should encode");
+        assert!(encoded.ends_with(b"\n"));
+        assert_eq!(decode_activation(&encoded), Some(full));
+
+        let default_encoded = encode_activation(&Activation::default()).unwrap();
+        assert_eq!(decode_activation(&default_encoded), Some(Activation::default()));
+
+        // Only the first line is parsed, with surrounding whitespace trimmed.
+        let multiline = b"  {\"custom_game\":\"First\",\"show_window\":true}  \n{\"show_window\":false}\n";
+        assert_eq!(
+            decode_activation(multiline),
+            Some(Activation {
+                custom_game: Some("First".to_string()),
+                show_window: true,
+            })
+        );
+
+        // Partial JSON relies on #[serde(default)] (show_window defaults to true, custom_game to None).
+        assert_eq!(
+            decode_activation(b"{}"),
+            Some(Activation {
+                custom_game: None,
+                show_window: true,
+            })
+        );
+        assert_eq!(
+            decode_activation(br#"{"custom_game":"Partial"}"#),
+            Some(Activation {
+                custom_game: Some("Partial".to_string()),
+                show_window: true,
+            })
+        );
+        assert_eq!(
+            decode_activation(br#"{"show_window":false}"#),
+            Some(Activation {
+                custom_game: None,
+                show_window: false,
+            })
+        );
+
+        // Empty, whitespace-only, malformed JSON, and invalid UTF-8 all return None.
+        assert_eq!(decode_activation(b""), None);
+        assert_eq!(decode_activation(b"   \n"), None);
+        assert_eq!(decode_activation(b"{not-json"), None);
+        assert_eq!(decode_activation(&[0xff, 0xfe]), None);
+    }
+
+    #[test]
+    fn instance_id_is_16_char_hex_and_respects_os_case_sensitivity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = StrictPath::from(tmp.path().join("ProfileA"));
+        let dir_b = StrictPath::from(tmp.path().join("ProfileB"));
+        let dir_a_lower = StrictPath::from(tmp.path().join("profilea"));
+
+        let id_a = instance_id(&dir_a);
+        let id_b = instance_id(&dir_b);
+        let id_a_lower = instance_id(&dir_a_lower);
+
+        assert_eq!(id_a.len(), 16);
+        assert!(id_a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(id_a, instance_id(&dir_a));
+        assert_ne!(id_a, id_b);
+
+        if Os::HOST.is_case_sensitive() {
+            assert_ne!(id_a, id_a_lower);
+        } else {
+            assert_eq!(id_a, id_a_lower);
+        }
+    }
+
+    #[test]
+    fn instance_take_receiver_returns_once_and_none_when_disabled() {
+        let mut disabled = Instance::disabled();
+        assert!(disabled.take_receiver().is_none());
+
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut instance = Instance {
+            receiver: Some(rx),
+            shutdown: None,
+            #[cfg(unix)]
+            socket_path: None,
+        };
+        assert!(instance.take_receiver().is_some());
+        assert!(instance.take_receiver().is_none());
+    }
 }

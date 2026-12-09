@@ -861,3 +861,60 @@ pub fn other<'a>(
 
     template(content)
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+    use crate::resource::config::CustomGame;
+
+    #[test]
+    fn custom_games_visible_games_and_all_visible_selected() {
+        let mut config = Config {
+            custom_games: vec![
+                CustomGame {
+                    name: "Alpha Quest".to_string(),
+                    ignore: false,
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: "Beta World".to_string(),
+                    ignore: true,
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: "Alpha Sequel".to_string(),
+                    ignore: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut screen = CustomGames::default();
+
+        // Filter disabled: all games visible; one is ignored so not all selected.
+        assert_eq!(screen.visible_games(&config), vec![0, 1, 2]);
+        assert!(!screen.all_visible_game_selected(&config));
+
+        // Filter enabled with empty query still shows all games.
+        screen.filter.enabled = true;
+        assert_eq!(screen.visible_games(&config), vec![0, 1, 2]);
+        assert!(!screen.all_visible_game_selected(&config));
+
+        // Filtering to "alpha" hides the ignored "Beta World" entry, so all visible are selected.
+        screen.filter.name = "alpha".to_string();
+        assert_eq!(screen.visible_games(&config), vec![0, 2]);
+        assert!(screen.all_visible_game_selected(&config));
+
+        // Ignoring one of the visible games flips all_visible_game_selected to false.
+        config.custom_games[2].ignore = true;
+        assert!(!screen.all_visible_game_selected(&config));
+
+        // Filter matching no games yields empty vec and vacuous true for all_visible_game_selected.
+        screen.filter.name = "zzzzzz".to_string();
+        assert!(screen.visible_games(&config).is_empty());
+        assert!(screen.all_visible_game_selected(&config));
+    }
+}

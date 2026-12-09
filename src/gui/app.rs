@@ -3716,6 +3716,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+
     use super::*;
     use crate::{
         gui::game_list::GameListEntry,
@@ -4106,5 +4108,1143 @@ mod tests {
         assert!(!app.config.runtime.close_to_tray);
         assert!(app.tray.is_none());
         assert!(app.pending_save.contains_key(&SaveKind::Config));
+    }
+
+    #[test]
+    fn modal_stack_handles_replacement_stacking_and_closing() {
+        use std::sync::atomic::Ordering;
+
+        use iced::futures::{FutureExt, StreamExt, channel::mpsc};
+
+        let mut app = App::default();
+        app.scroll_offsets
+            .insert(ScrollSubject::Modal, scrollable::AbsoluteOffset { x: 0.0, y: 42.0 });
+
+        // Non-stackable modal of the same kind replaces the top modal and resets modal scroll.
+        let _ = app.show_modal(Modal::ConfirmBackup { games: None });
+        assert_eq!(app.modals, vec![Modal::ConfirmBackup { games: None }]);
+        let offset = app.scroll_offsets.get(&ScrollSubject::Modal).copied().unwrap();
+        assert_eq!((offset.x, offset.y), (0.0, 0.0));
+
+        let single = Some(GameSelection::single("Alpha".to_string()));
+        let _ = app.show_modal(Modal::ConfirmBackup { games: single.clone() });
+        assert_eq!(app.modals, vec![Modal::ConfirmBackup { games: single.clone() }]);
+
+        // A different non-stackable modal stacks on top without replacing.
+        let _ = app.show_modal(Modal::NoMissingRoots);
+        assert_eq!(
+            app.modals,
+            vec![Modal::ConfirmBackup { games: single.clone() }, Modal::NoMissingRoots],
+        );
+
+        // Stackable Error and Errors modals stack back-to-back instead of replacing.
+        let _ = app.show_modal(Modal::Error {
+            variant: Error::NoSaveDataFound,
+        });
+        let _ = app.show_modal(Modal::Error {
+            variant: Error::SomeEntriesFailed,
+        });
+        let _ = app.show_modal(Modal::Errors {
+            errors: vec![Error::NoSaveDataFound],
+        });
+        let _ = app.show_modal(Modal::Errors {
+            errors: vec![Error::CloudConflict],
+        });
+        assert_eq!(app.modals.len(), 6);
+
+        // `close_specific_modal` removes all matching modals regardless of stack position.
+        let _ = app.close_specific_modal(modal::Kind::Error);
+        assert_eq!(
+            app.modals,
+            vec![
+                Modal::ConfirmBackup { games: single.clone() },
+                Modal::NoMissingRoots,
+                Modal::Errors {
+                    errors: vec![Error::NoSaveDataFound],
+                },
+                Modal::Errors {
+                    errors: vec![Error::CloudConflict],
+                },
+            ],
+        );
+        let _ = app.close_specific_modal(modal::Kind::NoMissingRoots);
+        assert_eq!(app.modals.len(), 3);
+
+        // `close_modal` pops the top modal, resets scroll offset, and is a no-op when empty.
+        app.scroll_offsets
+            .insert(ScrollSubject::Modal, scrollable::AbsoluteOffset { x: 0.0, y: 15.0 });
+        let _ = app.update(Message::CloseModal);
+        assert_eq!(
+            app.modals,
+            vec![
+                Modal::ConfirmBackup { games: single },
+                Modal::Errors {
+                    errors: vec![Error::NoSaveDataFound],
+                },
+            ],
+        );
+        let offset = app.scroll_offsets.get(&ScrollSubject::Modal).copied().unwrap();
+        assert_eq!((offset.x, offset.y), (0.0, 0.0));
+        let _ = app.close_modal();
+        let _ = app.close_modal();
+        assert!(app.modals.is_empty());
+        let _ = app.close_modal();
+        assert!(app.modals.is_empty());
+
+        // Closing an idle cloud modal does not cancel operations.
+        let (sender, mut receiver) = mpsc::channel(4);
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Ready(sender)));
+        app.operation = Operation::new_cloud(SyncDirection::Upload, Finality::Preview);
+        let _ = app.show_modal(Modal::ConfirmCloudSync {
+            local: "/local".to_string(),
+            cloud: "remote".to_string(),
+            direction: SyncDirection::Upload,
+            changes: vec![],
+            page: 0,
+            state: CloudModalState::Previewed,
+        });
+        let _ = app.close_modal();
+        assert!(!app.operation_should_cancel.load(Ordering::Relaxed));
+        assert!(receiver.next().now_or_never().is_none());
+
+        // Closing an active cloud modal cancels the operation and notifies the monitor.
+        let _ = app.show_modal(Modal::ConfirmCloudSync {
+            local: "/local".to_string(),
+            cloud: "remote".to_string(),
+            direction: SyncDirection::Upload,
+            changes: vec![],
+            page: 0,
+            state: CloudModalState::Previewing,
+        });
+        let _ = app.close_modal();
+        assert!(app.modals.is_empty());
+        assert!(app.operation_should_cancel.load(Ordering::Relaxed));
+        assert!(matches!(app.operation, Operation::Cloud { cancelling: true, .. }));
+        assert!(matches!(
+            receiver.next().now_or_never(),
+            Some(Some(rclone_monitor::Input::Cancel)),
+        ));
+    }
+
+    #[test]
+    fn insert_placeholder_inserts_at_cursor_clamps_and_falls_back_to_end() {
+        let mut app = App::default();
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGame(EditAction::Add),
+        });
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFile(0, EditAction::Add),
+        });
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFile(0, EditAction::Change(0, "dir/save.dat".to_string())),
+        });
+        app.pending_save.clear();
+
+        let subject = UndoSubject::CustomGameFile(0, 0);
+
+        // Without an active cursor, falls back to appending at the end.
+        let _ = app.update(Message::InsertPlaceholder {
+            subject: subject.clone(),
+            placeholder: "/<game>".to_string(),
+        });
+        assert_eq!(app.config.custom_games[0].files[0], "dir/save.dat/<game>");
+        assert_eq!(
+            app.text_histories.custom_games[0].files[0].current(),
+            "dir/save.dat/<game>"
+        );
+        assert_eq!(app.active_text_input, Some((subject.clone(), 19)));
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+
+        // With a tracked cursor for the same subject, inserts at that position.
+        let _ = app.update(Message::TextInputCursorChanged {
+            subject: subject.clone(),
+            position: 4,
+        });
+        let _ = app.update(Message::InsertPlaceholder {
+            subject: subject.clone(),
+            placeholder: "<base>/".to_string(),
+        });
+        assert_eq!(app.config.custom_games[0].files[0], "dir/<base>/save.dat/<game>");
+        assert_eq!(
+            app.text_histories.custom_games[0].files[0].current(),
+            "dir/<base>/save.dat/<game>",
+        );
+        assert_eq!(app.active_text_input, Some((subject.clone(), 11)));
+
+        // Out-of-range cursor position is clamped to the end of the current value.
+        let _ = app.update(Message::TextInputCursorChanged {
+            subject: subject.clone(),
+            position: 999,
+        });
+        let _ = app.update(Message::InsertPlaceholder {
+            subject: subject.clone(),
+            placeholder: ".bak".to_string(),
+        });
+        assert_eq!(app.config.custom_games[0].files[0], "dir/<base>/save.dat/<game>.bak");
+        assert_eq!(app.active_text_input, Some((subject.clone(), 30)));
+
+        // Cursor tracked on a different subject does not affect insertion; falls back to end.
+        let _ = app.update(Message::TextInputCursorChanged {
+            subject: UndoSubject::BackupTarget,
+            position: 0,
+        });
+        let _ = app.update(Message::InsertPlaceholder {
+            subject: subject.clone(),
+            placeholder: "!".to_string(),
+        });
+        assert_eq!(app.config.custom_games[0].files[0], "dir/<base>/save.dat/<game>.bak!");
+        assert_eq!(app.active_text_input, Some((subject, 31)));
+
+        // Non-custom-game-file subjects and out-of-bounds indices are ignored.
+        app.pending_save.clear();
+        let _ = app.update(Message::InsertPlaceholder {
+            subject: UndoSubject::BackupTarget,
+            placeholder: "<root>".to_string(),
+        });
+        let _ = app.update(Message::InsertPlaceholder {
+            subject: UndoSubject::CustomGameFile(0, 5),
+            placeholder: "<root>".to_string(),
+        });
+        let _ = app.update(Message::InsertPlaceholder {
+            subject: UndoSubject::CustomGameFile(3, 0),
+            placeholder: "<root>".to_string(),
+        });
+        assert!(!app.pending_save.contains_key(&SaveKind::Config));
+        assert_eq!(app.config.custom_games[0].files[0], "dir/<base>/save.dat/<game>.bak!");
+    }
+
+    #[test]
+    fn config_events_keep_config_and_text_histories_aligned() {
+        use crate::resource::manifest::Store;
+
+        let mut app = App::default();
+
+        // Roots: Add, Change, RootStore, RootLutrisDatabase, Move, Remove.
+        for event in [
+            config::Event::Root(EditAction::Add),
+            config::Event::Root(EditAction::Add),
+            config::Event::Root(EditAction::Change(0, "/roots/a".to_string())),
+            config::Event::Root(EditAction::Change(1, "/roots/b".to_string())),
+            config::Event::RootStore(0, Store::Lutris),
+            config::Event::RootLutrisDatabase(0, "/lutris/pga.db".to_string()),
+        ] {
+            let _ = app.update(Message::Config { event });
+        }
+        assert!(app.watch.index_dirty);
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+        assert_eq!(app.config.roots.len(), 2);
+        assert_eq!(app.text_histories.roots.len(), 2);
+        assert_eq!(
+            app.config.roots[0].lutris_database().map(|p| p.raw()),
+            Some("/lutris/pga.db")
+        );
+        assert_eq!(app.text_histories.roots[0].lutris_database.current(), "/lutris/pga.db");
+
+        let _ = app.update(Message::Config {
+            event: config::Event::Root(EditAction::move_down(0)),
+        });
+        assert_eq!(app.config.roots[0].path().raw(), "/roots/b");
+        assert_eq!(app.text_histories.roots[0].path.current(), "/roots/b");
+        assert_eq!(app.config.roots[1].path().raw(), "/roots/a");
+        assert_eq!(app.text_histories.roots[1].path.current(), "/roots/a");
+        assert_eq!(
+            app.config.roots[1].lutris_database().map(|p| p.raw()),
+            Some("/lutris/pga.db")
+        );
+        assert_eq!(app.text_histories.roots[1].lutris_database.current(), "/lutris/pga.db");
+
+        let _ = app.update(Message::Config {
+            event: config::Event::RootLutrisDatabase(1, "".to_string()),
+        });
+        assert_eq!(app.config.roots[1].lutris_database(), None);
+        assert_eq!(app.text_histories.roots[1].lutris_database.current(), "");
+
+        let _ = app.update(Message::Config {
+            event: config::Event::Root(EditAction::Remove(0)),
+        });
+        assert_eq!(app.config.roots.len(), 1);
+        assert_eq!(app.text_histories.roots.len(), 1);
+        assert_eq!(app.config.roots[0].path().raw(), "/roots/a");
+        assert_eq!(app.text_histories.roots[0].path.current(), "/roots/a");
+
+        // Redirects: Add, Change (Source & Target), Move, Remove.
+        for event in [
+            config::Event::Redirect(EditAction::Add, None),
+            config::Event::Redirect(EditAction::Add, None),
+            config::Event::Redirect(
+                EditAction::Change(0, "/src0".to_string()),
+                Some(RedirectEditActionField::Source),
+            ),
+            config::Event::Redirect(
+                EditAction::Change(0, "/dst0".to_string()),
+                Some(RedirectEditActionField::Target),
+            ),
+            config::Event::Redirect(
+                EditAction::Change(1, "/src1".to_string()),
+                Some(RedirectEditActionField::Source),
+            ),
+            config::Event::Redirect(
+                EditAction::Change(1, "/dst1".to_string()),
+                Some(RedirectEditActionField::Target),
+            ),
+            config::Event::Redirect(EditAction::move_up(1), None),
+        ] {
+            let _ = app.update(Message::Config { event });
+        }
+        assert_eq!(app.config.redirects.len(), 2);
+        assert_eq!(app.text_histories.redirects.len(), 2);
+        assert_eq!(app.config.redirects[0].source.raw(), "/src1");
+        assert_eq!(app.config.redirects[0].target.raw(), "/dst1");
+        assert_eq!(app.text_histories.redirects[0].source.current(), "/src1");
+        assert_eq!(app.text_histories.redirects[0].target.current(), "/dst1");
+
+        let _ = app.update(Message::Config {
+            event: config::Event::Redirect(EditAction::Remove(0), None),
+        });
+        assert_eq!(app.config.redirects.len(), 1);
+        assert_eq!(app.text_histories.redirects.len(), 1);
+        assert_eq!(app.config.redirects[0].source.raw(), "/src0");
+        assert_eq!(app.config.redirects[0].target.raw(), "/dst0");
+        assert_eq!(app.text_histories.redirects[0].source.current(), "/src0");
+        assert_eq!(app.text_histories.redirects[0].target.current(), "/dst0");
+
+        // Custom games: Add, Change, nested files, Move, SortCustomGames, Remove.
+        for (i, (name, file)) in [("Zelda", "z.sav"), ("Alpha", "a.sav"), ("Middle", "m.sav")]
+            .into_iter()
+            .enumerate()
+        {
+            let _ = app.update(Message::Config {
+                event: config::Event::CustomGame(EditAction::Add),
+            });
+            let _ = app.update(Message::Config {
+                event: config::Event::CustomGame(EditAction::Change(i, name.to_string())),
+            });
+            let _ = app.update(Message::Config {
+                event: config::Event::CustomGameFile(i, EditAction::Add),
+            });
+            let _ = app.update(Message::Config {
+                event: config::Event::CustomGameFile(i, EditAction::Change(0, file.to_string())),
+            });
+        }
+
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGame(EditAction::move_down(0)),
+        });
+        fn names(app: &App) -> Vec<&str> {
+            app.config.custom_games.iter().map(|g| g.name.as_str()).collect()
+        }
+        let history_names = |app: &App| -> Vec<String> {
+            app.text_histories
+                .custom_games
+                .iter()
+                .map(|h| h.name.current())
+                .collect()
+        };
+        let history_files = |app: &App| -> Vec<String> {
+            app.text_histories
+                .custom_games
+                .iter()
+                .map(|h| h.files[0].current())
+                .collect()
+        };
+        assert_eq!(names(&app), vec!["Alpha", "Zelda", "Middle"]);
+        assert_eq!(history_names(&app), vec!["Alpha", "Zelda", "Middle"]);
+        assert_eq!(history_files(&app), vec!["a.sav", "z.sav", "m.sav"]);
+
+        let _ = app.update(Message::Config {
+            event: config::Event::SortCustomGames,
+        });
+        assert_eq!(names(&app), vec!["Alpha", "Middle", "Zelda"]);
+        assert_eq!(history_names(&app), vec!["Alpha", "Middle", "Zelda"]);
+        assert_eq!(history_files(&app), vec!["a.sav", "m.sav", "z.sav"]);
+
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGame(EditAction::Remove(1)),
+        });
+        assert_eq!(names(&app), vec!["Alpha", "Zelda"]);
+        assert_eq!(history_names(&app), vec!["Alpha", "Zelda"]);
+        assert_eq!(history_files(&app), vec!["a.sav", "z.sav"]);
+    }
+
+    #[test]
+    fn undo_redo_handles_lutris_database_modal_fields_and_custom_game_executable() {
+        use crate::{gui::undoable::Action, resource::manifest::Store};
+
+        let mut app = App::default();
+
+        // RootLutrisDatabase: undo to empty resets `database` to `None`; redo restores `Some(...)`.
+        for event in [
+            config::Event::Root(EditAction::Add),
+            config::Event::RootStore(0, Store::Lutris),
+            config::Event::RootLutrisDatabase(0, "/db/pga1.db".to_string()),
+            config::Event::RootLutrisDatabase(0, "/db/pga2.db".to_string()),
+        ] {
+            let _ = app.update(Message::Config { event });
+        }
+        app.pending_save.clear();
+
+        let _ = app.update(Message::UndoRedo(Action::Undo, UndoSubject::RootLutrisDatabase(0)));
+        assert_eq!(
+            app.config.roots[0].lutris_database().map(|p| p.raw()),
+            Some("/db/pga1.db")
+        );
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+
+        let _ = app.update(Message::UndoRedo(Action::Undo, UndoSubject::RootLutrisDatabase(0)));
+        assert_eq!(app.config.roots[0].lutris_database(), None);
+        assert_eq!(app.text_histories.roots[0].lutris_database.current(), "");
+
+        let _ = app.update(Message::UndoRedo(Action::Redo, UndoSubject::RootLutrisDatabase(0)));
+        assert_eq!(
+            app.config.roots[0].lutris_database().map(|p| p.raw()),
+            Some("/db/pga1.db")
+        );
+
+        // ModalField: undo/redo updates modal histories without scheduling a config save.
+        app.pending_save.clear();
+        for field in [
+            ModalField::Url("https://one.example".to_string()),
+            ModalField::Url("https://two.example".to_string()),
+            ModalField::Host("host-1".to_string()),
+            ModalField::Host("host-2".to_string()),
+            ModalField::Port("21".to_string()),
+            ModalField::Port("2121".to_string()),
+            ModalField::Username("user-1".to_string()),
+            ModalField::Username("user-2".to_string()),
+            ModalField::Password("pass-1".to_string()),
+            ModalField::Password("pass-2".to_string()),
+        ] {
+            let _ = app.update(Message::EditedModalField(field));
+        }
+        for kind in [
+            ModalInputKind::Url,
+            ModalInputKind::Host,
+            ModalInputKind::Port,
+            ModalInputKind::Username,
+            ModalInputKind::Password,
+        ] {
+            let _ = app.update(Message::UndoRedo(Action::Undo, UndoSubject::ModalField(kind)));
+        }
+        assert_eq!(app.text_histories.modal.url.current(), "https://one.example");
+        assert_eq!(app.text_histories.modal.host.current(), "host-1");
+        assert_eq!(app.text_histories.modal.port.current(), "21");
+        assert_eq!(app.text_histories.modal.username.current(), "user-1");
+        assert_eq!(app.text_histories.modal.password.current(), "pass-1");
+        assert!(!app.pending_save.contains_key(&SaveKind::Config));
+
+        for kind in [
+            ModalInputKind::Url,
+            ModalInputKind::Host,
+            ModalInputKind::Port,
+            ModalInputKind::Username,
+            ModalInputKind::Password,
+        ] {
+            let _ = app.update(Message::UndoRedo(Action::Redo, UndoSubject::ModalField(kind)));
+        }
+        assert_eq!(app.text_histories.modal.url.current(), "https://two.example");
+        assert_eq!(app.text_histories.modal.host.current(), "host-2");
+        assert_eq!(app.text_histories.modal.port.current(), "2121");
+        assert_eq!(app.text_histories.modal.username.current(), "user-2");
+        assert_eq!(app.text_histories.modal.password.current(), "pass-2");
+        assert!(!app.pending_save.contains_key(&SaveKind::Config));
+
+        // CustomGameExecutable: undo/redo updates config + history and invalidates watch index.
+        for event in [
+            config::Event::CustomGame(EditAction::Add),
+            config::Event::CustomGameExecutable(0, EditAction::Add),
+            config::Event::CustomGameExecutable(0, EditAction::Change(0, "bin/game1.exe".to_string())),
+            config::Event::CustomGameExecutable(0, EditAction::Change(0, "bin/game2.exe".to_string())),
+        ] {
+            let _ = app.update(Message::Config { event });
+        }
+        app.watch.index_dirty = false;
+        app.pending_save.clear();
+
+        let _ = app.update(Message::UndoRedo(Action::Undo, UndoSubject::CustomGameExecutable(0, 0)));
+        assert_eq!(app.config.custom_games[0].executables[0], "bin/game1.exe");
+        assert_eq!(
+            app.text_histories.custom_games[0].executables[0].current(),
+            "bin/game1.exe"
+        );
+        assert!(app.watch.index_dirty);
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+
+        app.watch.index_dirty = false;
+        let _ = app.update(Message::UndoRedo(Action::Redo, UndoSubject::CustomGameExecutable(0, 0)));
+        assert_eq!(app.config.custom_games[0].executables[0], "bin/game2.exe");
+        assert!(app.watch.index_dirty);
+    }
+
+    #[test]
+    fn custom_game_helpers_create_alias_and_open_respecting_filter() {
+        use crate::resource::manifest;
+
+        let mut manifest = LoadedManifest::default();
+        manifest.extended.0.insert(
+            "Chrono".to_string(),
+            manifest::Game {
+                alias: Some("Chrono Alias".to_string()),
+                files: BTreeMap::from([("<base>/save.dat".to_string(), Default::default())]),
+                registry: BTreeMap::from([("HKEY_CURRENT_USER/Software/Chrono".to_string(), Default::default())]),
+                install_dir: BTreeMap::from([
+                    ("Chrono".to_string(), Default::default()),
+                    ("ChronoAlt".to_string(), Default::default()),
+                ]),
+                launch: BTreeMap::from([("<base>/chrono.exe".to_string(), vec![])]),
+                ..Default::default()
+            },
+        );
+
+        // `make_custom_game` copies manifest fields (filtering redundant install_dir) or creates empty entry.
+        let from_manifest = App::make_custom_game("Chrono".to_string(), &manifest);
+        assert_eq!(
+            from_manifest,
+            CustomGame {
+                name: "Chrono".to_string(),
+                ignore: false,
+                integration: config::Integration::Override,
+                alias: Some("Chrono Alias".to_string()),
+                prefer_alias: false,
+                files: vec!["<base>/save.dat".to_string()],
+                registry: vec!["HKEY_CURRENT_USER/Software/Chrono".to_string()],
+                install_dir: vec!["ChronoAlt".to_string()],
+                wine_prefix: vec![],
+                executables: vec!["<base>/chrono.exe".to_string()],
+                expanded: true,
+            },
+        );
+        let unknown = App::make_custom_game("Unknown".to_string(), &manifest);
+        assert_eq!(
+            unknown,
+            CustomGame {
+                name: "Unknown".to_string(),
+                expanded: true,
+                ..Default::default()
+            },
+        );
+
+        // `customize_game_as_alias` adds a prefer_alias entry, invalidates watch, queues save, and switches screen.
+        let mut app = App {
+            manifest,
+            ..App::default()
+        };
+        let _ = app.update(Message::GameAction {
+            action: GameAction::MakeAlias,
+            game: "Chrono".to_string(),
+        });
+        assert_eq!(app.screen, Screen::CustomGames);
+        assert_eq!(app.config.custom_games.len(), 1);
+        assert_eq!(app.text_histories.custom_games.len(), 1);
+        assert_eq!(app.config.custom_games[0].name, "");
+        assert_eq!(app.config.custom_games[0].alias.as_deref(), Some("Chrono"));
+        assert!(app.config.custom_games[0].prefer_alias);
+        assert!(app.config.custom_games[0].expanded);
+        assert_eq!(app.text_histories.custom_games[0].alias.current(), "Chrono");
+        assert!(app.watch.index_dirty);
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+        let offset = app.scroll_offsets.get(&ScrollSubject::CustomGames).copied().unwrap();
+        assert_eq!((offset.x, offset.y), (0.0, f32::MAX));
+
+        // `open_custom_game` expands an existing collapsed game and resets filter only when hidden.
+        let existing = CustomGame {
+            name: "Existing".to_string(),
+            expanded: false,
+            ..Default::default()
+        };
+        app.text_histories.add_custom_game(&existing);
+        app.config.custom_games.push(existing);
+        app.screen = Screen::Backup;
+        app.custom_games_screen.filter.enabled = true;
+        app.custom_games_screen.filter.name = "zzzz".to_string();
+        app.text_histories.custom_games_search_game_name.push("zzzz");
+        app.watch.index_dirty = false;
+        app.pending_save.clear();
+
+        let _ = app.open_custom_game("Existing".to_string());
+        assert_eq!(app.screen, Screen::CustomGames);
+        assert_eq!(app.config.custom_games.len(), 2);
+        assert!(app.config.custom_games[1].expanded);
+        assert_eq!(app.custom_games_screen.filter.name, "");
+        assert_eq!(app.text_histories.custom_games_search_game_name.current(), "");
+        assert!(!app.watch.index_dirty);
+        assert!(!app.pending_save.contains_key(&SaveKind::Config));
+
+        // When the filter already matches the existing game, it is left intact.
+        app.config.custom_games[1].expanded = false;
+        app.custom_games_screen.filter.name = "exist".to_string();
+        app.text_histories.custom_games_search_game_name.push("exist");
+        let _ = app.open_custom_game("Existing".to_string());
+        assert!(app.config.custom_games[1].expanded);
+        assert_eq!(app.custom_games_screen.filter.name, "exist");
+
+        // Opening a non-existent game creates it from manifest, resets hiding filter, invalidates watch, and queues save.
+        let _ = app.open_custom_game("Chrono".to_string());
+        assert_eq!(app.config.custom_games.len(), 3);
+        assert_eq!(app.text_histories.custom_games.len(), 3);
+        assert_eq!(app.config.custom_games[2].name, "Chrono");
+        assert_eq!(app.config.custom_games[2].files, vec!["<base>/save.dat".to_string()]);
+        assert!(app.config.custom_games[2].expanded);
+        assert_eq!(app.custom_games_screen.filter.name, "");
+        assert_eq!(app.text_histories.custom_games_search_game_name.current(), "");
+        assert!(app.watch.index_dirty);
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+    }
+
+    #[test]
+    fn select_and_deselect_all_games_respect_active_filters() {
+        for scan_kind in [ScanKind::Backup, ScanKind::Restore] {
+            let mut app = App {
+                screen: match scan_kind {
+                    ScanKind::Backup => Screen::Backup,
+                    ScanKind::Restore => Screen::Restore,
+                },
+                ..Default::default()
+            };
+
+            let log = match scan_kind {
+                ScanKind::Backup => &mut app.backup_screen.log,
+                ScanKind::Restore => &mut app.restore_screen.log,
+            };
+            for name in ["Alpha One", "Alpha Two", "Beta Three"] {
+                let path = format!("{name}.sav");
+                let scan_info = ScanInfo {
+                    game_name: name.to_string(),
+                    found_files: HashMap::from([(
+                        StrictPath::from(path.as_str()),
+                        ScannedFile {
+                            original_path: (scan_kind == ScanKind::Restore).then(|| StrictPath::from(path.as_str())),
+                            change: ScanChange::New,
+                            ..Default::default()
+                        },
+                    )]),
+                    backup: (scan_kind == ScanKind::Restore)
+                        .then(|| crate::scan::layout::Backup::Full(Default::default())),
+                    has_backups: scan_kind == ScanKind::Restore,
+                    ..Default::default()
+                };
+                log.entries.push(GameListEntry {
+                    scan_info,
+                    scanned: true,
+                    ..Default::default()
+                });
+            }
+            log.search.show = true;
+            log.search.game_name = "alpha".to_string();
+
+            let _ = app.update(Message::DeselectAllGames);
+            assert!(!app.config.is_game_enabled_for_operation("Alpha One", scan_kind));
+            assert!(!app.config.is_game_enabled_for_operation("Alpha Two", scan_kind));
+            assert!(app.config.is_game_enabled_for_operation("Beta Three", scan_kind));
+            assert!(app.watch.index_dirty);
+            assert!(app.pending_save.contains_key(&SaveKind::Config));
+
+            match scan_kind {
+                ScanKind::Backup => app.config.disable_game_for_backup("Beta Three"),
+                ScanKind::Restore => app.config.disable_game_for_restore("Beta Three"),
+            }
+            let _ = app.update(Message::SelectAllGames);
+            assert!(app.config.is_game_enabled_for_operation("Alpha One", scan_kind));
+            assert!(app.config.is_game_enabled_for_operation("Alpha Two", scan_kind));
+            assert!(!app.config.is_game_enabled_for_operation("Beta Three", scan_kind));
+        }
+
+        // CustomGames screen also respects its active filter.
+        let mut app = App {
+            screen: Screen::CustomGames,
+            ..Default::default()
+        };
+        app.config.custom_games = vec![
+            CustomGame {
+                name: "Alpha One".to_string(),
+                ignore: false,
+                ..Default::default()
+            },
+            CustomGame {
+                name: "Alpha Two".to_string(),
+                ignore: false,
+                ..Default::default()
+            },
+            CustomGame {
+                name: "Beta Three".to_string(),
+                ignore: false,
+                ..Default::default()
+            },
+        ];
+        app.custom_games_screen.filter.enabled = true;
+        app.custom_games_screen.filter.name = "alpha".to_string();
+
+        let _ = app.update(Message::DeselectAllGames);
+        assert!(!app.config.is_custom_game_enabled(0));
+        assert!(!app.config.is_custom_game_enabled(1));
+        assert!(app.config.is_custom_game_enabled(2));
+
+        app.config.disable_custom_game(2);
+        let _ = app.update(Message::SelectAllGames);
+        assert!(app.config.is_custom_game_enabled(0));
+        assert!(app.config.is_custom_game_enabled(1));
+        assert!(!app.config.is_custom_game_enabled(2));
+    }
+
+    #[test]
+    fn app_release_checked_deduplicates_seen_versions_and_handles_errors() {
+        let mut app = App::default();
+        let current = semver::Version::parse(*crate::prelude::VERSION).unwrap();
+
+        let same = crate::metadata::Release {
+            version: current.clone(),
+            url: "https://example.com/same".to_string(),
+        };
+        let newer1 = crate::metadata::Release {
+            version: semver::Version::new(current.major, current.minor, current.patch + 1),
+            url: "https://example.com/1".to_string(),
+        };
+        let newer2 = crate::metadata::Release {
+            version: semver::Version::new(current.major, current.minor, current.patch + 2),
+            url: "https://example.com/2".to_string(),
+        };
+
+        // Current version updates cache without showing an update modal.
+        let _ = app.update(Message::AppReleaseChecked(Ok(same)));
+        assert_eq!(app.cache.release.latest, Some(current));
+        assert!(app.modals.is_empty());
+        assert!(app.pending_save.contains_key(&SaveKind::Cache));
+
+        // First time seeing a newer version shows the AppUpdate modal.
+        app.pending_save.clear();
+        let _ = app.update(Message::AppReleaseChecked(Ok(newer1.clone())));
+        assert_eq!(app.cache.release.latest, Some(newer1.version.clone()));
+        assert_eq!(
+            app.modals,
+            vec![Modal::AppUpdate {
+                release: newer1.clone()
+            }]
+        );
+        assert!(app.pending_save.contains_key(&SaveKind::Cache));
+
+        // Seeing the exact same newer version again does not re-open the modal.
+        let _ = app.close_modal();
+        let _ = app.update(Message::AppReleaseChecked(Ok(newer1.clone())));
+        assert!(app.modals.is_empty());
+        assert_eq!(app.cache.release.latest, Some(newer1.version));
+
+        // Seeing an even newer unseen version opens the modal again.
+        let _ = app.update(Message::AppReleaseChecked(Ok(newer2.clone())));
+        assert_eq!(app.cache.release.latest, Some(newer2.version.clone()));
+        assert_eq!(
+            app.modals,
+            vec![Modal::AppUpdate {
+                release: newer2.clone()
+            }]
+        );
+
+        // Check failures still queue cache save and leave previously recorded version untouched.
+        let _ = app.close_modal();
+        app.pending_save.clear();
+        let _ = app.update(Message::AppReleaseChecked(Err("network failure".to_string())));
+        assert!(app.modals.is_empty());
+        assert_eq!(app.cache.release.latest, Some(newer2.version));
+        assert!(app.pending_save.contains_key(&SaveKind::Cache));
+    }
+
+    #[test]
+    fn confirm_add_missing_roots_appends_new_and_merges_lutris_roots() {
+        use crate::resource::manifest::Store;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let lutris_path = StrictPath::from(temporary.path().join("lutris"));
+        let lutris_db = StrictPath::from(temporary.path().join("lutris").join("pga.db"));
+        let steam_path = StrictPath::from(temporary.path().join("steam"));
+
+        let mut app = App::default();
+        app.config.roots = vec![Root::Lutris(config::root::Lutris {
+            path: lutris_path.clone(),
+            database: None,
+        })];
+        app.text_histories = TextHistories::new(&app.config);
+
+        let missing = vec![
+            Root::Lutris(config::root::Lutris {
+                path: lutris_path,
+                database: Some(lutris_db.clone()),
+            }),
+            Root::new(steam_path.clone(), Store::Steam),
+        ];
+        app.modals = vec![Modal::NoMissingRoots, Modal::ConfirmAddMissingRoots(missing.clone())];
+        app.watch.index_dirty = false;
+        app.pending_save.clear();
+
+        let _ = app.update(Message::ConfirmAddMissingRoots(missing));
+
+        assert_eq!(app.config.roots.len(), 2);
+        assert_eq!(app.text_histories.roots.len(), 2);
+        assert_eq!(app.config.roots[0].lutris_database(), Some(&lutris_db));
+        assert_eq!(
+            app.text_histories.roots[0].lutris_database.current(),
+            lutris_db.render()
+        );
+        assert_eq!(app.config.roots[1], Root::new(steam_path.clone(), Store::Steam));
+        assert_eq!(app.text_histories.roots[1].path.current(), steam_path.render());
+        assert_eq!(app.text_histories.roots[1].lutris_database.current(), "");
+        assert!(app.watch.index_dirty);
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+        assert_eq!(app.modals, vec![Modal::NoMissingRoots]);
+    }
+
+    #[test]
+    fn watch_state_and_handle_watch_gate_stale_revisions() {
+        let mut watch = WatchState::new(&config::AutomaticBackup::default());
+        assert!(watch.needs_index_build());
+        assert!(!watch.status().index_built);
+
+        watch.index = Some(Arc::new(watch::Index::default()));
+        assert!(!watch.needs_index_build());
+        assert!(watch.status().index_built);
+
+        watch.invalidate_index();
+        assert!(watch.needs_index_build());
+
+        let rev0 = watch.monitor.revision();
+        watch
+            .monitor
+            .observe(BTreeSet::from(["Game".to_string()]), Instant::now());
+        assert_eq!(watch.status().running_games, vec!["Game".to_string()]);
+
+        watch.set_enabled(false);
+        assert_eq!(watch.monitor.revision(), rev0.wrapping_add(1));
+        assert!(watch.index.is_none());
+        assert!(!watch.index_dirty);
+        assert!(watch.status().running_games.is_empty());
+
+        watch.set_enabled(true);
+        assert_eq!(watch.monitor.revision(), rev0.wrapping_add(2));
+        assert!(watch.index_dirty);
+        assert!(watch.needs_index_build());
+
+        let mut app = App::default();
+
+        // RefreshIndex marks index dirty; Tick and IndexBuilt while disabled are ignored.
+        let _ = app.update(Message::Watch(WatchEvent::RefreshIndex));
+        assert!(app.watch.index_dirty);
+        let _ = app.update(Message::Watch(WatchEvent::Tick));
+        assert!(!app.watch.scanning);
+        app.watch.scanning = true;
+        let _ = app.update(Message::Watch(WatchEvent::IndexBuilt {
+            revision: app.watch.monitor.revision(),
+            index: Arc::new(watch::Index::default()),
+        }));
+        assert!(!app.watch.scanning);
+        assert!(app.watch.index.is_none());
+
+        // Enable automatic backups and verify IndexBuilt revision gating.
+        let _ = app.update(Message::Config {
+            event: config::Event::AutomaticBackupEnabled(true),
+        });
+        let rev1 = app.watch.monitor.revision();
+        assert!(app.watch.needs_index_build());
+
+        // Stale IndexBuilt stores the index but leaves `index_dirty` true so a fresh build still runs.
+        app.watch.scanning = true;
+        let _ = app.update(Message::Watch(WatchEvent::IndexBuilt {
+            revision: rev1.wrapping_add(5),
+            index: Arc::new(watch::Index::default()),
+        }));
+        assert!(!app.watch.scanning);
+        assert!(app.watch.index.is_some());
+        assert!(app.watch.index_dirty);
+
+        // Matching revision clears `index_dirty`.
+        app.watch.scanning = true;
+        let _ = app.update(Message::Watch(WatchEvent::IndexBuilt {
+            revision: rev1,
+            index: Arc::new(watch::Index::default()),
+        }));
+        assert!(!app.watch.scanning);
+        assert!(!app.watch.index_dirty);
+        assert!(!app.watch.needs_index_build());
+
+        // Empty index does not launch a process scan on Tick.
+        let _ = app.update(Message::Watch(WatchEvent::Tick));
+        assert!(!app.watch.scanning);
+
+        // Stale Scanned event is ignored.
+        app.watch.scanning = true;
+        let _ = app.update(Message::Watch(WatchEvent::Scanned {
+            revision: rev1.wrapping_add(1),
+            running: Some(BTreeSet::from(["StaleGame".to_string()])),
+        }));
+        assert!(!app.watch.scanning);
+        assert!(app.watch.status().running_games.is_empty());
+
+        // Matching revision observes running games; `None` skips without clearing them.
+        let _ = app.update(Message::Watch(WatchEvent::Scanned {
+            revision: rev1,
+            running: Some(BTreeSet::from(["LiveGame".to_string()])),
+        }));
+        assert_eq!(app.watch.status().running_games, vec!["LiveGame".to_string()]);
+
+        let _ = app.update(Message::Watch(WatchEvent::Scanned {
+            revision: rev1,
+            running: None,
+        }));
+        assert_eq!(app.watch.status().running_games, vec!["LiveGame".to_string()]);
+
+        // Re-enabling bumps revision, invalidating subsequent scans tagged with the old revision.
+        let _ = app.update(Message::Config {
+            event: config::Event::AutomaticBackupEnabled(false),
+        });
+        let _ = app.update(Message::Config {
+            event: config::Event::AutomaticBackupEnabled(true),
+        });
+        assert!(app.watch.monitor.revision() > rev1);
+        let _ = app.update(Message::Watch(WatchEvent::Scanned {
+            revision: rev1,
+            running: Some(BTreeSet::from(["OldRevGame".to_string()])),
+        }));
+        assert!(app.watch.status().running_games.is_empty());
+    }
+
+    #[test]
+    fn rclone_monitor_handles_data_succeeded_failed_and_cancelled() {
+        use crate::{
+            cloud::{CloudChange, RcloneProcessEvent},
+            prelude::CommandError,
+        };
+
+        let mut app = App {
+            operation: Operation::new_cloud(SyncDirection::Upload, Finality::Preview),
+            ..Default::default()
+        };
+        let _ = app.show_modal(Modal::ConfirmCloudSync {
+            local: "/local".to_string(),
+            cloud: "cloud".to_string(),
+            direction: SyncDirection::Upload,
+            changes: vec![],
+            page: 0,
+            state: CloudModalState::Previewing,
+        });
+
+        // Data updates progress, increments cloud_changes, and appends sorted changes to modal.
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Data(vec![
+            RcloneProcessEvent::Progress {
+                current: 50.0,
+                max: 200.0,
+            },
+            RcloneProcessEvent::Change(CloudChange {
+                path: "b.sav".to_string(),
+                change: ScanChange::New,
+            }),
+            RcloneProcessEvent::Change(CloudChange {
+                path: "a.sav".to_string(),
+                change: ScanChange::Different,
+            }),
+        ])));
+        assert_eq!(app.progress.current, 50.0);
+        assert_eq!(app.progress.max, 200.0);
+        assert_eq!(app.operation.cloud_changes(), 2);
+        assert_eq!(
+            app.modals,
+            vec![Modal::ConfirmCloudSync {
+                local: "/local".to_string(),
+                cloud: "cloud".to_string(),
+                direction: SyncDirection::Upload,
+                changes: vec![
+                    CloudChange {
+                        path: "a.sav".to_string(),
+                        change: ScanChange::Different,
+                    },
+                    CloudChange {
+                        path: "b.sav".to_string(),
+                        change: ScanChange::New,
+                    },
+                ],
+                page: 0,
+                state: CloudModalState::Previewing,
+            }],
+        );
+
+        // Succeeded on standalone preview transitions modal to Previewed and resets operation/progress.
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        assert!(app.operation.idle());
+        assert!(!app.progress.visible());
+        assert!(matches!(
+            app.modals.last(),
+            Some(Modal::ConfirmCloudSync {
+                state: CloudModalState::Previewed,
+                ..
+            }),
+        ));
+
+        // Succeeded with no changes transitions Previewing -> NoChanges; Syncing with changes -> Synced.
+        app.modals = vec![Modal::ConfirmCloudSync {
+            local: "/local".to_string(),
+            cloud: "cloud".to_string(),
+            direction: SyncDirection::Upload,
+            changes: vec![],
+            page: 0,
+            state: CloudModalState::Previewing,
+        }];
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        assert!(matches!(
+            app.modals.last(),
+            Some(Modal::ConfirmCloudSync {
+                state: CloudModalState::NoChanges,
+                ..
+            }),
+        ));
+
+        app.modals = vec![Modal::ConfirmCloudSync {
+            local: "/local".to_string(),
+            cloud: "cloud".to_string(),
+            direction: SyncDirection::Upload,
+            changes: vec![CloudChange {
+                path: "a.sav".to_string(),
+                change: ScanChange::New,
+            }],
+            page: 0,
+            state: CloudModalState::Syncing,
+        }];
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        assert!(matches!(
+            app.modals.last(),
+            Some(Modal::ConfirmCloudSync {
+                state: CloudModalState::Synced,
+                ..
+            }),
+        ));
+
+        // Integrated cloud check during Backup: 0 changes sets `should_sync_cloud_after`; >0 pushes CloudConflict.
+        app.modals.clear();
+        app.operation = Operation::new_backup(Finality::Final, None);
+        app.operation.update_integrated_cloud(Finality::Preview);
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        assert!(!app.operation.integrated_checking_cloud());
+        assert!(app.operation.should_sync_cloud_after());
+        assert!(app.operation.errors().unwrap().is_empty());
+        assert!(app.progress.visible());
+
+        app.operation = Operation::new_backup(Finality::Final, None);
+        app.operation.update_integrated_cloud(Finality::Preview);
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Data(vec![
+            RcloneProcessEvent::Change(CloudChange {
+                path: "conflict.sav".to_string(),
+                change: ScanChange::Different,
+            }),
+        ])));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        assert!(!app.operation.integrated_checking_cloud());
+        assert!(!app.operation.should_sync_cloud_after());
+        assert_eq!(app.operation.errors(), Some(&vec![Error::CloudConflict]));
+
+        // Integrated cloud sync after Backup finishes and returns to Idle.
+        app.operation = Operation::new_backup(Finality::Final, None);
+        app.operation.update_integrated_cloud(Finality::Final);
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        assert!(app.operation.idle());
+
+        // Failed on standalone sync goes idle, closes ConfirmCloudSync, and shows an Error modal.
+        let cmd_err = CommandError::Terminated {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+        };
+        app.operation = Operation::new_cloud(SyncDirection::Upload, Finality::Final);
+        app.modals = vec![Modal::ConfirmCloudSync {
+            local: "/local".to_string(),
+            cloud: "cloud".to_string(),
+            direction: SyncDirection::Upload,
+            changes: vec![],
+            page: 0,
+            state: CloudModalState::Syncing,
+        }];
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Failed(cmd_err.clone())));
+        assert!(app.operation.idle());
+        assert_eq!(
+            app.modals,
+            vec![Modal::Error {
+                variant: Error::UnableToSynchronizeCloud(cmd_err.clone()),
+            }],
+        );
+
+        // Failed on integrated cloud check records the error on the backup operation and proceeds to Load.
+        app.modals.clear();
+        app.operation = Operation::new_backup(Finality::Final, None);
+        app.operation.update_integrated_cloud(Finality::Preview);
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Failed(cmd_err.clone())));
+        assert!(!app.operation.idle());
+        assert!(!app.operation.integrated_checking_cloud());
+        assert_eq!(
+            app.operation.errors(),
+            Some(&vec![Error::UnableToSynchronizeCloud(cmd_err)]),
+        );
+        assert!(app.modals.is_empty());
+
+        // Cancelled goes idle and closes ConfirmCloudSync while preserving unrelated modals.
+        app.operation = Operation::new_cloud(SyncDirection::Download, Finality::Preview);
+        app.modals = vec![
+            Modal::NoMissingRoots,
+            Modal::ConfirmCloudSync {
+                local: "/local".to_string(),
+                cloud: "cloud".to_string(),
+                direction: SyncDirection::Download,
+                changes: vec![],
+                page: 0,
+                state: CloudModalState::Previewing,
+            },
+        ];
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled));
+        assert!(app.operation.idle());
+        assert_eq!(app.modals, vec![Modal::NoMissingRoots]);
+    }
+
+    #[test]
+    fn cancel_operation_and_go_idle_reset_transient_state() {
+        use std::sync::atomic::Ordering;
+
+        use iced::futures::{FutureExt, StreamExt, channel::mpsc};
+
+        let mut app = App::default();
+        let (sender, mut receiver) = mpsc::channel(4);
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Ready(sender)));
+
+        app.operation = Operation::new_backup(Finality::Final, Some(GameSelection::single("Game".to_string())));
+        app.operation_steps.push(OperationStep {
+            title: "Game".to_string(),
+            task: Task::none(),
+        });
+        app.operation_steps_active = 1;
+        app.progress.set(1.0, 5.0);
+        app.notify_on_single_game_scanned = Some(("Game".to_string(), Screen::Backup));
+        app.watch.active_backup = Some(ActiveAutomaticBackup {
+            requested_games: vec!["Game".to_string()],
+            ..Default::default()
+        });
+        app.modals = vec![Modal::NoMissingRoots, Modal::ActiveScanGames];
+
+        // Cancelling a non-cloud operation flags cancellation and clears queued steps without messaging rclone.
+        let _ = app.update(Message::CancelOperation);
+        assert!(app.operation_should_cancel.load(Ordering::Relaxed));
+        assert!(app.operation_steps.is_empty());
+        assert!(matches!(app.operation, Operation::Backup { cancelling: true, .. }));
+        assert!(receiver.next().now_or_never().is_none());
+
+        // Cancelling while cloud is active forwards `Input::Cancel` to the monitor.
+        app.operation.update_integrated_cloud(Finality::Final);
+        let _ = app.update(Message::CancelOperation);
+        assert!(matches!(
+            receiver.next().now_or_never(),
+            Some(Some(rclone_monitor::Input::Cancel)),
+        ));
+
+        // `go_idle` resets all transient operation state and closes only ActiveScanGames.
+        app.go_idle();
+        assert_eq!(app.operation, Operation::Idle);
+        assert!(app.operation_steps.is_empty());
+        assert_eq!(app.operation_steps_active, 0);
+        assert_eq!(app.modals, vec![Modal::NoMissingRoots]);
+        assert!(!app.progress.visible());
+        assert_eq!(app.progress.current, 0.0);
+        assert_eq!(app.progress.max, 0.0);
+        assert!(!app.operation_should_cancel.load(Ordering::Relaxed));
+        assert!(app.notify_on_single_game_scanned.is_none());
+        assert!(app.watch.active_backup.is_none());
     }
 }

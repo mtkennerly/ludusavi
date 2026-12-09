@@ -668,4 +668,398 @@ mod tests {
             }),
         );
     }
+
+    #[test]
+    fn canonical_tie_break_prefers_closer_normalized_title() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            "Foo Bar": {}
+            "Foo Bar: Definitive Edition": {}
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+
+        let expected_score = strsim::jaro_winkler("Foo Bar", "foo bar");
+        assert!(expected_score > strsim::jaro_winkler("Foo Bar: Definitive Edition", "foo bar"));
+        assert_eq!(
+            Some("Foo Bar".to_string()),
+            finder.find_one_by_normalized_name("Foo Bar (2020)")
+        );
+        assert_eq!(
+            btree_map! {
+                "Foo Bar".to_string(): TitleMatch { score: Some(expected_score) },
+            },
+            finder.find(TitleQuery {
+                names: vec!["Foo Bar (2020)".to_string()],
+                normalized: true,
+                ..Default::default()
+            })
+        );
+
+        let manifest_with_exact_lower = Manifest::load_from_string(
+            r#"
+            "foo bar": {}
+            "Foo Bar": {}
+            "#,
+        )
+        .unwrap();
+        let finder_exact = TitleFinder::new(&Default::default(), &manifest_with_exact_lower, Default::default());
+        assert_eq!(
+            btree_map! {
+                "foo bar".to_string(): TitleMatch::perfect(),
+            },
+            finder_exact.find(TitleQuery {
+                names: vec!["FOO BAR (2024)".to_string()],
+                normalized: true,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn find_precedence_and_multiple_mode_with_score_updates() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            alpha-one:
+                steam:
+                    id: 100
+            bravo-two:
+                gog:
+                    id: 200
+            charlie-six:
+                id:
+                    lutris: lutris-slug
+            delta-four: {}
+            "Echo Nine": {}
+            foxtrot-ten: {}
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+
+        // Steam ID beats GOG ID, Lutris ID, exact, normalized, and fuzzy.
+        assert_eq!(
+            btree_map! { "alpha-one".to_string(): TitleMatch::perfect() },
+            finder.find(TitleQuery {
+                steam_id: Some(100),
+                gog_id: Some(200),
+                lutris_id: Some("lutris-slug".to_string()),
+                names: vec![
+                    "delta-four".to_string(),
+                    "echo nine: special edition".to_string(),
+                    "foxtrot-te".to_string(),
+                ],
+                normalized: true,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+
+        // GOG ID beats Lutris ID, exact, normalized, and fuzzy.
+        assert_eq!(
+            btree_map! { "bravo-two".to_string(): TitleMatch::perfect() },
+            finder.find(TitleQuery {
+                gog_id: Some(200),
+                lutris_id: Some("lutris-slug".to_string()),
+                names: vec![
+                    "delta-four".to_string(),
+                    "echo nine: special edition".to_string(),
+                    "foxtrot-te".to_string(),
+                ],
+                normalized: true,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+
+        // Lutris ID beats exact, normalized, and fuzzy.
+        assert_eq!(
+            btree_map! { "charlie-six".to_string(): TitleMatch::perfect() },
+            finder.find(TitleQuery {
+                lutris_id: Some("lutris-slug".to_string()),
+                names: vec![
+                    "delta-four".to_string(),
+                    "echo nine: special edition".to_string(),
+                    "foxtrot-te".to_string(),
+                ],
+                normalized: true,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+
+        // Exact title beats normalized and fuzzy.
+        assert_eq!(
+            btree_map! { "delta-four".to_string(): TitleMatch::perfect() },
+            finder.find(TitleQuery {
+                names: vec![
+                    "delta-four".to_string(),
+                    "echo nine: special edition".to_string(),
+                    "foxtrot-te".to_string(),
+                ],
+                normalized: true,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+
+        // Normalized beats fuzzy when multiple=false.
+        let norm_score = strsim::jaro_winkler("Echo Nine", "echo nine");
+        assert!(norm_score < 1.0);
+        assert_eq!(
+            btree_map! { "Echo Nine".to_string(): TitleMatch { score: Some(norm_score) } },
+            finder.find(TitleQuery {
+                names: vec!["echo nine: special edition".to_string(), "foxtrot-te".to_string(),],
+                normalized: true,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+
+        // Fuzzy is reached when no higher-precedence match succeeds.
+        let fuzzy_score = strsim::jaro_winkler("foxtrot-ten", "foxtrot-te");
+        assert_eq!(
+            btree_map! { "foxtrot-ten".to_string(): TitleMatch { score: Some(fuzzy_score) } },
+            finder.find(TitleQuery {
+                names: vec!["foxtrot-te".to_string()],
+                normalized: true,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+
+        // With multiple=true, all stages accumulate and higher scores upgrade earlier ones
+        // (normalized matched "Echo Nine" with < 1.0, then normalized fuzzy upgrades it to 1.0).
+        assert_eq!(
+            btree_map! {
+                "alpha-one".to_string(): TitleMatch::perfect(),
+                "bravo-two".to_string(): TitleMatch::perfect(),
+                "charlie-six".to_string(): TitleMatch::perfect(),
+                "delta-four".to_string(): TitleMatch::perfect(),
+                "Echo Nine".to_string(): TitleMatch::perfect(),
+                "foxtrot-ten".to_string(): TitleMatch { score: Some(fuzzy_score) },
+            },
+            finder.find(TitleQuery {
+                multiple: true,
+                steam_id: Some(100),
+                gog_id: Some(200),
+                lutris_id: Some("lutris-slug".to_string()),
+                names: vec![
+                    "delta-four".to_string(),
+                    "echo nine: special edition".to_string(),
+                    "foxtrot-te".to_string(),
+                ],
+                normalized: true,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+
+        // A later lower score does not downgrade an existing higher score.
+        assert_eq!(
+            btree_map! { "Echo Nine".to_string(): TitleMatch::perfect() },
+            finder.find(TitleQuery {
+                multiple: true,
+                names: vec!["Echo Nine".to_string()],
+                normalized: true,
+                fuzzy: false,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn eligible_checks_backup_and_restore_combinations() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            both:
+                gog:
+                    id: 20
+            backup-only:
+                steam:
+                    id: 10
+            "#,
+        )
+        .unwrap();
+        let restorables = btree_set!["both".to_string(), "restore-only".to_string()];
+        let finder = TitleFinder::new(&Default::default(), &manifest, restorables);
+
+        let cases = [
+            // (game, backup, restore, expected)
+            ("both", false, false, true),
+            ("both", true, false, true),
+            ("both", false, true, true),
+            ("both", true, true, true),
+            ("backup-only", false, false, true),
+            ("backup-only", true, false, true),
+            ("backup-only", false, true, false),
+            ("backup-only", true, true, false),
+            ("restore-only", false, false, true),
+            ("restore-only", true, false, false),
+            ("restore-only", false, true, true),
+            ("restore-only", true, true, false),
+            ("unknown", false, false, true),
+            ("unknown", true, false, false),
+            ("unknown", false, true, false),
+            ("unknown", true, true, false),
+        ];
+        for (game, backup, restore, expected) in cases {
+            assert_eq!(
+                expected,
+                finder.eligible(game, backup, restore),
+                "eligible({game:?}, backup={backup}, restore={restore})"
+            );
+        }
+
+        // Ineligible Steam ID match falls through to eligible GOG ID match.
+        assert_eq!(
+            btree_map! { "both".to_string(): TitleMatch::perfect() },
+            finder.find(TitleQuery {
+                steam_id: Some(10),
+                gog_id: Some(20),
+                restore: true,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn fuzzy_matching_respects_normalized_flag_and_cutoff() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            "ZYXWV: Special Edition": {}
+            abcde: {}
+            abcdef: {}
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+
+        // Without normalization, case/edition mismatch scores 0.0 (< 0.75).
+        assert_eq!(
+            btree_map! {},
+            finder.find(TitleQuery {
+                names: vec!["zyxw".to_string()],
+                normalized: false,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+
+        // With normalization enabled, normalized fuzzy score passes the 0.75 cutoff.
+        let norm_fuzzy_score = strsim::jaro_winkler("zyxwv", "zyxw");
+        assert!(norm_fuzzy_score >= 0.75);
+        assert_eq!(
+            btree_map! {
+                "ZYXWV: Special Edition".to_string(): TitleMatch { score: Some(norm_fuzzy_score) },
+            },
+            finder.find(TitleQuery {
+                names: vec!["zyxw".to_string()],
+                normalized: true,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+
+        // Below 0.75 cutoff: jaro_winkler("abcde", "xxcde") == 0.7333...
+        let below_cutoff = strsim::jaro_winkler("abcde", "xxcde");
+        assert!(below_cutoff < 0.75);
+        assert_eq!(
+            btree_map! {},
+            finder.find(TitleQuery {
+                names: vec!["xxcde".to_string()],
+                normalized: false,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+
+        // Above 0.75 cutoff: jaro_winkler("abcdef", "xxcdef") == 0.7777...
+        let above_cutoff = strsim::jaro_winkler("abcdef", "xxcdef");
+        assert!(above_cutoff >= 0.75);
+        assert_eq!(
+            btree_map! {
+                "abcdef".to_string(): TitleMatch { score: Some(above_cutoff) },
+            },
+            finder.find(TitleQuery {
+                names: vec!["xxcdef".to_string()],
+                normalized: false,
+                fuzzy: true,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn compare_ranked_titles_orders_by_score_then_title() {
+        use std::cmp::Ordering;
+
+        let alpha = "alpha".to_string();
+        let cap_alpha = "Alpha".to_string();
+        let beta = "Beta".to_string();
+
+        let high = TitleMatch { score: Some(0.9) };
+        let low = TitleMatch { score: Some(0.5) };
+        let none = TitleMatch { score: None };
+
+        // Descending score order.
+        assert_eq!(
+            Ordering::Less,
+            compare_ranked_titles_ref(&(&beta, &high), &(&alpha, &low))
+        );
+        assert_eq!(
+            Ordering::Greater,
+            compare_ranked_titles_ref(&(&alpha, &low), &(&beta, &high))
+        );
+
+        // Some precedes None.
+        assert_eq!(
+            Ordering::Less,
+            compare_ranked_titles_ref(&(&beta, &low), &(&alpha, &none))
+        );
+        assert_eq!(
+            Ordering::Greater,
+            compare_ranked_titles_ref(&(&alpha, &none), &(&beta, &low))
+        );
+
+        // Equal scores tie-break case-insensitively, then case-sensitively.
+        assert_eq!(
+            Ordering::Less,
+            compare_ranked_titles_ref(&(&alpha, &high), &(&beta, &high))
+        );
+        assert_eq!(
+            Ordering::Less,
+            compare_ranked_titles_ref(&(&cap_alpha, &high), &(&alpha, &high))
+        );
+        assert_eq!(
+            Ordering::Greater,
+            compare_ranked_titles_ref(&(&alpha, &none), &(&cap_alpha, &none))
+        );
+        assert_eq!(
+            Ordering::Equal,
+            compare_ranked_titles_ref(&(&alpha, &high), &(&alpha, &high))
+        );
+
+        let mut ranked = vec![
+            (alpha.clone(), none.clone()),
+            (beta.clone(), high.clone()),
+            (alpha.clone(), high.clone()),
+            (cap_alpha.clone(), high.clone()),
+            (cap_alpha.clone(), none.clone()),
+            (alpha.clone(), low.clone()),
+        ];
+        ranked.sort_by(compare_ranked_titles);
+        assert_eq!(
+            vec![
+                (cap_alpha.clone(), high.clone()),
+                (alpha.clone(), high.clone()),
+                (beta, high),
+                (alpha.clone(), low),
+                (cap_alpha, none.clone()),
+                (alpha, none),
+            ],
+            ranked
+        );
+    }
 }

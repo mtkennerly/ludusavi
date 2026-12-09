@@ -29,7 +29,7 @@ use crate::{
     resource::{
         ResourceFile, SaveableResourceFile,
         cache::Cache,
-        config::{AutomaticBackup, Config},
+        config::{AutomaticBackup, BackupFormat, BackupFormats, Config, ZipCompression},
         manifest::Manifest,
     },
     scan::{
@@ -58,6 +58,41 @@ fn negatable_flag(on: bool, off: bool, default: bool) -> bool {
         false
     } else {
         default
+    }
+}
+
+fn resolve_backup_format(
+    base: &BackupFormats,
+    format: Option<BackupFormat>,
+    compression: Option<ZipCompression>,
+    compression_level: Option<i32>,
+) -> BackupFormats {
+    let mut backup_format = base.clone();
+    if let Some(format) = format {
+        backup_format.chosen = format;
+    }
+    if let Some(compression) = compression {
+        backup_format.zip.compression = compression;
+    }
+    if let Some(level) = compression_level {
+        backup_format
+            .compression
+            .set_level(&backup_format.zip.compression, level);
+    }
+    backup_format
+}
+
+fn render_schema(format: parse::SerializationFormat, kind: &parse::SchemaSubcommand) -> String {
+    let schema = match kind {
+        parse::SchemaSubcommand::ApiInput => schemars::schema_for!(api::Input),
+        parse::SchemaSubcommand::ApiOutput => schemars::schema_for!(api::Output),
+        parse::SchemaSubcommand::GeneralOutput => schemars::schema_for!(report::ApiOutput),
+        parse::SchemaSubcommand::Config => schemars::schema_for!(Config),
+    };
+
+    match format {
+        parse::SerializationFormat::Json => serde_json::to_string_pretty(&schema).unwrap_or_default(),
+        parse::SerializationFormat::Yaml => serde_yaml::to_string(&schema).unwrap_or_default(),
     }
 }
 
@@ -380,21 +415,8 @@ fn run_inner(
                 } else {
                     OperationStepDecision::Processed
                 };
-                let backup_format = || {
-                    let mut backup_format = config.backup.format.clone();
-                    if let Some(format) = format {
-                        backup_format.chosen = format;
-                    }
-                    if let Some(compression) = compression {
-                        backup_format.zip.compression = compression;
-                    }
-                    if let Some(level) = compression_level {
-                        backup_format
-                            .compression
-                            .set_level(&backup_format.zip.compression, level);
-                    }
-                    backup_format
-                };
+                let backup_format =
+                    || resolve_backup_format(&config.backup.format, format, compression, compression_level);
                 let backup_info = if preview || ignored {
                     None
                 } else if ask_downgrade
@@ -1551,18 +1573,7 @@ fn run_inner(
             }
         }
         Subcommand::Schema { format, kind } => {
-            let format = format.unwrap_or_default();
-            let schema = match kind {
-                parse::SchemaSubcommand::ApiInput => schemars::schema_for!(api::Input),
-                parse::SchemaSubcommand::ApiOutput => schemars::schema_for!(api::Output),
-                parse::SchemaSubcommand::GeneralOutput => schemars::schema_for!(report::ApiOutput),
-                parse::SchemaSubcommand::Config => schemars::schema_for!(Config),
-            };
-
-            let serialized = match format {
-                parse::SerializationFormat::Json => serde_json::to_string_pretty(&schema).unwrap(),
-                parse::SerializationFormat::Yaml => serde_yaml::to_string(&schema).unwrap(),
-            };
+            let serialized = render_schema(format.unwrap_or_default(), &kind);
             println!("{serialized}");
         }
         Subcommand::Gui { .. } => {
@@ -1684,7 +1695,135 @@ fn sync_cloud(
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+
     use super::*;
+
+    #[test]
+    fn negatable_flag_follows_precedence() {
+        assert!(negatable_flag(true, true, false));
+        assert!(negatable_flag(true, true, true));
+        assert!(negatable_flag(true, false, false));
+        assert!(negatable_flag(true, false, true));
+        assert!(!negatable_flag(false, true, false));
+        assert!(!negatable_flag(false, true, true));
+        assert!(!negatable_flag(false, false, false));
+        assert!(negatable_flag(false, false, true));
+    }
+
+    #[test]
+    fn evaluate_games_handles_defaults_aliases_and_unrecognized() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            Game A: {}
+            Game B: {}
+            Alias A:
+              alias: Game A
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Config::default(), &manifest, BTreeSet::new());
+        let defaults = BTreeSet::from(["Game B".to_string(), "Game A".to_string()]);
+
+        // Empty request falls back to sorted defaults.
+        assert_eq!(
+            Ok(vec!["Game A".to_string(), "Game B".to_string()]),
+            evaluate_games(defaults.clone(), vec![], &finder),
+        );
+
+        // Aliases resolve to primary titles, deduplicate, and sort.
+        assert_eq!(
+            Ok(vec!["Game A".to_string(), "Game B".to_string()]),
+            evaluate_games(
+                defaults.clone(),
+                vec!["Game B".to_string(), "Alias A".to_string(), "Game A".to_string()],
+                &finder,
+            ),
+        );
+        assert_eq!(
+            Ok(vec!["Game A".to_string()]),
+            evaluate_games(defaults.clone(), vec!["Alias A".to_string()], &finder),
+        );
+
+        // Unrecognized games return a sorted, deduplicated error list.
+        assert_eq!(
+            Err(vec!["Unknown A".to_string(), "Unknown Z".to_string()]),
+            evaluate_games(
+                defaults,
+                vec![
+                    "Game A".to_string(),
+                    "Unknown Z".to_string(),
+                    "Unknown A".to_string(),
+                    "Unknown Z".to_string(),
+                ],
+                &finder,
+            ),
+        );
+    }
+
+    #[test]
+    fn resolve_backup_format_applies_overrides_in_order() {
+        let base = BackupFormats::default();
+
+        // No overrides preserves base configuration.
+        assert_eq!(base, resolve_backup_format(&base, None, None, None));
+
+        // Format override alone keeps existing compression and level.
+        let zip_default = resolve_backup_format(&base, Some(BackupFormat::Zip), None, None);
+        assert_eq!(BackupFormat::Zip, zip_default.chosen);
+        assert_eq!(ZipCompression::Deflate, zip_default.zip.compression);
+        assert_eq!(Some(6), zip_default.level());
+
+        // Level override without compression override applies to base compression and clamps.
+        let deflate_level = resolve_backup_format(&base, Some(BackupFormat::Zip), None, Some(9));
+        assert_eq!(Some(9), deflate_level.level());
+        let deflate_clamped = resolve_backup_format(&base, Some(BackupFormat::Zip), None, Some(99));
+        assert_eq!(Some(9), deflate_clamped.level());
+
+        // Compression and level overrides together apply level to the overridden compression.
+        let zstd_override = resolve_backup_format(&base, Some(BackupFormat::Zip), Some(ZipCompression::Zstd), Some(15));
+        assert_eq!(BackupFormat::Zip, zstd_override.chosen);
+        assert_eq!(ZipCompression::Zstd, zstd_override.zip.compression);
+        assert_eq!(Some(15), zstd_override.level());
+
+        // Base deflate level was left untouched.
+        let mut check_deflate = zstd_override.clone();
+        check_deflate.zip.compression = ZipCompression::Deflate;
+        assert_eq!(Some(6), check_deflate.level());
+
+        // Negative and out-of-range zstd levels are respected/clamped.
+        let zstd_min = resolve_backup_format(&base, Some(BackupFormat::Zip), Some(ZipCompression::Zstd), Some(-7));
+        assert_eq!(Some(-7), zstd_min.level());
+        let zstd_clamped = resolve_backup_format(&base, Some(BackupFormat::Zip), Some(ZipCompression::Zstd), Some(100));
+        assert_eq!(Some(22), zstd_clamped.level());
+
+        // Uncompressed zip ignores level override.
+        let uncompressed = resolve_backup_format(&base, Some(BackupFormat::Zip), Some(ZipCompression::None), Some(5));
+        assert_eq!(ZipCompression::None, uncompressed.zip.compression);
+        assert_eq!(None, uncompressed.level());
+    }
+
+    #[test]
+    fn render_schema_produces_valid_json_and_yaml_for_all_kinds() {
+        let kinds = [
+            parse::SchemaSubcommand::ApiInput,
+            parse::SchemaSubcommand::ApiOutput,
+            parse::SchemaSubcommand::GeneralOutput,
+            parse::SchemaSubcommand::Config,
+        ];
+
+        for kind in &kinds {
+            let json = render_schema(parse::SerializationFormat::Json, kind);
+            let parsed_json: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert!(parsed_json.is_object());
+            assert!(parsed_json.get("$schema").is_some());
+
+            let yaml = render_schema(parse::SerializationFormat::Yaml, kind);
+            let parsed_yaml: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+            assert!(parsed_yaml.is_mapping());
+            assert!(parsed_yaml.get("$schema").is_some());
+        }
+    }
 
     #[test]
     fn formats_watch_backup_notifications_by_outcome() {

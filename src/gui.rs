@@ -84,3 +84,40 @@ pub fn run(flags: Flags) {
 
     single_instance::cleanup();
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn load_app_icon_rgba_decodes_valid_dimensions_and_pixel_buffer() {
+        let (rgba, width, height) = load_app_icon_rgba().expect("bundled app icon should decode");
+        assert!(width > 0);
+        assert!(height > 0);
+        assert_eq!(rgba.len(), (width * height * 4) as usize);
+    }
+
+    #[test]
+    fn window_settings_applies_defaults_and_optional_size() {
+        let default_settings = window_settings(None);
+        assert_eq!(default_settings.min_size, Some(Size::new(800.0, 600.0)));
+        assert!(!default_settings.exit_on_close_request);
+        assert!(default_settings.icon.is_some());
+        assert_eq!(default_settings.size, iced::window::Settings::default().size);
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            default_settings.platform_specific.application_id,
+            crate::prelude::linux_app_id()
+        );
+
+        let custom_size = Size::new(1280.0, 720.0);
+        let sized_settings = window_settings(Some(custom_size));
+        assert_eq!(sized_settings.size, custom_size);
+        assert_eq!(sized_settings.min_size, Some(Size::new(800.0, 600.0)));
+        assert!(!sized_settings.exit_on_close_request);
+        assert!(sized_settings.icon.is_some());
+    }
+}

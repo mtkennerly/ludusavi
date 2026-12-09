@@ -126,3 +126,201 @@ pub enum BackupId {
     Latest,
     Named(String),
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use velcro::{hash_map, hash_set};
+
+    use super::*;
+    use crate::scan::{ScannedFile, ScannedRegistry};
+
+    #[test]
+    fn backup_info_successful_checks_discarded_and_failures() {
+        assert!(BackupInfo::default().successful());
+
+        assert!(
+            !BackupInfo {
+                discarded: true,
+                ..Default::default()
+            }
+            .successful()
+        );
+
+        assert!(
+            !BackupInfo {
+                failed_files: hash_map! { StrictPath::new("/a"): BackupError::Test },
+                ..Default::default()
+            }
+            .successful()
+        );
+
+        assert!(
+            !BackupInfo {
+                failed_registry: hash_map! { RegistryItem::from("HKEY_CURRENT_USER/a"): BackupError::Test },
+                ..Default::default()
+            }
+            .successful()
+        );
+    }
+
+    #[test]
+    fn backup_info_total_failure_populates_non_ignored_items() {
+        let file_active = StrictPath::new("/active.sav");
+        let file_ignored = StrictPath::new("/ignored.sav");
+        let reg_active = RegistryItem::from("HKEY_CURRENT_USER/Active");
+        let reg_ignored = RegistryItem::from("HKEY_CURRENT_USER/Ignored");
+
+        let scan = ScanInfo {
+            found_files: hash_map! {
+                file_active.clone(): ScannedFile::new(10, "h1"),
+                file_ignored.clone(): ScannedFile::new(20, "h2").ignored(),
+            },
+            found_registry_keys: hash_map! {
+                reg_active.clone(): ScannedRegistry::new(),
+                reg_ignored.clone(): ScannedRegistry::new().ignored(),
+            },
+            ..Default::default()
+        };
+
+        let failure = BackupInfo::total_failure(&scan, BackupError::Raw("disk full".to_string()));
+        assert!(!failure.discarded);
+        assert!(!failure.successful());
+        assert_eq!(
+            hash_set![file_active.clone()],
+            failure.failed_files.keys().cloned().collect()
+        );
+        assert_eq!("disk full", failure.failed_files[&file_active].message());
+        assert_eq!(
+            hash_set![reg_active.clone()],
+            failure.failed_registry.keys().cloned().collect()
+        );
+        assert_eq!("disk full", failure.failed_registry[&reg_active].message());
+
+        let all_ignored = ScanInfo {
+            found_files: hash_map! {
+                file_ignored: ScannedFile::new(20, "h2").ignored(),
+            },
+            found_registry_keys: hash_map! {
+                reg_ignored: ScannedRegistry::new().ignored(),
+            },
+            ..Default::default()
+        };
+        let empty_failure = BackupInfo::total_failure(&all_ignored, BackupError::Test);
+        assert!(empty_failure.failed_files.is_empty());
+        assert!(empty_failure.failed_registry.is_empty());
+        assert!(empty_failure.successful());
+    }
+
+    #[test]
+    fn operation_status_add_game_tracks_processed_and_unprocessed() {
+        let mut status = OperationStatus::default();
+        assert!(status.processed_all_games());
+        assert!(status.processed_all_bytes());
+
+        let scan_new = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/new"): ScannedFile::with_change(100, "h1", ScanChange::New),
+            },
+            ..Default::default()
+        };
+        status.add_game(&scan_new, None, true);
+        assert_eq!(1, status.total_games);
+        assert_eq!(100, status.total_bytes);
+        assert_eq!(1, status.processed_games);
+        assert_eq!(100, status.processed_bytes);
+        assert_eq!(
+            ScanChangeCount {
+                new: 1,
+                different: 0,
+                removed: 0,
+                same: 0,
+            },
+            status.changed_games
+        );
+        assert!(status.processed_all_games());
+        assert!(status.processed_all_bytes());
+
+        // Unprocessed game increments totals only, not processed counts or changed_games.
+        let scan_skipped = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/skipped"): ScannedFile::with_change(50, "h2", ScanChange::Different),
+            },
+            ..Default::default()
+        };
+        status.add_game(&scan_skipped, None, false);
+        assert_eq!(2, status.total_games);
+        assert_eq!(150, status.total_bytes);
+        assert_eq!(1, status.processed_games);
+        assert_eq!(100, status.processed_bytes);
+        assert_eq!(
+            ScanChangeCount {
+                new: 1,
+                different: 0,
+                removed: 0,
+                same: 0,
+            },
+            status.changed_games
+        );
+        assert!(!status.processed_all_games());
+        assert!(!status.processed_all_bytes());
+    }
+
+    #[test]
+    fn operation_status_add_game_tracks_all_change_variants_and_partial_bytes() {
+        let mut status = OperationStatus::default();
+
+        let failed_path = StrictPath::new("/diff_fail");
+        let scan_diff = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/diff_ok"): ScannedFile::with_change(30, "h1", ScanChange::Different),
+                failed_path.clone(): ScannedFile::with_change(20, "h2", ScanChange::Different),
+            },
+            ..Default::default()
+        };
+        let partial_backup = BackupInfo {
+            failed_files: hash_map! { failed_path: BackupError::Test },
+            ..Default::default()
+        };
+        status.add_game(&scan_diff, Some(&partial_backup), true);
+        assert!(status.processed_all_games());
+        assert!(!status.processed_all_bytes());
+        assert_eq!(50, status.total_bytes);
+        assert_eq!(30, status.processed_bytes);
+
+        let scan_same = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/same"): ScannedFile::with_change(10, "h3", ScanChange::Same),
+            },
+            ..Default::default()
+        };
+        status.add_game(&scan_same, None, true);
+
+        let scan_removed = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/removed"): ScannedFile::with_change(15, "h4", ScanChange::Removed),
+            },
+            ..Default::default()
+        };
+        status.add_game(&scan_removed, None, true);
+
+        // Empty ScanInfo has overall_change() == ScanChange::Unknown, which does not increment changed_games.
+        status.add_game(&ScanInfo::default(), None, true);
+
+        assert_eq!(4, status.total_games);
+        assert_eq!(4, status.processed_games);
+        assert!(status.processed_all_games());
+        assert_eq!(75, status.total_bytes);
+        assert_eq!(40, status.processed_bytes);
+        assert!(!status.processed_all_bytes());
+        assert_eq!(
+            ScanChangeCount {
+                new: 0,
+                different: 1,
+                removed: 1,
+                same: 1,
+            },
+            status.changed_games
+        );
+    }
+}

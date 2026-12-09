@@ -404,3 +404,64 @@ pub struct Other {
     /// Where the root is located on your system.
     pub path: StrictPath,
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn flatpak_home_matches_suffix_only_without_trailing_slash() {
+        // Epic
+        let epic_match = Epic {
+            path: StrictPath::new(format!("/home/user/{}", Epic::FLATPAK_SUFFIX)),
+        };
+        assert_eq!(
+            Some(StrictPath::new("/home/user/.var/app/com.epicgames.eglv2")),
+            epic_match.flatpak_home(),
+        );
+        let epic_trailing = Epic {
+            path: StrictPath::new(format!("/home/user/{}/", Epic::FLATPAK_SUFFIX)),
+        };
+        assert_eq!(None, epic_trailing.flatpak_home());
+        let epic_non_matching = Epic {
+            path: StrictPath::new("/home/user/.local/share/com.epicgames.eglv2"),
+        };
+        assert_eq!(None, epic_non_matching.flatpak_home());
+
+        // Faugus
+        let faugus_match = Faugus {
+            path: StrictPath::new(format!("/home/user/{}", Faugus::FLATPAK_SUFFIX)),
+        };
+        assert_eq!(
+            Some(StrictPath::new("/home/user/.var/app/io.github.Faugus.faugus-launcher")),
+            faugus_match.flatpak_home(),
+        );
+        let faugus_trailing = Faugus {
+            path: StrictPath::new(format!("/home/user/{}/", Faugus::FLATPAK_SUFFIX)),
+        };
+        assert_eq!(None, faugus_trailing.flatpak_home());
+        let faugus_non_matching = Faugus {
+            path: StrictPath::new("/home/user/.config/faugus-launcher"),
+        };
+        assert_eq!(None, faugus_non_matching.flatpak_home());
+
+        // Heroic
+        let heroic_match = Heroic {
+            path: StrictPath::new(format!("/home/user/{}", Heroic::FLATPAK_SUFFIX)),
+        };
+        assert_eq!(
+            Some(StrictPath::new("/home/user/.var/app/com.heroicgameslauncher.hgl")),
+            heroic_match.flatpak_home(),
+        );
+        let heroic_trailing = Heroic {
+            path: StrictPath::new(format!("/home/user/{}/", Heroic::FLATPAK_SUFFIX)),
+        };
+        assert_eq!(None, heroic_trailing.flatpak_home());
+        let heroic_non_matching = Heroic {
+            path: StrictPath::new("/home/user/.config/heroic"),
+        };
+        assert_eq!(None, heroic_non_matching.flatpak_home());
+    }
+}

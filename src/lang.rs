@@ -241,6 +241,35 @@ impl Language {
             Language::Vietnamese => 12,
         }
     }
+
+    fn ftl(&self) -> &'static str {
+        match self {
+            Language::Arabic => include_str!("../lang/ar-SA.ftl"),
+            Language::ChineseSimplified => include_str!("../lang/zh-CN.ftl"),
+            Language::ChineseTraditional => include_str!("../lang/zh-TW.ftl"),
+            Language::Czech => include_str!("../lang/cs-CZ.ftl"),
+            Language::Dutch => include_str!("../lang/nl-NL.ftl"),
+            Language::English => include_str!("../lang/en-US.ftl"),
+            Language::Esperanto => include_str!("../lang/eo-UY.ftl"),
+            Language::Filipino => include_str!("../lang/fil-PH.ftl"),
+            Language::Finnish => include_str!("../lang/fi-FI.ftl"),
+            Language::French => include_str!("../lang/fr-FR.ftl"),
+            Language::German => include_str!("../lang/de-DE.ftl"),
+            Language::Italian => include_str!("../lang/it-IT.ftl"),
+            Language::Japanese => include_str!("../lang/ja-JP.ftl"),
+            Language::Korean => include_str!("../lang/ko-KR.ftl"),
+            Language::Norwegian => include_str!("../lang/no-NO.ftl"),
+            Language::Polish => include_str!("../lang/pl-PL.ftl"),
+            Language::PortugueseBrazilian => include_str!("../lang/pt-BR.ftl"),
+            Language::Russian => include_str!("../lang/ru-RU.ftl"),
+            Language::Spanish => include_str!("../lang/es-ES.ftl"),
+            Language::Swedish => include_str!("../lang/sv-SE.ftl"),
+            Language::Thai => include_str!("../lang/th-TH.ftl"),
+            Language::Turkish => include_str!("../lang/tr-TR.ftl"),
+            Language::Ukrainian => include_str!("../lang/uk-UA.ftl"),
+            Language::Vietnamese => include_str!("../lang/vi-VN.ftl"),
+        }
+    }
 }
 
 impl ToString for Language {
@@ -271,41 +300,16 @@ static BUNDLE: LazyLock<Mutex<FluentBundle<FluentResource, IntlLangMemoizer>>> =
     Mutex::new(bundle)
 });
 
-fn set_language(language: Language) {
-    let mut bundle = BUNDLE.lock().unwrap();
-
-    let ftl = match language {
-        Language::Arabic => include_str!("../lang/ar-SA.ftl"),
-        Language::ChineseSimplified => include_str!("../lang/zh-CN.ftl"),
-        Language::ChineseTraditional => include_str!("../lang/zh-TW.ftl"),
-        Language::Czech => include_str!("../lang/cs-CZ.ftl"),
-        Language::Dutch => include_str!("../lang/nl-NL.ftl"),
-        Language::English => include_str!("../lang/en-US.ftl"),
-        Language::Esperanto => include_str!("../lang/eo-UY.ftl"),
-        Language::Filipino => include_str!("../lang/fil-PH.ftl"),
-        Language::Finnish => include_str!("../lang/fi-FI.ftl"),
-        Language::French => include_str!("../lang/fr-FR.ftl"),
-        Language::German => include_str!("../lang/de-DE.ftl"),
-        Language::Italian => include_str!("../lang/it-IT.ftl"),
-        Language::Japanese => include_str!("../lang/ja-JP.ftl"),
-        Language::Korean => include_str!("../lang/ko-KR.ftl"),
-        Language::Norwegian => include_str!("../lang/no-NO.ftl"),
-        Language::Polish => include_str!("../lang/pl-PL.ftl"),
-        Language::PortugueseBrazilian => include_str!("../lang/pt-BR.ftl"),
-        Language::Russian => include_str!("../lang/ru-RU.ftl"),
-        Language::Spanish => include_str!("../lang/es-ES.ftl"),
-        Language::Swedish => include_str!("../lang/sv-SE.ftl"),
-        Language::Thai => include_str!("../lang/th-TH.ftl"),
-        Language::Turkish => include_str!("../lang/tr-TR.ftl"),
-        Language::Ukrainian => include_str!("../lang/uk-UA.ftl"),
-        Language::Vietnamese => include_str!("../lang/vi-VN.ftl"),
-    }
-    .to_owned();
-
+fn apply_language(bundle: &mut FluentBundle<FluentResource, IntlLangMemoizer>, language: Language) {
+    let ftl = language.ftl().to_owned();
     let res = FluentResource::try_new(ftl).expect("Failed to parse Fluent file content.");
     bundle.locales = vec![language.id()];
-
     bundle.add_resource_overriding(res);
+}
+
+fn set_language(language: Language) {
+    let mut bundle = BUNDLE.lock().unwrap();
+    apply_language(&mut bundle, language);
 
     let mut last_language = LANGUAGE.lock().unwrap();
     *last_language = language;
@@ -319,12 +323,11 @@ fn translate(id: &str) -> String {
     translate_args(id, &FluentArgs::new())
 }
 
-fn translate_args(id: &str, args: &FluentArgs) -> String {
-    let bundle = match BUNDLE.lock() {
-        Ok(x) => x,
-        Err(_) => return "fluent-cannot-lock".to_string(),
-    };
-
+fn translate_args_from_bundle(
+    bundle: &FluentBundle<FluentResource, IntlLangMemoizer>,
+    id: &str,
+    args: &FluentArgs,
+) -> String {
     let parts: Vec<&str> = id.splitn(2, '.').collect();
     let (name, attr) = if parts.len() < 2 {
         (id, None)
@@ -356,6 +359,22 @@ fn translate_args(id: &str, args: &FluentArgs) -> String {
             "${1}\n\n${2}",
         )
         .to_string()
+}
+
+fn translate_args(id: &str, args: &FluentArgs) -> String {
+    let bundle = match BUNDLE.lock() {
+        Ok(x) => x,
+        Err(_) => return "fluent-cannot-lock".to_string(),
+    };
+
+    translate_args_from_bundle(&bundle, id, args)
+}
+
+fn format_field(language: Language, text: &str) -> String {
+    match language {
+        Language::French => format!("{text} :"),
+        _ => format!("{text}:"),
+    }
 }
 
 impl Translator {
@@ -522,10 +541,7 @@ impl Translator {
 
     pub fn field(&self, text: &str) -> String {
         let language = LANGUAGE.lock().unwrap();
-        match *language {
-            Language::French => format!("{text} :"),
-            _ => format!("{text}:"),
-        }
+        format_field(*language, text)
     }
 
     pub fn field_language(&self) -> String {
@@ -1596,8 +1612,20 @@ impl Translator {
 
 #[cfg(test)]
 mod tests {
-    use crate::lang::TRANSLATOR;
     use pretty_assertions::assert_eq;
+
+    use super::*;
+    use crate::resource::config::root;
+
+    fn local_bundle_for(language: Language) -> FluentBundle<FluentResource, IntlLangMemoizer> {
+        let mut bundle = FluentBundle::new_concurrent(vec![Language::English.id()]);
+        bundle.set_use_isolating(false);
+        apply_language(&mut bundle, Language::English);
+        if language != Language::English {
+            apply_language(&mut bundle, language);
+        }
+        bundle
+    }
 
     #[test]
     fn adjusted_size() {
@@ -1606,5 +1634,437 @@ mod tests {
         assert_eq!("1.03 KiB", &TRANSLATOR.adjusted_size(1_050));
         assert_eq!("100.00 KiB", &TRANSLATOR.adjusted_size(102_400));
         assert_eq!("114.98 GiB", &TRANSLATOR.adjusted_size(123_456_789_000));
+    }
+
+    #[test]
+    fn all_languages_parse_valid_ids_ftl_and_fallback_to_english() {
+        let all_languages = [
+            Language::Arabic,
+            Language::ChineseSimplified,
+            Language::ChineseTraditional,
+            Language::Czech,
+            Language::Dutch,
+            Language::English,
+            Language::Esperanto,
+            Language::Filipino,
+            Language::Finnish,
+            Language::French,
+            Language::German,
+            Language::Italian,
+            Language::Japanese,
+            Language::Korean,
+            Language::Norwegian,
+            Language::Polish,
+            Language::PortugueseBrazilian,
+            Language::Russian,
+            Language::Spanish,
+            Language::Swedish,
+            Language::Thai,
+            Language::Turkish,
+            Language::Ukrainian,
+            Language::Vietnamese,
+        ];
+        assert_eq!(24, all_languages.len());
+
+        let empty_args = FluentArgs::new();
+        for language in all_languages {
+            let id = language.id();
+            assert!(
+                FluentResource::try_new(language.ftl().to_owned()).is_ok(),
+                "failed to parse Fluent resource for {language:?}",
+            );
+
+            let bundle = local_bundle_for(language);
+            assert_eq!(vec![id], bundle.locales);
+
+            let app_name = translate_args_from_bundle(&bundle, "ludusavi", &empty_args);
+            assert!(!app_name.is_empty());
+            assert!(!app_name.starts_with("fluent-no-"));
+        }
+
+        // Partial translation (Swedish) overrides translated keys and falls back to English for missing keys.
+        let swedish = local_bundle_for(Language::Swedish);
+        assert_eq!("Språk", translate_args_from_bundle(&swedish, "language", &empty_args));
+        assert_eq!(
+            "Keep running in the system tray when closed",
+            translate_args_from_bundle(&swedish, "close-to-tray", &empty_args),
+        );
+    }
+
+    #[test]
+    fn translate_args_handles_attributes_sentinels_and_whitespace() {
+        let english = local_bundle_for(Language::English);
+        let empty = FluentArgs::new();
+
+        // Attribute lookup (plain and with args).
+        assert_eq!(
+            "Source (original location)",
+            translate_args_from_bundle(&english, "field-redirect-source.placeholder", &empty),
+        );
+        let mut game_args = FluentArgs::new();
+        game_args.set(GAME, "Halo");
+        assert_eq!(
+            "Back up save data for Halo?",
+            translate_args_from_bundle(&english, "back-up-specific-game.confirm", &game_args),
+        );
+
+        // Missing message, missing value (attribute-only message), and missing attribute sentinels.
+        assert_eq!(
+            "fluent-no-message=nonexistent-key",
+            translate_args_from_bundle(&english, "nonexistent-key", &empty),
+        );
+        assert_eq!(
+            "fluent-no-message-value=field-redirect-source",
+            translate_args_from_bundle(&english, "field-redirect-source", &empty),
+        );
+        assert_eq!(
+            "fluent-no-attr=field-redirect-source.nonexistent",
+            translate_args_from_bundle(&english, "field-redirect-source.nonexistent", &empty),
+        );
+        assert_eq!(
+            "fluent-no-attr=ludusavi.nonexistent",
+            translate_args_from_bundle(&english, "ludusavi.nonexistent", &empty),
+        );
+
+        // Whitespace normalization collapses extra spaces and single newlines while preserving paragraph breaks.
+        let mut synthetic = FluentBundle::new_concurrent(vec![Language::English.id()]);
+        synthetic.set_use_isolating(false);
+        let res = FluentResource::try_new(
+            "\
+spaces = Hello    world   again
+single-newline =
+    First line
+    Second line
+paragraph-break =
+    First paragraph
+
+    Second paragraph
+extra-blank-lines =
+    First paragraph
+
+
+    Second paragraph
+"
+            .to_owned(),
+        )
+        .unwrap();
+        synthetic.add_resource(res).unwrap();
+
+        assert_eq!(
+            "Hello world again",
+            translate_args_from_bundle(&synthetic, "spaces", &empty),
+        );
+        assert_eq!(
+            "First line Second line",
+            translate_args_from_bundle(&synthetic, "single-newline", &empty),
+        );
+        assert_eq!(
+            "First paragraph\n\nSecond paragraph",
+            translate_args_from_bundle(&synthetic, "paragraph-break", &empty),
+        );
+        assert_eq!(
+            "First paragraph\n\nSecond paragraph",
+            translate_args_from_bundle(&synthetic, "extra-blank-lines", &empty),
+        );
+    }
+
+    #[test]
+    fn handle_error_renders_every_variant_without_sentinels() {
+        let cmd_err = CommandError::Terminated {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+        };
+        let errors = [
+            Error::ManifestInvalid {
+                why: "bad yaml".to_string(),
+                identifier: None,
+            },
+            Error::ManifestInvalid {
+                why: "bad yaml".to_string(),
+                identifier: Some("secondary".to_string()),
+            },
+            Error::ManifestCannotBeUpdated { identifier: None },
+            Error::ManifestCannotBeUpdated {
+                identifier: Some("secondary".to_string()),
+            },
+            Error::ConfigInvalid {
+                why: "bad config".to_string(),
+            },
+            Error::CliUnrecognizedGames {
+                games: vec!["Game A".to_string(), "Game B".to_string()],
+            },
+            Error::CliUnableToRequestConfirmation,
+            Error::CliBackupIdWithMultipleGames,
+            Error::CliInvalidBackupId,
+            Error::NoSaveDataFound,
+            Error::GameIsUnrecognized,
+            Error::SomeEntriesFailed,
+            Error::CannotPrepareBackupTarget {
+                path: StrictPath::new("/tmp/backup"),
+            },
+            Error::UnreadableBackupMapping {
+                path: StrictPath::new("/tmp/mapping.yaml"),
+                why: "corrupt".to_string(),
+            },
+            Error::MissingBackupMapping {
+                path: StrictPath::new("/tmp/mapping.yaml"),
+            },
+            Error::RestorationSourceInvalid {
+                path: StrictPath::new("/tmp/restore"),
+            },
+            Error::RegistryIssue,
+            Error::UnableToOpenDir(StrictPath::new("/tmp/dir")),
+            Error::UnableToOpenUrl("https://example.com".to_string()),
+            Error::RcloneUnavailable,
+            Error::CloudNotConfigured,
+            Error::CloudPathInvalid,
+            Error::UnableToConfigureCloud(cmd_err.clone()),
+            Error::UnableToSynchronizeCloud(cmd_err),
+            Error::CloudConflict,
+            Error::GameDidNotLaunch {
+                why: "not found".to_string(),
+            },
+        ];
+
+        for error in &errors {
+            let rendered = TRANSLATOR.handle_error(error);
+            assert!(!rendered.is_empty(), "empty message for {error:?}");
+            assert!(
+                !rendered.contains("fluent-no-"),
+                "missing fluent key for {error:?}: {rendered}",
+            );
+            assert!(
+                !rendered.contains("fluent-cannot-lock"),
+                "lock error for {error:?}: {rendered}",
+            );
+        }
+    }
+
+    #[test]
+    fn handle_command_error_formats_all_variants_and_stream_combinations() {
+        let launched = CommandError::Launched {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+            raw: "os error 2".to_string(),
+        };
+        assert_eq!(
+            "Command did not launch: rclone sync\n\nos error 2",
+            TRANSLATOR.handle_command_error(&launched),
+        );
+
+        let terminated = CommandError::Terminated {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+        };
+        assert_eq!(
+            "Command terminated abruptly: rclone sync",
+            TRANSLATOR.handle_command_error(&terminated),
+        );
+
+        let exited_neither = CommandError::Exited {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+            code: 1,
+            stdout: None,
+            stderr: None,
+        };
+        assert_eq!(
+            "Command failed with code 1: rclone sync",
+            TRANSLATOR.handle_command_error(&exited_neither),
+        );
+
+        let exited_stdout = CommandError::Exited {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+            code: 2,
+            stdout: Some("stdout text".to_string()),
+            stderr: None,
+        };
+        assert_eq!(
+            "Command failed with code 2: rclone sync\n\nstdout text",
+            TRANSLATOR.handle_command_error(&exited_stdout),
+        );
+
+        let exited_stderr = CommandError::Exited {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+            code: 3,
+            stdout: None,
+            stderr: Some("stderr text".to_string()),
+        };
+        assert_eq!(
+            "Command failed with code 3: rclone sync\n\nstderr text",
+            TRANSLATOR.handle_command_error(&exited_stderr),
+        );
+
+        let exited_both = CommandError::Exited {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+            code: 4,
+            stdout: Some("stdout text".to_string()),
+            stderr: Some("stderr text".to_string()),
+        };
+        assert_eq!(
+            "Command failed with code 4: rclone sync\n\nstdout text\n\nstderr text",
+            TRANSLATOR.handle_command_error(&exited_both),
+        );
+    }
+
+    #[test]
+    fn title_case_handles_empty_ascii_uppercase_and_non_ascii() {
+        assert_eq!("", title_case(""));
+        assert_eq!("Hello", title_case("hello"));
+        assert_eq!("Custom games", title_case("CUSTOM GAMES"));
+        assert_eq!("Über", title_case("über"));
+        assert_eq!("École", title_case("éCOLE"));
+    }
+
+    #[test]
+    fn language_to_string_omits_completion_only_for_english() {
+        assert_eq!("English", Language::English.to_string());
+        assert_eq!("Français (100%)", Language::French.to_string());
+        assert_eq!("Svenska (1%)", Language::Swedish.to_string());
+        assert_eq!("العربية (95%)", Language::Arabic.to_string());
+    }
+
+    #[test]
+    fn field_formats_colon_for_french_and_other_languages() {
+        assert_eq!("Name:", TRANSLATOR.field("Name"));
+        assert_eq!("Name:", format_field(Language::English, "Name"));
+        assert_eq!("Nom :", format_field(Language::French, "Nom"));
+        assert_eq!("Name:", format_field(Language::German, "Name"));
+    }
+
+    #[test]
+    fn confirm_backup_and_confirm_restore_format_all_combinations() {
+        let target = StrictPath::new("/tmp/backup");
+
+        assert_eq!(
+            "Are you sure you want to proceed with the backup? The target folder will be created:\n\n/tmp/backup",
+            TRANSLATOR.confirm_backup(&target, false, false),
+        );
+        assert_eq!(
+            "Are you sure you want to proceed with the backup? New save data will be merged into the target folder:\n\n/tmp/backup",
+            TRANSLATOR.confirm_backup(&target, true, false),
+        );
+        assert_eq!(
+            "Are you sure you want to proceed with the backup? The target folder will be created:\n\n/tmp/backup\n\nIf you haven't already, consider doing a preview first so that there are no surprises.",
+            TRANSLATOR.confirm_backup(&target, false, true),
+        );
+        assert_eq!(
+            "Are you sure you want to proceed with the backup? New save data will be merged into the target folder:\n\n/tmp/backup\n\nIf you haven't already, consider doing a preview first so that there are no surprises.",
+            TRANSLATOR.confirm_backup(&target, true, true),
+        );
+
+        assert_eq!(
+            "Are you sure you want to proceed with the restoration? This will overwrite any current files with the backups from here:\n\n/tmp/backup",
+            TRANSLATOR.confirm_restore(&target, false),
+        );
+        assert_eq!(
+            "Are you sure you want to proceed with the restoration? This will overwrite any current files with the backups from here:\n\n/tmp/backup\n\nIf you haven't already, consider doing a preview first so that there are no surprises.",
+            TRANSLATOR.confirm_restore(&target, true),
+        );
+    }
+
+    #[test]
+    fn confirm_add_missing_roots_formats_standard_and_lutris_roots() {
+        assert_eq!("Add these roots?\n", TRANSLATOR.confirm_add_missing_roots(&[]));
+
+        let roots = [
+            Root::new("/steam", Store::Steam),
+            Root::Lutris(root::Lutris {
+                path: StrictPath::new("/lutris"),
+                database: None,
+            }),
+            Root::Lutris(root::Lutris {
+                path: StrictPath::new("/lutris-db"),
+                database: Some(StrictPath::new("/var/pga.db")),
+            }),
+        ];
+        assert_eq!(
+            "Add these roots?\n\n[Steam] /steam \n[Lutris] /lutris \n[Lutris] /lutris-db  + /var/pga.db",
+            TRANSLATOR.confirm_add_missing_roots(&roots),
+        );
+    }
+
+    #[test]
+    fn processed_games_and_processed_bytes_handle_full_and_subset_status() {
+        assert_eq!(
+            "0 games",
+            TRANSLATOR.processed_games(&OperationStatus {
+                total_games: 0,
+                processed_games: 0,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            "1 game",
+            TRANSLATOR.processed_games(&OperationStatus {
+                total_games: 1,
+                processed_games: 1,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            "3 games",
+            TRANSLATOR.processed_games(&OperationStatus {
+                total_games: 3,
+                processed_games: 3,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            "0 of 1 game",
+            TRANSLATOR.processed_games(&OperationStatus {
+                total_games: 1,
+                processed_games: 0,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            "2 of 5 games",
+            TRANSLATOR.processed_games(&OperationStatus {
+                total_games: 5,
+                processed_games: 2,
+                ..Default::default()
+            }),
+        );
+
+        assert_eq!(
+            "100.00 KiB",
+            TRANSLATOR.processed_bytes(&OperationStatus {
+                total_bytes: 102_400,
+                processed_bytes: 102_400,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            "1.03 KiB of 100.00 KiB",
+            TRANSLATOR.processed_bytes(&OperationStatus {
+                total_bytes: 102_400,
+                processed_bytes: 1_050,
+                ..Default::default()
+            }),
+        );
+    }
+
+    #[test]
+    fn manifest_error_messages_handle_optional_identifier() {
+        assert_eq!(
+            "Error: The manifest file is invalid.\nbad yaml",
+            TRANSLATOR.manifest_is_invalid("bad yaml", None),
+        );
+        assert_eq!(
+            "Error: The manifest file is invalid. (custom.yaml)\nbad yaml",
+            TRANSLATOR.manifest_is_invalid("bad yaml", Some("custom.yaml")),
+        );
+        assert_eq!(
+            "Error: Unable to check for an update to the manifest file. Is your Internet connection down?",
+            TRANSLATOR.manifest_cannot_be_updated(None),
+        );
+        assert_eq!(
+            "Error: Unable to check for an update to the manifest file. Is your Internet connection down? (https://example.com/manifest.yaml)",
+            TRANSLATOR.manifest_cannot_be_updated(Some("https://example.com/manifest.yaml")),
+        );
     }
 }

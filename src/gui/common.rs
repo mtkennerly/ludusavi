@@ -1014,3 +1014,463 @@ impl TreeNodeKey {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use pretty_assertions::assert_eq;
+    use velcro::hash_set;
+
+    use super::*;
+
+    #[test]
+    fn operation_lifecycle_predicates_and_cancel() {
+        let mut idle = Operation::Idle;
+        assert!(idle.idle());
+        assert!(idle.preview());
+        assert!(!idle.full());
+        assert_eq!(idle.games(), None);
+        assert!(!idle.games_specified());
+        assert!(!idle.is_cloud_active());
+        assert_eq!(idle.errors(), None);
+        assert_eq!(idle.cloud_changes(), 0);
+        assert_eq!(idle.syncable_games(), None);
+        assert!(!idle.should_force_new_full_backups());
+        idle.flag_cancel();
+        idle.push_error(Error::CloudConflict);
+        idle.add_cloud_change();
+        idle.set_force_new_full_backups(true);
+        idle.add_syncable_game("g1".to_string());
+        assert_eq!(idle, Operation::Idle);
+
+        let mut backup_full_preview = Operation::new_backup(Finality::Preview, None);
+        assert!(!backup_full_preview.idle());
+        assert!(backup_full_preview.preview());
+        assert!(backup_full_preview.full());
+        assert_eq!(backup_full_preview.games(), None);
+        assert!(!backup_full_preview.games_specified());
+        backup_full_preview.set_force_new_full_backups(true);
+        assert!(backup_full_preview.should_force_new_full_backups());
+        backup_full_preview.add_syncable_game("g1".to_string());
+        assert_eq!(backup_full_preview.syncable_games(), Some(&hash_set!["g1".to_string()]));
+        backup_full_preview.add_cloud_change();
+        assert_eq!(backup_full_preview.cloud_changes(), 1);
+        backup_full_preview.flag_cancel();
+        assert!(matches!(
+            backup_full_preview,
+            Operation::Backup { cancelling: true, .. }
+        ));
+
+        let backup_empty_group = Operation::new_backup(Finality::Final, Some(GameSelection::group(HashSet::new())));
+        assert!(!backup_empty_group.preview());
+        assert!(!backup_empty_group.full());
+        assert!(!backup_empty_group.games_specified());
+
+        let single = GameSelection::single("g1".to_string());
+        let backup_single = Operation::new_backup(Finality::Final, Some(single.clone()));
+        assert!(!backup_single.preview());
+        assert!(!backup_single.full());
+        assert!(backup_single.games_specified());
+        assert_eq!(backup_single.games(), Some(&single));
+
+        let mut restore_full = Operation::new_restore(Finality::Final, None);
+        assert!(!restore_full.idle());
+        assert!(!restore_full.preview());
+        assert!(restore_full.full());
+        assert!(!restore_full.games_specified());
+        restore_full.add_cloud_change();
+        assert_eq!(restore_full.cloud_changes(), 1);
+        restore_full.push_error(Error::CloudConflict);
+        assert_eq!(restore_full.errors(), Some(&vec![Error::CloudConflict]));
+        restore_full.flag_cancel();
+        assert!(matches!(restore_full, Operation::Restore { cancelling: true, .. }));
+
+        let restore_empty_group = Operation::new_restore(Finality::Preview, Some(GameSelection::group(HashSet::new())));
+        assert!(restore_empty_group.preview());
+        assert!(!restore_empty_group.full());
+        assert!(!restore_empty_group.games_specified());
+
+        let restore_single = Operation::new_restore(Finality::Preview, Some(single.clone()));
+        assert!(restore_single.games_specified());
+        assert_eq!(restore_single.games(), Some(&single));
+
+        let mut validate = Operation::new_validate_backups();
+        assert!(!validate.idle());
+        assert!(validate.preview());
+        assert!(validate.full());
+        assert_eq!(validate.games(), None);
+        assert!(!validate.games_specified());
+        assert!(!validate.is_cloud_active());
+        assert_eq!(validate.errors(), None);
+        validate.flag_cancel();
+        assert!(matches!(validate, Operation::ValidateBackups { cancelling: true, .. }));
+
+        let mut cloud_preview = Operation::new_cloud(SyncDirection::Upload, Finality::Preview);
+        assert!(!cloud_preview.idle());
+        assert!(cloud_preview.preview());
+        assert!(cloud_preview.full());
+        assert_eq!(cloud_preview.games(), None);
+        assert!(!cloud_preview.games_specified());
+        assert!(cloud_preview.is_cloud_active());
+        assert!(!cloud_preview.integrated_checking_cloud());
+        assert!(!cloud_preview.integrated_syncing_cloud());
+        cloud_preview.add_cloud_change();
+        assert_eq!(cloud_preview.cloud_changes(), 1);
+        cloud_preview.push_error(Error::CloudNotConfigured);
+        assert_eq!(cloud_preview.errors(), Some(&vec![Error::CloudNotConfigured]));
+        cloud_preview.flag_cancel();
+        assert!(matches!(cloud_preview, Operation::Cloud { cancelling: true, .. }));
+
+        let cloud_final = Operation::new_cloud(SyncDirection::Download, Finality::Final);
+        assert!(!cloud_final.preview());
+    }
+
+    #[test]
+    fn operation_integrated_cloud_state_machine() {
+        // Final backup: check cloud (synced) -> should_sync_cloud_after -> sync cloud -> done.
+        let mut op = Operation::new_backup(Finality::Final, None);
+        assert!(!op.is_cloud_active());
+        assert!(!op.integrated_checking_cloud());
+        assert!(!op.integrated_syncing_cloud());
+        assert!(!op.should_sync_cloud_after());
+
+        // Transition while neither checking nor syncing is a no-op.
+        op.transition_from_cloud_step(false);
+        assert_eq!(op.errors(), Some(&vec![]));
+
+        op.update_integrated_cloud(Finality::Preview);
+        assert!(op.is_cloud_active());
+        assert!(op.integrated_checking_cloud());
+        assert!(!op.integrated_syncing_cloud());
+
+        op.transition_from_cloud_step(true);
+        assert!(!op.is_cloud_active());
+        assert!(!op.integrated_checking_cloud());
+        assert!(op.should_sync_cloud_after());
+        assert_eq!(op.errors(), Some(&vec![]));
+
+        op.update_integrated_cloud(Finality::Final);
+        assert!(op.is_cloud_active());
+        assert!(!op.integrated_checking_cloud());
+        assert!(op.integrated_syncing_cloud());
+
+        // Finishing the sync step clears syncing_cloud without pushing CloudConflict.
+        op.transition_from_cloud_step(false);
+        assert!(!op.is_cloud_active());
+        assert!(!op.integrated_syncing_cloud());
+        assert_eq!(op.errors(), Some(&vec![]));
+
+        // Final backup: cloud conflict during check records error and disables post-sync.
+        let mut conflict = Operation::new_backup(Finality::Final, None);
+        conflict.update_integrated_cloud(Finality::Preview);
+        conflict.transition_from_cloud_step(false);
+        assert!(!conflict.is_cloud_active());
+        assert!(!conflict.should_sync_cloud_after());
+        assert_eq!(conflict.errors(), Some(&vec![Error::CloudConflict]));
+
+        // Preview backup: synced check still keeps should_sync_cloud_after false.
+        let mut preview = Operation::new_backup(Finality::Preview, None);
+        preview.update_integrated_cloud(Finality::Preview);
+        preview.transition_from_cloud_step(true);
+        assert!(!preview.is_cloud_active());
+        assert!(!preview.should_sync_cloud_after());
+        assert_eq!(preview.errors(), Some(&vec![]));
+
+        preview.update_integrated_cloud(Finality::Preview);
+        preview.transition_from_cloud_step(false);
+        assert!(!preview.should_sync_cloud_after());
+        assert_eq!(preview.errors(), Some(&vec![Error::CloudConflict]));
+
+        // Restore: Finality::Final does nothing; Finality::Preview sets checking_cloud.
+        let mut restore = Operation::new_restore(Finality::Final, None);
+        restore.update_integrated_cloud(Finality::Final);
+        assert!(!restore.is_cloud_active());
+
+        restore.update_integrated_cloud(Finality::Preview);
+        assert!(restore.is_cloud_active());
+        assert!(restore.integrated_checking_cloud());
+        assert!(!restore.integrated_syncing_cloud());
+        restore.transition_from_cloud_step(false);
+        assert!(!restore.is_cloud_active());
+        assert!(!restore.integrated_checking_cloud());
+        assert_eq!(restore.errors(), Some(&vec![]));
+
+        // Idle, ValidateBackups, and Cloud ignore integrated cloud transitions.
+        let mut idle = Operation::Idle;
+        idle.update_integrated_cloud(Finality::Preview);
+        idle.transition_from_cloud_step(false);
+        assert!(!idle.is_cloud_active());
+
+        let mut validate = Operation::new_validate_backups();
+        validate.update_integrated_cloud(Finality::Preview);
+        validate.transition_from_cloud_step(false);
+        assert!(!validate.is_cloud_active());
+
+        let mut cloud = Operation::new_cloud(SyncDirection::Upload, Finality::Final);
+        cloud.update_integrated_cloud(Finality::Preview);
+        cloud.transition_from_cloud_step(false);
+        assert!(cloud.is_cloud_active());
+    }
+
+    #[test]
+    fn operation_active_games_tracking() {
+        let mut idle = Operation::Idle;
+        assert!(idle.active_games().is_none());
+        idle.add_active_game("g1".to_string());
+        idle.remove_active_game("g1");
+        assert!(idle.active_games().is_none());
+
+        let mut cloud = Operation::new_cloud(SyncDirection::Upload, Finality::Final);
+        assert!(cloud.active_games().is_none());
+        cloud.add_active_game("g1".to_string());
+        cloud.remove_active_game("g1");
+        assert!(cloud.active_games().is_none());
+
+        for mut op in [
+            Operation::new_backup(Finality::Preview, None),
+            Operation::new_restore(Finality::Preview, None),
+        ] {
+            assert_eq!(op.active_games().map(|x| x.len()), Some(0));
+            op.add_active_game("g1".to_string());
+            op.add_active_game("g2".to_string());
+            assert!(
+                op.active_games()
+                    .is_some_and(|x| x.contains_key("g1") && x.contains_key("g2"))
+            );
+            op.remove_active_game("g1");
+            assert!(
+                op.active_games()
+                    .is_some_and(|x| !x.contains_key("g1") && x.contains_key("g2"))
+            );
+        }
+    }
+
+    #[test]
+    fn game_selection_methods() {
+        let single = GameSelection::single("Alpha".to_string());
+        assert!(single.is_single());
+        assert!(!single.is_empty());
+        assert!(single.contains("Alpha"));
+        assert!(!single.contains("Beta"));
+        assert_eq!(single.iter().cloned().collect::<Vec<_>>(), vec!["Alpha".to_string()]);
+
+        let empty_group = GameSelection::group(HashSet::new());
+        assert!(!empty_group.is_single());
+        assert!(empty_group.is_empty());
+        assert!(!empty_group.contains("Alpha"));
+        assert_eq!(empty_group.iter().count(), 0);
+
+        let group = GameSelection::group(hash_set!["Alpha".to_string(), "Beta".to_string()]);
+        assert!(!group.is_single());
+        assert!(!group.is_empty());
+        assert!(group.contains("Alpha"));
+        assert!(group.contains("Beta"));
+        assert!(!group.contains("Gamma"));
+        assert_eq!(
+            group.iter().cloned().collect::<HashSet<_>>(),
+            hash_set!["Alpha".to_string(), "Beta".to_string()]
+        );
+    }
+
+    #[test]
+    fn game_action_options_matrix() {
+        // Backup, idle, non-custom, known game.
+        assert_eq!(
+            GameAction::options(ScanKind::Backup, false, false, false, false, false),
+            vec![
+                GameAction::PreviewBackup,
+                GameAction::Backup { confirm: true },
+                GameAction::Customize,
+                GameAction::MakeAlias,
+                GameAction::Wiki,
+            ]
+        );
+
+        // Backup ignores has_backups and locked; operating hides Preview/Backup; customized hides Customize; invented hides Wiki.
+        assert_eq!(
+            GameAction::options(ScanKind::Backup, true, true, true, true, true),
+            vec![GameAction::MakeAlias]
+        );
+
+        // Restore never includes Customize, and omits Comment/Lock/Unlock when has_backups is false.
+        assert_eq!(
+            GameAction::options(ScanKind::Restore, false, false, false, false, false),
+            vec![
+                GameAction::PreviewRestore,
+                GameAction::Restore { confirm: true },
+                GameAction::MakeAlias,
+                GameAction::Wiki,
+            ]
+        );
+
+        // Restore with unlocked backups includes Comment and Lock.
+        assert_eq!(
+            GameAction::options(ScanKind::Restore, false, false, false, true, false),
+            vec![
+                GameAction::PreviewRestore,
+                GameAction::Restore { confirm: true },
+                GameAction::MakeAlias,
+                GameAction::Comment,
+                GameAction::Lock,
+                GameAction::Wiki,
+            ]
+        );
+
+        // Restore while operating with locked backups on an invented game includes MakeAlias, Comment, Unlock.
+        assert_eq!(
+            GameAction::options(ScanKind::Restore, true, true, true, true, true),
+            vec![GameAction::MakeAlias, GameAction::Comment, GameAction::Unlock]
+        );
+    }
+
+    #[test]
+    fn message_browsed_dir_and_file() {
+        assert!(matches!(
+            Message::browsed_dir(BrowseSubject::BackupTarget, None),
+            Message::Ignore
+        ));
+        assert!(matches!(
+            Message::browsed_file(BrowseFileSubject::RcloneExecutable, None),
+            Message::Ignore
+        ));
+
+        let glob_path = PathBuf::from("/games/my [1]*?/saves");
+        let raw = crate::path::render_pathbuf(&glob_path);
+        let escaped = globetter::Pattern::escape(&raw);
+        assert_ne!(raw, escaped);
+
+        assert!(matches!(
+            Message::browsed_dir(BrowseSubject::BackupTarget, Some(glob_path.clone())),
+            Message::Config { event: config::Event::BackupTarget(p) } if p == raw
+        ));
+        assert!(matches!(
+            Message::browsed_dir(BrowseSubject::RestoreSource, Some(glob_path.clone())),
+            Message::Config { event: config::Event::RestoreSource(p) } if p == raw
+        ));
+        assert!(matches!(
+            Message::browsed_dir(BrowseSubject::Root(2), Some(glob_path.clone())),
+            Message::Config { event: config::Event::Root(EditAction::Change(2, p)) } if p == escaped
+        ));
+        assert!(matches!(
+            Message::browsed_dir(BrowseSubject::CustomGameFile(1, 3), Some(glob_path.clone())),
+            Message::Config { event: config::Event::CustomGameFile(1, EditAction::Change(3, p)) } if p == escaped
+        ));
+        assert!(matches!(
+            Message::browsed_dir(BrowseSubject::RedirectSource(0), Some(glob_path.clone())),
+            Message::Config {
+                event: config::Event::Redirect(EditAction::Change(0, p), Some(RedirectEditActionField::Source))
+            } if p == raw
+        ));
+        assert!(matches!(
+            Message::browsed_dir(BrowseSubject::RedirectTarget(1), Some(glob_path.clone())),
+            Message::Config {
+                event: config::Event::Redirect(EditAction::Change(1, p), Some(RedirectEditActionField::Target))
+            } if p == raw
+        ));
+        assert!(matches!(
+            Message::browsed_dir(BrowseSubject::BackupFilterIgnoredPath(4), Some(glob_path.clone())),
+            Message::Config {
+                event: config::Event::BackupFilterIgnoredPath(EditAction::Change(4, p))
+            } if p == raw
+        ));
+
+        let file_path = PathBuf::from("/tools/rclone");
+        let expected_strict = StrictPath::from(file_path.clone());
+        for subject in [
+            BrowseFileSubject::RcloneExecutable,
+            BrowseFileSubject::RootLutrisDatabase(0),
+            BrowseFileSubject::SecondaryManifest(1),
+            BrowseFileSubject::CustomGameExecutable(2, 3),
+        ] {
+            assert!(matches!(
+                Message::browsed_file(subject.clone(), Some(file_path.clone())),
+                Message::SelectedFile(s, p) if s == subject && p == expected_strict
+            ));
+        }
+    }
+
+    #[test]
+    fn watch_status_has_display_info() {
+        // Default has index_built == false, so it displays status info.
+        assert!(WatchStatus::default().has_display_info());
+
+        let built_empty = WatchStatus {
+            index_built: true,
+            ..Default::default()
+        };
+        assert!(!built_empty.has_display_info());
+
+        assert!(
+            WatchStatus {
+                index_built: true,
+                running_games: vec!["Game A".to_string()],
+                ..Default::default()
+            }
+            .has_display_info()
+        );
+
+        assert!(
+            WatchStatus {
+                index_built: true,
+                pending_games: vec!["Game B".to_string()],
+                ..Default::default()
+            }
+            .has_display_info()
+        );
+
+        assert!(
+            WatchStatus {
+                index_built: true,
+                last_backup: Some(LastAutomaticBackup {
+                    games: vec!["Game C".to_string()],
+                    when: chrono::Local::now(),
+                    outcome: AutomaticBackupOutcome::Updated,
+                }),
+                ..Default::default()
+            }
+            .has_display_info()
+        );
+    }
+
+    #[test]
+    fn undo_subject_privacy() {
+        assert_eq!(
+            UndoSubject::ModalField(ModalInputKind::Password).privacy(),
+            Privacy::Private
+        );
+
+        for subject in [
+            UndoSubject::BackupTarget,
+            UndoSubject::RestoreSource,
+            UndoSubject::BackupSearchGameName,
+            UndoSubject::RestoreSearchGameName,
+            UndoSubject::CustomGamesSearchGameName,
+            UndoSubject::RootPath(0),
+            UndoSubject::RootLutrisDatabase(0),
+            UndoSubject::SecondaryManifest(0),
+            UndoSubject::RedirectSource(0),
+            UndoSubject::RedirectTarget(0),
+            UndoSubject::CustomGameName(0),
+            UndoSubject::CustomGameAlias(0),
+            UndoSubject::CustomGameFile(0, 0),
+            UndoSubject::CustomGameRegistry(0, 0),
+            UndoSubject::CustomGameInstallDir(0, 0),
+            UndoSubject::CustomGameWinePrefix(0, 0),
+            UndoSubject::CustomGameExecutable(0, 0),
+            UndoSubject::BackupFilterIgnoredPath(0),
+            UndoSubject::BackupFilterIgnoredRegistry(0),
+            UndoSubject::RcloneExecutable,
+            UndoSubject::RcloneArguments,
+            UndoSubject::CloudRemoteId,
+            UndoSubject::CloudPath,
+            UndoSubject::BackupComment("Game".to_string()),
+            UndoSubject::ModalField(ModalInputKind::Url),
+            UndoSubject::ModalField(ModalInputKind::Host),
+            UndoSubject::ModalField(ModalInputKind::Port),
+            UndoSubject::ModalField(ModalInputKind::Username),
+        ] {
+            assert_eq!(subject.privacy(), Privacy::Public, "expected Public for {subject:?}");
+        }
+    }
+}

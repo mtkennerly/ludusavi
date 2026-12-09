@@ -1917,4 +1917,402 @@ game:
         );
         assert_eq!(SteamMetadata::default(), manifest.0["game"].steam);
     }
+
+    #[test]
+    fn can_incorporate_custom_game_as_extend() {
+        let mut manifest = Manifest::load_from_string(
+            r#"
+            game:
+              files:
+                <home>/existing.dat:
+                  tags: [save]
+              installDir:
+                OldDir: {}
+              launch:
+                <base>/old.exe:
+                  - when:
+                      - os: windows
+              registry:
+                HKEY_CURRENT_USER\Software\Old:
+                  tags: [config]
+              steam:
+                id: 123
+              cloud:
+                steam: true
+            "#,
+        )
+        .unwrap();
+        let stored = manifest.0.get_mut("game").unwrap();
+        stored.sources.insert(Source::Primary);
+        stored.wine_prefix = vec![s("/prefix/existing")];
+
+        manifest.add_custom_game(CustomGame {
+            name: s("game"),
+            ignore: false,
+            integration: Integration::Extend,
+            alias: Some(s("other")),
+            prefer_alias: false,
+            files: vec![s("<home>/existing.dat"), s("<home>/extra.dat")],
+            registry: vec![s(r"HKEY_CURRENT_USER\Software\New")],
+            install_dir: vec![s("NewDir")],
+            wine_prefix: vec![s("/prefix/custom")],
+            executables: vec![s("<base>/old.exe"), s("<base>/new.exe")],
+            expanded: false,
+        });
+
+        assert_eq!(
+            Game {
+                alias: Some(s("other")),
+                files: btree_map! {
+                    s("<home>/existing.dat"): GameFileEntry {
+                        tags: btree_set![Tag::Save],
+                        ..Default::default()
+                    },
+                    s("<home>/extra.dat"): GameFileEntry::default(),
+                },
+                install_dir: btree_map! {
+                    s("OldDir"): GameInstallDirEntry::default(),
+                    s("NewDir"): GameInstallDirEntry::default(),
+                },
+                launch: btree_map! {
+                    s("<base>/old.exe"): vec![GameLaunchEntry {
+                        when: btree_set![GameLaunchConstraint { os: Some(Os::Windows) }],
+                    }],
+                    s("<base>/new.exe"): vec![],
+                },
+                registry: btree_map! {
+                    s(r"HKEY_CURRENT_USER\Software\Old"): GameRegistryEntry {
+                        tags: btree_set![Tag::Config],
+                        ..Default::default()
+                    },
+                    s(r"HKEY_CURRENT_USER\Software\New"): GameRegistryEntry::default(),
+                },
+                steam: SteamMetadata { id: Some(123) },
+                cloud: CloudMetadata::default(),
+                sources: BTreeSet::from([Source::Primary, Source::Custom]),
+                wine_prefix: vec![s("/prefix/existing"), s("/prefix/custom")],
+                ..Default::default()
+            },
+            manifest.0["game"],
+        );
+    }
+
+    #[test]
+    fn add_custom_games_skips_ignored_empty_and_outer_whitespace_names() {
+        let config = Config {
+            custom_games: vec![
+                CustomGame {
+                    name: s(""),
+                    files: vec![s("/a")],
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s(" leading"),
+                    files: vec![s("/b")],
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s("trailing "),
+                    files: vec![s("/c")],
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s("ignored"),
+                    ignore: true,
+                    files: vec![s("/d")],
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s("valid"),
+                    files: vec![s("/e")],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut manifest = Manifest::default();
+        manifest.add_custom_games(&config);
+
+        assert_eq!(btree_set![s("valid")], manifest.0.keys().cloned().collect());
+    }
+
+    #[test]
+    fn incorporate_extensions_clears_primary_manifest_when_disabled() {
+        use crate::resource::config::SecondaryManifestConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secondary_path = dir.path().join("secondary.yaml");
+        std::fs::write(
+            &secondary_path,
+            r#"
+secondary-game:
+  files:
+    <home>/sec.dat: {}
+"#,
+        )
+        .unwrap();
+
+        let config = Config {
+            manifest: ManifestConfig {
+                enable: false,
+                secondary: vec![SecondaryManifestConfig::Local {
+                    path: StrictPath::from(secondary_path),
+                    enable: true,
+                    integration: Integration::Extend,
+                }],
+                ..Default::default()
+            },
+            custom_games: vec![CustomGame {
+                name: s("custom-game"),
+                files: vec![s("<home>/custom.dat")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut manifest = Manifest::load_from_string(
+            r#"
+            primary-game:
+              files:
+                <home>/primary.dat: {}
+            "#,
+        )
+        .unwrap();
+        manifest.incorporate_extensions(&config);
+
+        assert_eq!(
+            btree_set![s("custom-game"), s("secondary-game")],
+            manifest.0.keys().cloned().collect(),
+        );
+    }
+
+    #[test]
+    fn processable_games_and_primary_titles_filter_aliases_and_empty_entries() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            empty: {}
+            launch-only:
+              launch:
+                <base>/game.exe: []
+            alias-game:
+              alias: with-files
+              files:
+                <home>/ignored.dat: {}
+            with-files:
+              files:
+                <home>/save.dat: {}
+            with-registry:
+              registry:
+                HKEY_CURRENT_USER\Software\Game: {}
+            steam-only:
+              steam:
+                id: 10
+            gog-only:
+              gog:
+                id: 20
+            id-only-flatpak:
+              id:
+                flatpak: org.example.Game
+            id-only-lutris:
+              id:
+                lutris: some-slug
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            btree_set![
+                s("gog-only"),
+                s("id-only-flatpak"),
+                s("id-only-lutris"),
+                s("steam-only"),
+                s("with-files"),
+                s("with-registry"),
+            ],
+            manifest.processable_titles().cloned().collect(),
+        );
+        assert_eq!(
+            manifest.processable_titles().cloned().collect::<BTreeSet<_>>(),
+            manifest.processable_games().map(|(k, _)| k.clone()).collect(),
+        );
+        assert_eq!(
+            btree_set![
+                s("empty"),
+                s("gog-only"),
+                s("id-only-flatpak"),
+                s("id-only-lutris"),
+                s("launch-only"),
+                s("steam-only"),
+                s("with-files"),
+                s("with-registry"),
+            ],
+            manifest.primary_titles(),
+        );
+    }
+
+    #[test]
+    fn aliases_detects_cycles_and_broken_targets() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            target: {}
+            good:
+              alias: target
+            broken:
+              alias: nonexistent
+            self-cycle:
+              alias: self-cycle
+            cycle-a:
+              alias: cycle-b
+            cycle-b:
+              alias: cycle-a
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            hash_map! {
+                s("good"): s("target"),
+            },
+            manifest.aliases(),
+        );
+    }
+
+    #[test]
+    fn should_update_checks_force_missing_file_missing_cache_and_24h_boundary() {
+        crate::resource::with_temp_config_dir(|_dir| {
+            let url = "https://example.com/secondary.yaml";
+            let now = chrono::offset::Utc::now();
+
+            let recent_cache = btree_map! {
+                s(url): cache::Manifest {
+                    etag: Some(s("e1")),
+                    checked: Some(now - chrono::TimeDelta::hours(23) - chrono::TimeDelta::minutes(59)),
+                    updated: None,
+                },
+            };
+
+            // Force always triggers update even with recent cache.
+            assert!(Manifest::should_update(url, &recent_cache, true, false));
+
+            // Missing file triggers update even with recent cache.
+            assert!(Manifest::should_update(url, &recent_cache, false, false));
+
+            // Create the cached file on disk.
+            let file_path = Manifest::path_for(url, false);
+            file_path.create_parent_dir().unwrap();
+            file_path.write_with_content("game: {}\n").unwrap();
+
+            // Missing cache entry triggers update.
+            assert!(Manifest::should_update(url, &cache::Manifests::new(), false, false));
+
+            // Cache entry without `checked` timestamp defaults to epoch (>= 24h) -> update.
+            let unchecked_cache = btree_map! {
+                s(url): cache::Manifest {
+                    etag: None,
+                    checked: None,
+                    updated: None,
+                },
+            };
+            assert!(Manifest::should_update(url, &unchecked_cache, false, false));
+
+            // Checked < 24h ago does NOT trigger update.
+            assert!(!Manifest::should_update(url, &recent_cache, false, false));
+
+            // Force overrides recent cache when file exists too.
+            assert!(Manifest::should_update(url, &recent_cache, true, false));
+
+            // Checked >= 24h ago triggers update.
+            let stale_cache = btree_map! {
+                s(url): cache::Manifest {
+                    etag: Some(s("e1")),
+                    checked: Some(now - chrono::TimeDelta::hours(24)),
+                    updated: None,
+                },
+            };
+            assert!(Manifest::should_update(url, &stale_cache, false, false));
+        });
+    }
+
+    #[test]
+    fn file_name_for_handles_primary_and_secondary_urls() {
+        assert_eq!(
+            "manifest.yaml",
+            Manifest::file_name_for("https://example.com/any.yaml", true),
+        );
+        assert_eq!(
+            "manifest-https___example.com_sub_extra.yaml",
+            Manifest::file_name_for("https://example.com/sub/extra.yaml", false),
+        );
+        assert_eq!(
+            "manifest-https___example.com_data.yaml",
+            Manifest::file_name_for("https://example.com/data", false),
+        );
+    }
+
+    #[test]
+    fn load_cached_returns_empty_manifest_when_file_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+
+        assert_eq!(Manifest::default(), Manifest::load_cached(&yaml, &cache).unwrap());
+        assert!(!cache.exists());
+    }
+
+    #[test]
+    fn normalize_relative_paths_rewrites_files_and_launch_entries() {
+        let mut game = Game {
+            files: btree_map! {
+                s("./a.sav"): GameFileEntry::default(),
+                s(r".\b.sav"): GameFileEntry::default(),
+                s("../c.sav"): GameFileEntry::default(),
+                s(r"..\d.sav"): GameFileEntry::default(),
+                s("<home>/e.sav"): GameFileEntry::default(),
+            },
+            launch: btree_map! {
+                s("./bin/game"): vec![],
+                s(r".\bin\game.exe"): vec![],
+                s("../launcher"): vec![],
+                s(r"..\launcher.exe"): vec![],
+                s("/abs/game"): vec![],
+            },
+            ..Default::default()
+        };
+
+        game.normalize_relative_paths();
+
+        assert_eq!(
+            btree_map! {
+                s("<base>/a.sav"): GameFileEntry::default(),
+                s("<base>/b.sav"): GameFileEntry::default(),
+                s("<base>/../c.sav"): GameFileEntry::default(),
+                s("<base>/../d.sav"): GameFileEntry::default(),
+                s("<home>/e.sav"): GameFileEntry::default(),
+            },
+            game.files,
+        );
+        assert_eq!(
+            btree_map! {
+                s("<base>/bin/game"): vec![],
+                s(r"<base>/bin\game.exe"): vec![],
+                s("<base>/../launcher"): vec![],
+                s("<base>/../launcher.exe"): vec![],
+                s("/abs/game"): vec![],
+            },
+            game.launch,
+        );
+    }
+
+    #[test]
+    fn os_from_str_maps_known_and_unknown_values() {
+        assert_eq!(Os::Windows, Os::from("windows"));
+        assert_eq!(Os::Windows, Os::from("Windows"));
+        assert_eq!(Os::Linux, Os::from("linux"));
+        assert_eq!(Os::Linux, Os::from("LINUX"));
+        assert_eq!(Os::Mac, Os::from("mac"));
+        assert_eq!(Os::Mac, Os::from("MacOS"));
+        assert_eq!(Os::Mac, Os::from("macos"));
+        assert_eq!(Os::Other, Os::from("freebsd"));
+        assert_eq!(Os::Other, Os::from(""));
+    }
 }

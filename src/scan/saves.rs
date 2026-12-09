@@ -277,4 +277,138 @@ mod tests {
             .change(ScanKind::Backup)
         );
     }
+
+    #[test]
+    fn scanned_file_paths_in_backup_mode() {
+        let scan_key = StrictPath::new("/live/save.dat");
+        let redirected = StrictPath::new("/redirect/save.dat");
+
+        let direct = ScannedFile::new(10, "h1");
+        assert_eq!(ScanKind::Backup, direct.scan_kind());
+        assert_eq!(&scan_key, direct.original_path(&scan_key));
+        assert_eq!(&scan_key, direct.effective(&scan_key));
+        assert_eq!("/live/save.dat", direct.mapping_key(&scan_key));
+        assert_eq!("/live/save.dat", direct.readable(&scan_key, ScanKind::Backup));
+        assert_eq!(None, direct.alt(&scan_key, ScanKind::Backup));
+        assert_eq!(None, direct.alt_readable(&scan_key, ScanKind::Backup));
+
+        let with_redirect = ScannedFile {
+            redirected: Some(redirected.clone()),
+            ..ScannedFile::new(10, "h1")
+        };
+        assert_eq!(ScanKind::Backup, with_redirect.scan_kind());
+        assert_eq!(&scan_key, with_redirect.original_path(&scan_key));
+        assert_eq!(&redirected, with_redirect.effective(&scan_key));
+        assert_eq!("/redirect/save.dat", with_redirect.mapping_key(&scan_key));
+        assert_eq!("/live/save.dat", with_redirect.readable(&scan_key, ScanKind::Backup));
+        assert_eq!(Some(&redirected), with_redirect.alt(&scan_key, ScanKind::Backup));
+        assert_eq!(
+            Some("/redirect/save.dat".to_string()),
+            with_redirect.alt_readable(&scan_key, ScanKind::Backup)
+        );
+    }
+
+    #[test]
+    fn scanned_file_paths_in_restore_mode() {
+        let scan_key = StrictPath::new("/backup/drive-0/live/save.dat");
+        let original = StrictPath::new("/live/save.dat");
+        let redirected = StrictPath::new("/redirect/save.dat");
+
+        let direct = ScannedFile {
+            original_path: Some(original.clone()),
+            ..ScannedFile::new(10, "h1")
+        };
+        assert_eq!(ScanKind::Restore, direct.scan_kind());
+        assert_eq!(&original, direct.original_path(&scan_key));
+        assert_eq!(&original, direct.effective(&scan_key));
+        assert_eq!("/live/save.dat", direct.mapping_key(&scan_key));
+        assert_eq!("/live/save.dat", direct.readable(&scan_key, ScanKind::Restore));
+        assert_eq!(None, direct.alt(&scan_key, ScanKind::Restore));
+        assert_eq!(None, direct.alt_readable(&scan_key, ScanKind::Restore));
+
+        let with_redirect = ScannedFile {
+            original_path: Some(original.clone()),
+            redirected: Some(redirected.clone()),
+            ..ScannedFile::new(10, "h1")
+        };
+        assert_eq!(ScanKind::Restore, with_redirect.scan_kind());
+        assert_eq!(&original, with_redirect.original_path(&scan_key));
+        assert_eq!(&redirected, with_redirect.effective(&scan_key));
+        assert_eq!("/redirect/save.dat", with_redirect.mapping_key(&scan_key));
+        assert_eq!(
+            "/redirect/save.dat",
+            with_redirect.readable(&scan_key, ScanKind::Restore)
+        );
+        assert_eq!(Some(&original), with_redirect.alt(&scan_key, ScanKind::Restore));
+        assert_eq!(
+            Some("/live/save.dat".to_string()),
+            with_redirect.alt_readable(&scan_key, ScanKind::Restore)
+        );
+    }
+
+    #[test]
+    fn scanned_file_will_take_space_and_change() {
+        let space_cases = [
+            (ScanChange::New, false, true),
+            (ScanChange::Different, false, true),
+            (ScanChange::Same, false, true),
+            (ScanChange::Unknown, false, true),
+            (ScanChange::Removed, false, false),
+            (ScanChange::New, true, false),
+            (ScanChange::Different, true, false),
+            (ScanChange::Same, true, false),
+            (ScanChange::Unknown, true, false),
+            (ScanChange::Removed, true, false),
+        ];
+        for (change, ignored, expected) in space_cases {
+            let file = ScannedFile {
+                change,
+                ignored,
+                ..Default::default()
+            };
+            assert_eq!(
+                expected,
+                file.will_take_space(),
+                "will_take_space({change:?}, ignored={ignored})"
+            );
+        }
+
+        let change_cases = [
+            // Backup (original_path: None)
+            (false, ScanChange::New, false, ScanChange::New),
+            (false, ScanChange::Different, false, ScanChange::Different),
+            (false, ScanChange::Same, false, ScanChange::Same),
+            (false, ScanChange::Removed, false, ScanChange::Removed),
+            (false, ScanChange::Unknown, false, ScanChange::Unknown),
+            (false, ScanChange::New, true, ScanChange::Same),
+            (false, ScanChange::Different, true, ScanChange::Removed),
+            (false, ScanChange::Same, true, ScanChange::Removed),
+            (false, ScanChange::Removed, true, ScanChange::Removed),
+            (false, ScanChange::Unknown, true, ScanChange::Unknown),
+            // Restore (original_path: Some)
+            (true, ScanChange::New, false, ScanChange::New),
+            (true, ScanChange::Different, false, ScanChange::Different),
+            (true, ScanChange::Same, false, ScanChange::Same),
+            (true, ScanChange::Removed, false, ScanChange::Removed),
+            (true, ScanChange::Unknown, false, ScanChange::Unknown),
+            (true, ScanChange::New, true, ScanChange::Same),
+            (true, ScanChange::Different, true, ScanChange::Same),
+            (true, ScanChange::Same, true, ScanChange::Same),
+            (true, ScanChange::Removed, true, ScanChange::Removed),
+            (true, ScanChange::Unknown, true, ScanChange::Unknown),
+        ];
+        for (is_restore, change, ignored, expected) in change_cases {
+            let file = ScannedFile {
+                original_path: is_restore.then(|| StrictPath::new("/live/save.dat")),
+                change,
+                ignored,
+                ..Default::default()
+            };
+            assert_eq!(
+                expected,
+                file.change(),
+                "change(restore={is_restore}, {change:?}, ignored={ignored})"
+            );
+        }
+    }
 }

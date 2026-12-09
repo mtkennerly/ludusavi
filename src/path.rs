@@ -1692,6 +1692,351 @@ mod tests {
             assert_eq!(None, base.case_insensitive_tail_for(&StrictPath::new("D:/Users/Alice")));
             assert_eq!(None, base.case_insensitive_tail_for(&StrictPath::new("C:/Users/Bob")));
         }
+
+        #[test]
+        fn get_and_set_mtime_zip() {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = StrictPath::from(tmp.path().join("save.dat"));
+            file.write_with_content("data").unwrap();
+
+            // Pre-1980 timestamps clamp to zip::DateTime::default() (1980-01-01 00:00:00).
+            let pre_1980 = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+                chrono::NaiveDate::from_ymd_opt(1975, 6, 15)
+                    .unwrap()
+                    .and_hms_opt(12, 0, 0)
+                    .unwrap(),
+                chrono::Utc,
+            );
+            file.set_mtime(pre_1980.into()).unwrap();
+            assert_eq!(zip::DateTime::default(), file.get_mtime_zip().unwrap());
+
+            // UTC round-trip (even second for 2-second DOS precision).
+            let expected_zip = zip::DateTime::from_date_and_time(2024, 6, 15, 14, 30, 22).unwrap();
+            file.set_mtime_zip(expected_zip).unwrap();
+            assert_eq!(expected_zip, file.get_mtime_zip().unwrap());
+
+            let expected_utc = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+                chrono::NaiveDate::from_ymd_opt(2024, 6, 15)
+                    .unwrap()
+                    .and_hms_opt(14, 30, 22)
+                    .unwrap(),
+                chrono::Utc,
+            );
+            assert_eq!(std::time::SystemTime::from(expected_utc), file.get_mtime().unwrap(),);
+
+            // Invalid zip::DateTime returns InvalidTimestamp (bad date and bad time).
+            let invalid_date = unsafe { zip::DateTime::from_msdos_unchecked(0, 0) };
+            assert!(matches!(
+                file.set_mtime_zip(invalid_date),
+                Err(SetFileTimeError::InvalidTimestamp)
+            ));
+            let invalid_time = unsafe { zip::DateTime::from_msdos_unchecked((1 << 5) | 1, 25 << 11) };
+            assert!(matches!(
+                file.set_mtime_zip(invalid_time),
+                Err(SetFileTimeError::InvalidTimestamp)
+            ));
+
+            // Missing file returns Write error.
+            let missing = StrictPath::from(tmp.path().join("missing.dat"));
+            assert!(matches!(
+                missing.set_mtime_zip(expected_zip),
+                Err(SetFileTimeError::Write(_))
+            ));
+        }
+
+        #[test]
+        fn copy_to_and_copy_to_path_handle_parent_dirs_readonly_and_mtime() {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = StrictPath::from(tmp.path().join("source.txt"));
+            source.write_with_content("hello world").unwrap();
+
+            // Direct copy_to returns byte count and copies content.
+            let direct_target = StrictPath::from(tmp.path().join("direct.txt"));
+            assert_eq!(11, source.copy_to(&direct_target).unwrap());
+            assert_eq!(Some("hello world".to_string()), direct_target.read());
+            assert!(
+                StrictPath::from(tmp.path().join("missing.txt"))
+                    .copy_to(&direct_target)
+                    .is_err()
+            );
+
+            // Set a distinct historical mtime on source.
+            let mtime = zip::DateTime::from_date_and_time(2022, 3, 4, 5, 6, 8).unwrap();
+            source.set_mtime_zip(mtime).unwrap();
+
+            // copy_to_path creates missing parent directories and preserves mtime.
+            let nested_target = StrictPath::from(tmp.path().join("nested/sub/target.txt"));
+            source.copy_to_path("test", &nested_target).unwrap();
+            assert_eq!(Some("hello world".to_string()), nested_target.read());
+            assert_eq!(mtime, nested_target.get_mtime_zip().unwrap());
+
+            // copy_to_path overwrites a read-only target and leaves it writable even when source is read-only.
+            let ro_target = StrictPath::from(tmp.path().join("readonly-target.txt"));
+            ro_target.write_with_content("old").unwrap();
+            let mut target_perms = ro_target.metadata().unwrap().permissions();
+            target_perms.set_readonly(true);
+            std::fs::set_permissions(ro_target.as_std_path_buf().unwrap(), target_perms).unwrap();
+
+            let mut source_perms = source.metadata().unwrap().permissions();
+            source_perms.set_readonly(true);
+            std::fs::set_permissions(source.as_std_path_buf().unwrap(), source_perms).unwrap();
+
+            source.copy_to_path("test", &ro_target).unwrap();
+            assert_eq!(Some("hello world".to_string()), ro_target.read());
+            assert!(!ro_target.metadata().unwrap().permissions().readonly());
+            assert_eq!(mtime, ro_target.get_mtime_zip().unwrap());
+
+            // Restore write permission on source so TempDir cleanup succeeds on Windows.
+            source.unset_readonly().unwrap();
+        }
+
+        #[test]
+        fn globbable_escapes_metacharacters_and_simplifies_drives() {
+            assert_eq!("", StrictPath::new("").globbable());
+            assert_eq!(
+                "/foo/[[]bar[]]/a[*]b[?][{]c[}]",
+                StrictPath::new("/foo/[bar]/a*b?{c}").globbable(),
+            );
+            assert_eq!(
+                "C:/games/[[]1[]]/a[*]b",
+                StrictPath::new(r"C:\games\[1]\a*b").globbable(),
+            );
+            assert_eq!("C:/foo/[[]bar[]]", StrictPath::new(r"\\?\C:\foo\[bar]").globbable(),);
+            assert_eq!(
+                r"\\server\share/foo/[[]bar[]]",
+                StrictPath::new(r"\\?\UNC\server\share\foo\[bar]").globbable(),
+            );
+            assert_eq!("foo/[[]bar[]]", StrictPath::new("foo/[bar]").globbable(),);
+        }
+
+        #[test]
+        fn glob_case_sensitive_handles_empty_invalid_metacharacters_and_case() {
+            assert_eq!(Vec::<StrictPath>::new(), StrictPath::new("").glob_case_sensitive(true));
+            assert_eq!(
+                Vec::<StrictPath>::new(),
+                StrictPath::new("   ").glob_case_sensitive(false)
+            );
+
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = StrictPath::from(tmp.path()).interpreted().unwrap();
+            dir.joined("Alpha.txt").write_with_content("a").unwrap();
+            dir.joined("beta.txt").write_with_content("b").unwrap();
+
+            // Invalid glob pattern returns empty vec instead of panicking.
+            assert_eq!(
+                Vec::<StrictPath>::new(),
+                dir.joined("[unclosed").glob_case_sensitive(true)
+            );
+
+            // Wildcard matching finds both files.
+            let mut all_txt: Vec<_> = dir
+                .joined("*.txt")
+                .glob_case_sensitive(true)
+                .into_iter()
+                .filter_map(|p| p.leaf())
+                .collect();
+            all_txt.sort();
+            assert_eq!(vec!["Alpha.txt".to_string(), "beta.txt".to_string()], all_txt);
+
+            // Case-sensitive wildcard excludes mismatched case; case-insensitive includes it.
+            assert_eq!(Vec::<StrictPath>::new(), dir.joined("a*.txt").glob_case_sensitive(true));
+            assert_eq!(
+                vec!["Alpha.txt".to_string()],
+                dir.joined("a*.txt")
+                    .glob_case_sensitive(false)
+                    .into_iter()
+                    .filter_map(|p| p.leaf())
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                vec!["Alpha.txt".to_string()],
+                dir.joined("A*.txt")
+                    .glob_case_sensitive(true)
+                    .into_iter()
+                    .filter_map(|p| p.leaf())
+                    .collect::<Vec<_>>(),
+            );
+
+            // Escaped metacharacters via globbable() match literal bracketed directory names.
+            let special_dir = dir.joined("[special]");
+            special_dir.create_dirs().unwrap();
+            special_dir.joined("save.txt").write_with_content("ok").unwrap();
+            let matched: Vec<_> = StrictPath::new(special_dir.globbable())
+                .joined("*.txt")
+                .glob_case_sensitive(false)
+                .into_iter()
+                .filter_map(|p| p.leaf())
+                .collect();
+            assert_eq!(vec!["save.txt".to_string()], matched);
+        }
+
+        #[test]
+        fn try_same_content_and_try_sha1_handle_empty_and_multichunk_files() {
+            use sha1::Digest;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let empty_a = StrictPath::from(tmp.path().join("empty_a.bin"));
+            let empty_b = StrictPath::from(tmp.path().join("empty_b.bin"));
+            empty_a.write_with_content("").unwrap();
+            empty_b.write_with_content("").unwrap();
+
+            assert!(empty_a.try_same_content(&empty_b).unwrap());
+            assert_eq!("da39a3ee5e6b4b0d3255bfef95601890afd80709", empty_a.try_sha1().unwrap());
+
+            let missing = StrictPath::from(tmp.path().join("missing.bin"));
+            assert!(missing.try_sha1().is_err());
+            assert_eq!("", missing.sha1());
+
+            // Multi-chunk (> 2048 B) files exercise multiple 1024-byte buffer reads.
+            let data = vec![b'x'; 3000];
+            let mut modified = data.clone();
+            modified[2500] = b'y';
+
+            let big_a = StrictPath::from(tmp.path().join("big_a.bin"));
+            let big_b = StrictPath::from(tmp.path().join("big_b.bin"));
+            let big_diff = StrictPath::from(tmp.path().join("big_diff.bin"));
+            let big_short = StrictPath::from(tmp.path().join("big_short.bin"));
+
+            std::fs::write(big_a.as_std_path_buf().unwrap(), &data).unwrap();
+            std::fs::write(big_b.as_std_path_buf().unwrap(), &data).unwrap();
+            std::fs::write(big_diff.as_std_path_buf().unwrap(), &modified).unwrap();
+            std::fs::write(big_short.as_std_path_buf().unwrap(), &data[..2500]).unwrap();
+
+            assert!(big_a.try_same_content(&big_b).unwrap());
+            assert!(!big_a.try_same_content(&big_diff).unwrap());
+            assert!(!big_a.try_same_content(&big_short).unwrap());
+            assert!(!empty_a.try_same_content(&big_a).unwrap());
+
+            let expected_sha1 = format!("{:x}", sha1::Sha1::digest(&data));
+            assert_eq!(expected_sha1, big_a.try_sha1().unwrap());
+        }
+
+        #[test]
+        fn rebase_updates_basis_and_invalidates_cache() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir1 = StrictPath::from(tmp.path().join("dir1"));
+            let dir2 = StrictPath::from(tmp.path().join("dir2"));
+            dir1.create_dirs().unwrap();
+            dir2.create_dirs().unwrap();
+            dir1.joined("file.txt").write_with_content("one").unwrap();
+            dir2.joined("file.txt").write_with_content("two").unwrap();
+
+            let mut path = StrictPath::relative("file.txt", Some(dir1.render()));
+            assert_eq!(dir1.joined("file.txt").interpret().unwrap(), path.interpret().unwrap());
+            assert_eq!(Some("one".to_string()), path.read());
+
+            path.rebase(&dir2);
+            assert_eq!(dir2.joined("file.txt").render(), path.render());
+            assert_eq!(dir2.joined("file.txt").interpret().unwrap(), path.interpret().unwrap());
+            assert_eq!(Some("two".to_string()), path.read());
+
+            let mut unbased = StrictPath::new("file.txt");
+            unbased.rebase(&dir1);
+            assert_eq!(Some("one".to_string()), unbased.read());
+        }
+
+        #[test]
+        fn move_to_overwrites_readonly_target() {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = StrictPath::from(tmp.path().join("src.txt"));
+            let dst = StrictPath::from(tmp.path().join("dst.txt"));
+            src.write_with_content("new").unwrap();
+            dst.write_with_content("old").unwrap();
+
+            let mut perms = dst.metadata().unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(dst.as_std_path_buf().unwrap(), perms).unwrap();
+
+            src.move_to(&dst).unwrap();
+            assert!(!src.exists());
+            assert_eq!(Some("new".to_string()), dst.read());
+        }
+
+        #[test]
+        fn remove_handles_file_dir_and_missing() {
+            let tmp = tempfile::tempdir().unwrap();
+
+            let file = StrictPath::from(tmp.path().join("file.txt"));
+            file.write_with_content("hello").unwrap();
+            assert!(file.is_file());
+            file.remove().unwrap();
+            assert!(!file.exists());
+
+            let dir = StrictPath::from(tmp.path().join("dir"));
+            dir.joined("nested").create_dirs().unwrap();
+            dir.joined("nested/file.txt").write_with_content("hello").unwrap();
+            assert!(dir.is_dir());
+            dir.remove().unwrap();
+            assert!(!dir.exists());
+
+            let missing = StrictPath::from(tmp.path().join("does-not-exist"));
+            missing.remove().unwrap();
+        }
+
+        #[test]
+        fn suffix_for() {
+            assert_eq!(
+                Some("bar/baz".to_string()),
+                StrictPath::new("/foo").suffix_for(&StrictPath::new("/foo/bar/baz")),
+            );
+            assert_eq!(
+                Some("foo/bar".to_string()),
+                StrictPath::new("/").suffix_for(&StrictPath::new("/foo/bar")),
+            );
+            assert_eq!(
+                Some("bar/baz".to_string()),
+                StrictPath::new("C:/foo").suffix_for(&StrictPath::new(r"C:\foo\bar\baz")),
+            );
+            assert_eq!(None, StrictPath::new("/foo").suffix_for(&StrictPath::new("/foo")));
+            assert_eq!(
+                None,
+                StrictPath::new("/foo").suffix_for(&StrictPath::new("/foobar/baz")),
+            );
+            assert_eq!(
+                None,
+                StrictPath::new("C:/foo").suffix_for(&StrictPath::new("D:/foo/bar")),
+            );
+        }
+
+        #[test]
+        fn unset_readonly_clears_file_and_ignores_dir_or_missing() {
+            let tmp = tempfile::tempdir().unwrap();
+
+            let file = StrictPath::from(tmp.path().join("ro.txt"));
+            file.write_with_content("hello").unwrap();
+            let mut perms = file.metadata().unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(file.as_std_path_buf().unwrap(), perms).unwrap();
+            assert!(file.metadata().unwrap().permissions().readonly());
+
+            file.unset_readonly().unwrap();
+            assert!(!file.metadata().unwrap().permissions().readonly());
+
+            // Calling again on an already-writable file is a no-op.
+            file.unset_readonly().unwrap();
+            assert!(!file.metadata().unwrap().permissions().readonly());
+
+            // Directory and missing paths succeed as no-ops.
+            let dir = StrictPath::from(tmp.path().join("subdir"));
+            dir.create_dirs().unwrap();
+            dir.unset_readonly().unwrap();
+
+            let missing = StrictPath::from(tmp.path().join("missing.txt"));
+            missing.unset_readonly().unwrap();
+        }
+
+        #[test]
+        fn checks_if_raw_path_is_relative() {
+            for relative in ["", ".", "..", "./foo", "../foo", r".\foo", r"..\foo", "./", "../"] {
+                assert!(is_raw_path_relative(relative), "expected relative: {relative:?}");
+            }
+            for non_relative in ["foo", "foo/bar", "/foo", "C:/foo", r"C:\foo", ".hidden", "..hidden"] {
+                assert!(
+                    !is_raw_path_relative(non_relative),
+                    "expected non-relative: {non_relative:?}"
+                );
+            }
+        }
     }
 
     mod strict_path_display_and_access {

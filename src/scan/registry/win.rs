@@ -370,12 +370,65 @@ impl Hives {
 }
 
 #[cfg(test)]
+pub(crate) struct TempRegKey {
+    hive: winreg::HKEY,
+    hive_name: &'static str,
+    pub subkey: String,
+}
+
+#[cfg(test)]
+impl TempRegKey {
+    pub fn new(label: &str) -> Self {
+        Self::under_hkcu("Software\\LudusaviTest", label)
+    }
+
+    pub fn under_hkcu(base: &str, label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        Self::at_hkcu(format!("{base}\\{}-{}-{}", std::process::id(), id, label))
+    }
+
+    pub fn at_hkcu(subkey: String) -> Self {
+        let _ = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).delete_subkey_all(&subkey);
+        Self {
+            hive: winreg::enums::HKEY_CURRENT_USER,
+            hive_name: "HKEY_CURRENT_USER",
+            subkey,
+        }
+    }
+
+    pub fn child(&self, rel: &str) -> String {
+        format!("{}\\{}", self.subkey, rel)
+    }
+
+    pub fn item(&self, rel: Option<&str>) -> RegistryItem {
+        match rel {
+            Some(rel) => RegistryItem::from_hive_and_key(self.hive_name, &self.child(rel)),
+            None => RegistryItem::from_hive_and_key(self.hive_name, &self.subkey),
+        }
+    }
+
+    pub fn delete(&self) {
+        let _ = winreg::RegKey::predef(self.hive).delete_subkey_all(&self.subkey);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempRegKey {
+    fn drop(&mut self) {
+        self.delete();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use velcro::btree_map;
+    use velcro::{btree_map, hash_map};
 
     use super::*;
-    use crate::{scan::registry::Keys, testing::s};
+    use crate::{resource::config::ToggledRegistryEntry, scan::registry::Keys, testing::s};
 
     #[test]
     fn can_store_key_from_full_path_of_leaf_key_with_values() {
@@ -471,6 +524,205 @@ mod tests {
                 })
             }),
             hives,
+        );
+    }
+
+    #[test]
+    fn can_restore_and_read_back_all_value_types_and_empty_keys() {
+        let temp = TempRegKey::new("restore-roundtrip");
+        let leaf = temp.child("leaf");
+        let empty = temp.child("empty");
+
+        let hives = Hives(btree_map! {
+            s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                temp.subkey.clone(): Entries::default(),
+                leaf.clone(): Entries(btree_map! {
+                    s(""): Entry::Sz(s("default-value")),
+                    s("sz"): Entry::Sz(s("foo")),
+                    s("expandSz"): Entry::ExpandSz(s("%APPDATA%\\baz")),
+                    s("multiSz"): Entry::MultiSz(s("bar")),
+                    s("dword"): Entry::Dword(42),
+                    s("qword"): Entry::Qword(9001),
+                    s("binary"): Entry::Binary(vec![1, 2, 3]),
+                    s("rawInvalidDword"): Entry::Raw {
+                        kind: RegistryKind::Dword,
+                        data: vec![0, 0, 0, 0, 0, 0, 0, 0],
+                    },
+                }),
+                empty.clone(): Entries::default(),
+            })
+        });
+
+        hives.restore("game", &ToggledRegistry::default()).unwrap();
+
+        assert_eq!(
+            Some(Entries::default()),
+            try_read_registry_key("HKEY_CURRENT_USER", &temp.subkey)
+        );
+        assert_eq!(
+            Some(Entries::default()),
+            try_read_registry_key("HKEY_CURRENT_USER", &empty)
+        );
+        assert_eq!(
+            hives.0["HKEY_CURRENT_USER"].0.get(&leaf).cloned(),
+            try_read_registry_key("HKEY_CURRENT_USER", &leaf),
+        );
+
+        // Overwriting an existing value updates it in place.
+        let updated = Hives(btree_map! {
+            s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                leaf.clone(): Entries(btree_map! {
+                    s("sz"): Entry::Sz(s("updated")),
+                    s("dword"): Entry::Dword(99),
+                }),
+            })
+        });
+        updated.restore("game", &ToggledRegistry::default()).unwrap();
+
+        let after = try_read_registry_key("HKEY_CURRENT_USER", &leaf).unwrap();
+        assert_eq!(Some(&Entry::Sz(s("updated"))), after.0.get("sz"));
+        assert_eq!(Some(&Entry::Dword(99)), after.0.get("dword"));
+        assert_eq!(Some(&Entry::Qword(9001)), after.0.get("qword"));
+    }
+
+    #[test]
+    fn restore_respects_toggled_registry_keys_and_values() {
+        let temp = TempRegKey::new("restore-toggled");
+        let skipped_key = temp.child("skipped");
+        let partial_key = temp.child("partial");
+        let enabled_key = temp.child("enabled");
+
+        let hives = Hives(btree_map! {
+            s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                skipped_key.clone(): Entries(btree_map! {
+                    s("a"): Entry::Dword(1),
+                }),
+                partial_key.clone(): Entries(btree_map! {
+                    s("keep"): Entry::Dword(2),
+                    s("skip"): Entry::Dword(3),
+                }),
+                enabled_key.clone(): Entries(btree_map! {
+                    s("keep"): Entry::Sz(s("yes")),
+                    s("skip"): Entry::Sz(s("no")),
+                }),
+            })
+        });
+
+        let toggled = ToggledRegistry::new(btree_map! {
+            s("game"): btree_map! {
+                temp.item(Some("skipped")): ToggledRegistryEntry::Key(false),
+                temp.item(Some("partial")): ToggledRegistryEntry::Complex {
+                    key: Some(false),
+                    values: btree_map! {
+                        s("keep"): true,
+                    },
+                },
+                temp.item(Some("enabled")): ToggledRegistryEntry::Complex {
+                    key: None,
+                    values: btree_map! {
+                        s("skip"): false,
+                    },
+                },
+            }
+        });
+
+        hives.restore("game", &toggled).unwrap();
+
+        assert_eq!(None, try_read_registry_key("HKEY_CURRENT_USER", &skipped_key));
+        assert_eq!(
+            Some(Entries(btree_map! { s("keep"): Entry::Dword(2) })),
+            try_read_registry_key("HKEY_CURRENT_USER", &partial_key),
+        );
+        assert_eq!(
+            Some(Entries(btree_map! { s("keep"): Entry::Sz(s("yes")) })),
+            try_read_registry_key("HKEY_CURRENT_USER", &enabled_key),
+        );
+    }
+
+    #[test]
+    fn restore_reports_errors_for_unknown_hive_and_unknown_entry() {
+        let temp = TempRegKey::new("restore-errors");
+        let leaf = temp.child("leaf");
+
+        let hives = Hives(btree_map! {
+            s("HKEY_FAKE"): Keys(btree_map! {
+                s("Software\\Nope"): Entries(btree_map! {
+                    s("x"): Entry::Dword(1),
+                }),
+            }),
+            s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                leaf.clone(): Entries(btree_map! {
+                    s("valid"): Entry::Sz(s("ok")),
+                    s("broken"): Entry::Unknown,
+                }),
+            }),
+        });
+
+        let failed = hives.restore("game", &ToggledRegistry::default()).unwrap_err();
+        assert!(failed.contains_key(&RegistryItem::from_hive_and_key("HKEY_FAKE", "Software\\Nope")));
+        assert!(failed.contains_key(&temp.item(Some("leaf"))));
+        assert_eq!(2, failed.len());
+
+        // Valid sibling entry in the same key was still restored.
+        assert_eq!(
+            Some(Entries(btree_map! { s("valid"): Entry::Sz(s("ok")) })),
+            try_read_registry_key("HKEY_CURRENT_USER", &leaf),
+        );
+    }
+
+    #[test]
+    fn scan_registry_computes_same_different_and_new_against_previous() {
+        let temp = TempRegKey::new("scan-diff");
+        let sub = temp.child("sub");
+        let brand_new = temp.child("brand_new");
+
+        let live = Hives(btree_map! {
+            s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                temp.subkey.clone(): Entries::default(),
+                sub.clone(): Entries(btree_map! {
+                    s("same"): Entry::Dword(1),
+                    s("changed"): Entry::Dword(2),
+                    s("added"): Entry::Sz(s("hi")),
+                }),
+                brand_new.clone(): Entries(btree_map! {
+                    s("fresh"): Entry::Dword(7),
+                }),
+            })
+        });
+        live.restore("game", &ToggledRegistry::default()).unwrap();
+
+        let previous = Hives(btree_map! {
+            s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                temp.subkey.clone(): Entries::default(),
+                sub.clone(): Entries(btree_map! {
+                    s("same"): Entry::Dword(1),
+                    s("changed"): Entry::Dword(999),
+                }),
+            })
+        });
+
+        let scanned = scan_registry(
+            "game",
+            &temp.item(None).raw(),
+            &BackupFilter::default(),
+            &ToggledRegistry::default(),
+            Some(&previous),
+        )
+        .unwrap();
+
+        assert_eq!(
+            hash_map! {
+                temp.item(None): ScannedRegistry::new().change_as(ScanChange::Same),
+                temp.item(Some("sub")): ScannedRegistry::new()
+                    .change_as(ScanChange::Same)
+                    .with_value("same", ScanChange::Same, false)
+                    .with_value("changed", ScanChange::Different, false)
+                    .with_value("added", ScanChange::New, false),
+                temp.item(Some("brand_new")): ScannedRegistry::new()
+                    .change_as(ScanChange::New)
+                    .with_value("fresh", ScanChange::New, false),
+            },
+            scanned,
         );
     }
 }

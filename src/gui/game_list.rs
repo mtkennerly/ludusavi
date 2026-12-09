@@ -936,3 +936,797 @@ impl GameList {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use velcro::{btree_map, btree_set, hash_map, hash_set};
+
+    use super::*;
+    use crate::{
+        path::StrictPath,
+        resource::config::{CustomGame, SortKey},
+        scan::{
+            BackupError, ScanChangeCount, ScannedFile, ScannedRegistry,
+            layout::{Backup, FullBackup, IndividualMapping},
+            registry::RegistryItem,
+        },
+    };
+
+    fn make_file(size: u64, change: ScanChange, ignored: bool) -> ScannedFile {
+        ScannedFile {
+            size,
+            hash: "h1".to_string(),
+            ignored,
+            change,
+            ..Default::default()
+        }
+    }
+
+    fn make_entry(name: &str, files: Vec<(&str, u64, ScanChange, bool)>, scanned: bool) -> GameListEntry {
+        let mut found_files = std::collections::HashMap::new();
+        for (path, size, change, ignored) in files {
+            found_files.insert(StrictPath::new(path), make_file(size, change, ignored));
+        }
+        GameListEntry {
+            scan_info: ScanInfo {
+                game_name: name.to_string(),
+                found_files,
+                ..Default::default()
+            },
+            scanned,
+            ..Default::default()
+        }
+    }
+
+    fn make_backup_and_layout(
+        temp_dir: &tempfile::TempDir,
+        game: &str,
+        backup_name: &str,
+        comment: Option<&str>,
+        locked: bool,
+    ) -> (Backup, GameLayout) {
+        let full = FullBackup {
+            name: backup_name.to_string(),
+            comment: comment.map(str::to_string),
+            locked,
+            ..Default::default()
+        };
+        let mut mapping = IndividualMapping::new(game.to_string());
+        mapping.backups.push_back(full.clone());
+
+        let dir = StrictPath::from(temp_dir.path().to_path_buf());
+        mapping.save(&dir.joined("mapping.yaml"));
+        let layout = GameLayout::load(dir).unwrap();
+        (Backup::Full(full), layout)
+    }
+
+    #[test]
+    fn duplicatees_returns_none_without_duplicates_and_includes_target_when_present() {
+        let shared = "/shared/save.dat";
+        let entry_a = make_entry("Game A", vec![(shared, 10, ScanChange::New, false)], true);
+        let entry_b = make_entry("Game B", vec![(shared, 10, ScanChange::New, false)], true);
+        let entry_c = make_entry("Game C", vec![("/unique/save.dat", 10, ScanChange::New, false)], true);
+
+        let mut detector = DuplicateDetector::default();
+        detector.add_game(&entry_a.scan_info, true);
+        detector.add_game(&entry_b.scan_info, true);
+        detector.add_game(&entry_c.scan_info, true);
+
+        let mut list = GameList {
+            entries: vec![entry_a, entry_b, entry_c],
+            ..Default::default()
+        };
+
+        assert_eq!(list.duplicatees(&detector), None);
+
+        list.filter_duplicates_of = Some("Game C".to_string());
+        assert_eq!(list.duplicatees(&detector), None);
+
+        list.filter_duplicates_of = Some("Game A".to_string());
+        assert_eq!(
+            list.duplicatees(&detector),
+            Some(hash_set!["Game A".to_string(), "Game B".to_string()])
+        );
+    }
+
+    #[test]
+    fn is_filtered_tracks_search_and_duplicates() {
+        let mut list = GameList::default();
+        assert!(!list.is_filtered());
+
+        list.search.show = true;
+        assert!(list.is_filtered());
+
+        list.search.show = false;
+        list.filter_duplicates_of = Some("Game A".to_string());
+        assert!(list.is_filtered());
+
+        list.search.show = true;
+        assert!(list.is_filtered());
+    }
+
+    #[test]
+    fn filter_game_visible_games_and_all_visible_entries_selected() {
+        let shared = "/shared/save.dat";
+        let entry_a = make_entry("Alpha", vec![(shared, 10, ScanChange::New, false)], true);
+        let entry_b = make_entry("Beta", vec![(shared, 10, ScanChange::Same, false)], true);
+        let entry_c = make_entry("Gamma", vec![("/gamma.sav", 10, ScanChange::New, false)], false);
+
+        let mut detector = DuplicateDetector::default();
+        detector.add_game(&entry_a.scan_info, true);
+        detector.add_game(&entry_b.scan_info, false);
+        detector.add_game(&entry_c.scan_info, true);
+
+        let mut list = GameList {
+            entries: vec![entry_a, entry_b, entry_c],
+            ..Default::default()
+        };
+        let manifest = Manifest::default();
+        let mut config = Config::default();
+
+        // Empty list has all visible entries selected.
+        assert!(GameList::default().all_visible_entries_selected(
+            &config,
+            ScanKind::Backup,
+            &manifest,
+            &detector,
+            None,
+        ));
+
+        // All enabled initially -> all visible and selected.
+        assert_eq!(
+            list.visible_games(ScanKind::Backup, &config, &manifest, &detector),
+            hash_set!["Alpha".to_string(), "Beta".to_string(), "Gamma".to_string()]
+        );
+        assert!(list.all_visible_entries_selected(&config, ScanKind::Backup, &manifest, &detector, None));
+
+        // Disable Beta: still visible by default, so not all visible entries are selected.
+        config.disable_game_for_backup("Beta");
+        assert!(!list.all_visible_entries_selected(&config, ScanKind::Backup, &manifest, &detector, None));
+
+        // Hide deselected games -> Beta is filtered out, remaining visible entries are all selected.
+        config.scan.show_deselected_games = false;
+        assert!(!list.filter_game(&list.entries[1], ScanKind::Backup, &config, &manifest, &detector, None));
+        assert_eq!(
+            list.visible_games(ScanKind::Backup, &config, &manifest, &detector),
+            hash_set!["Alpha".to_string(), "Gamma".to_string()]
+        );
+        assert!(list.all_visible_entries_selected(&config, ScanKind::Backup, &manifest, &detector, None));
+
+        // Re-show deselected, hide unchanged (Beta is Same+scanned -> hidden, Gamma is unscanned -> still shown).
+        config.scan.show_deselected_games = true;
+        config.scan.show_unchanged_games = false;
+        assert_eq!(
+            list.visible_games(ScanKind::Backup, &config, &manifest, &detector),
+            hash_set!["Alpha".to_string(), "Gamma".to_string()]
+        );
+
+        // Hide unscanned too -> only Alpha remains.
+        config.scan.show_unscanned_games = false;
+        assert_eq!(
+            list.visible_games(ScanKind::Backup, &config, &manifest, &detector),
+            hash_set!["Alpha".to_string()]
+        );
+
+        // Restore visibility toggles, test search filter hiding disabled Beta.
+        config.scan.show_unchanged_games = true;
+        config.scan.show_unscanned_games = true;
+        list.search.show = true;
+        list.search.game_name = "alpha".to_string();
+        assert_eq!(
+            list.visible_games(ScanKind::Backup, &config, &manifest, &detector),
+            hash_set!["Alpha".to_string()]
+        );
+        assert!(list.all_visible_entries_selected(&config, ScanKind::Backup, &manifest, &detector, None));
+
+        // Clear search and test duplicate filter.
+        list.search.show = false;
+        list.search.game_name.clear();
+        list.filter_duplicates_of = Some("Alpha".to_string());
+        assert_eq!(
+            list.visible_games(ScanKind::Backup, &config, &manifest, &detector),
+            hash_set!["Alpha".to_string(), "Beta".to_string()]
+        );
+        let dups = list.duplicatees(&detector);
+        assert!(!list.all_visible_entries_selected(&config, ScanKind::Backup, &manifest, &detector, dups.as_ref(),));
+
+        // When filter_duplicates_of has no duplicates, visible_games does not restrict by duplicates.
+        list.filter_duplicates_of = Some("Gamma".to_string());
+        assert_eq!(
+            list.visible_games(ScanKind::Backup, &config, &manifest, &detector),
+            hash_set!["Alpha".to_string(), "Beta".to_string(), "Gamma".to_string()]
+        );
+    }
+
+    #[test]
+    fn compute_operation_status_skips_filtered_disabled_and_all_ignored() {
+        let mut config = Config::default();
+        config.disable_game_for_backup("Disabled Game");
+
+        let mut list = GameList {
+            entries: vec![
+                // Visible, enabled, partially ignored (100 included + 50 ignored).
+                make_entry(
+                    "Active Game",
+                    vec![("/a1", 100, ScanChange::New, false), ("/a2", 50, ScanChange::New, true)],
+                    true,
+                ),
+                // Visible, disabled (200 total, 0 processed).
+                make_entry("Disabled Game", vec![("/d1", 200, ScanChange::Different, false)], true),
+                // Visible, enabled, but all files ignored (80 total, 0 processed).
+                make_entry("Ignored Game", vec![("/i1", 80, ScanChange::New, true)], true),
+                // Filtered out by search (999 total, excluded completely).
+                make_entry("Filtered Out", vec![("/f1", 999, ScanChange::New, false)], true),
+            ],
+            ..Default::default()
+        };
+        list.search.show = true;
+        list.search.game_name = "Game".to_string();
+
+        let status = list.compute_operation_status(
+            &config,
+            ScanKind::Backup,
+            &Manifest::default(),
+            &DuplicateDetector::default(),
+            None,
+        );
+
+        assert_eq!(status.total_games, 3);
+        assert_eq!(status.total_bytes, 150 + 200 + 80);
+        assert_eq!(status.processed_games, 1);
+        assert_eq!(status.processed_bytes, 100);
+        assert_eq!(
+            status.changed_games,
+            ScanChangeCount {
+                new: 1,
+                different: 0,
+                removed: 0,
+                same: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn sort_by_name_alias_size_and_status_with_reversal() {
+        let mut config = Config::default();
+        config.custom_games.push(CustomGame {
+            name: "Alpha Alias".to_string(),
+            alias: Some("Zeta".to_string()),
+            prefer_alias: true,
+            ..Default::default()
+        });
+        config.disable_game_for_backup("Disabled New");
+
+        let mut failed_entry = make_entry(
+            "Middle",
+            vec![
+                ("/m1", 300, ScanChange::Same, false),
+                ("/m2", 50, ScanChange::Same, false),
+            ],
+            true,
+        );
+        failed_entry.backup_info = Some(BackupInfo {
+            failed_files: hash_map! {
+                StrictPath::new("/m1"): BackupError::Raw("err".to_string()),
+            },
+            ..Default::default()
+        });
+
+        let mut list = GameList {
+            entries: vec![
+                failed_entry,                                                                // sum_bytes = 50, status = Same
+                make_entry("Zeta", vec![("/z1", 200, ScanChange::Different, false)], true), // display_name = "Alpha Alias", sum_bytes = 200, status = Different
+                make_entry("Beta", vec![("/b1", 100, ScanChange::New, false)], true), // sum_bytes = 100, status = New
+                make_entry("Disabled New", vec![("/dn", 10, ScanChange::New, false)], true), // sum_bytes = 10, disabled -> status Same
+            ],
+            ..Default::default()
+        };
+
+        fn names(list: &GameList) -> Vec<&str> {
+            list.entries.iter().map(|e| e.scan_info.game_name.as_str()).collect()
+        }
+
+        // Sort by Name uses config.display_name ("Zeta" -> "Alpha Alias").
+        list.sort(
+            &Sort {
+                key: SortKey::Name,
+                reversed: false,
+            },
+            &config,
+        );
+        assert_eq!(names(&list), vec!["Zeta", "Beta", "Disabled New", "Middle"]);
+
+        list.sort(
+            &Sort {
+                key: SortKey::Name,
+                reversed: true,
+            },
+            &config,
+        );
+        assert_eq!(names(&list), vec!["Middle", "Disabled New", "Beta", "Zeta"]);
+
+        // Sort by Size accounts for backup_info failed files (Middle = 50).
+        list.sort(
+            &Sort {
+                key: SortKey::Size,
+                reversed: false,
+            },
+            &config,
+        );
+        assert_eq!(names(&list), vec!["Disabled New", "Middle", "Beta", "Zeta"]);
+
+        list.sort(
+            &Sort {
+                key: SortKey::Size,
+                reversed: true,
+            },
+            &config,
+        );
+        assert_eq!(names(&list), vec!["Zeta", "Beta", "Middle", "Disabled New"]);
+
+        // Sort by Status: New ("Beta") < Different ("Zeta") < Same ("Disabled New", "Middle").
+        list.sort(
+            &Sort {
+                key: SortKey::Status,
+                reversed: false,
+            },
+            &config,
+        );
+        assert_eq!(names(&list), vec!["Beta", "Zeta", "Disabled New", "Middle"]);
+
+        list.sort(
+            &Sort {
+                key: SortKey::Status,
+                reversed: true,
+            },
+            &config,
+        );
+        assert_eq!(names(&list), vec!["Middle", "Disabled New", "Zeta", "Beta"]);
+    }
+
+    #[test]
+    fn expand_collapse_toggle_and_clear() {
+        let config = Config::default();
+        let detector = DuplicateDetector::default();
+        let mut list = GameList {
+            entries: vec![make_entry("Game A", vec![("/a.sav", 10, ScanChange::New, false)], true)],
+            ..Default::default()
+        };
+
+        assert!(!list.is_game_expanded("Game A"));
+        assert!(list.entries[0].tree.is_none());
+
+        list.expand_game("Game A", &detector, &config, ScanKind::Backup);
+        assert!(list.is_game_expanded("Game A"));
+        assert!(list.entries[0].tree.is_some());
+
+        // Expanding an already expanded game is a no-op.
+        list.expand_game("Game A", &detector, &config, ScanKind::Backup);
+        assert!(list.is_game_expanded("Game A"));
+
+        // Toggle collapses, then expands again.
+        list.toggle_game_expanded("Game A", &detector, &config, ScanKind::Backup);
+        assert!(!list.is_game_expanded("Game A"));
+        // Collapsing an already collapsed game is a no-op.
+        list.collapse_game("Game A");
+        assert!(!list.is_game_expanded("Game A"));
+
+        list.toggle_game_expanded("Game A", &detector, &config, ScanKind::Backup);
+        assert!(list.is_game_expanded("Game A"));
+
+        // Clear removes both entries and expanded state.
+        list.clear();
+        assert!(list.entries.is_empty());
+        assert!(!list.is_game_expanded("Game A"));
+    }
+
+    #[test]
+    fn with_recent_games_populates_unscanned_sorted_entries() {
+        let mut config = Config::default();
+        config.backup.sort = Sort {
+            key: SortKey::Name,
+            reversed: true,
+        };
+        config.restore.sort = Sort {
+            key: SortKey::Name,
+            reversed: false,
+        };
+
+        let mut cache = Cache::default();
+        cache.backup.recent_games = btree_set!["Alpha".to_string(), "Zulu".to_string()];
+        cache.restore.recent_games = btree_set!["Charlie".to_string(), "Bravo".to_string()];
+
+        let backup_list = GameList::with_recent_games(ScanKind::Backup, &config, &cache);
+        assert_eq!(
+            backup_list
+                .entries
+                .iter()
+                .map(|e| (e.scan_info.game_name.as_str(), e.scanned))
+                .collect::<Vec<_>>(),
+            vec![("Zulu", false), ("Alpha", false)]
+        );
+        assert!(backup_list.contains_unscanned_games());
+
+        let restore_list = GameList::with_recent_games(ScanKind::Restore, &config, &cache);
+        assert_eq!(
+            restore_list
+                .entries
+                .iter()
+                .map(|e| (e.scan_info.game_name.as_str(), e.scanned))
+                .collect::<Vec<_>>(),
+            vec![("Bravo", false), ("Charlie", false)]
+        );
+    }
+
+    #[test]
+    fn update_game_inserts_sorts_preserves_scanned_removes_unreportable_and_refreshes_duplicates() {
+        let config = Config::default();
+        let detector = DuplicateDetector::default();
+        let sort = Sort {
+            key: SortKey::Name,
+            reversed: false,
+        };
+        let mut list = GameList::default();
+
+        // Insert out-of-order games: sorted on insert.
+        list.update_game(
+            ScanInfo {
+                game_name: "Beta".to_string(),
+                ..Default::default()
+            },
+            None,
+            &sort,
+            &detector,
+            &HashSet::new(),
+            None,
+            &config,
+            ScanKind::Backup,
+        );
+        assert_eq!(list.entries.len(), 1);
+        assert!(!list.entries[0].scanned);
+
+        // Pre-mark "Alpha" as expanded so inserting it builds its tree immediately.
+        list.expanded_games.insert("Alpha".to_string());
+        list.update_game(
+            ScanInfo {
+                game_name: "Alpha".to_string(),
+                found_files: hash_map! { StrictPath::new("/a"): make_file(10, ScanChange::New, false) },
+                ..Default::default()
+            },
+            None,
+            &sort,
+            &detector,
+            &HashSet::new(),
+            None,
+            &config,
+            ScanKind::Backup,
+        );
+        assert_eq!(
+            list.entries
+                .iter()
+                .map(|e| e.scan_info.game_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Alpha", "Beta"]
+        );
+        assert!(list.entries[0].scanned);
+        assert!(list.entries[0].tree.is_some());
+
+        // Promote Beta from unscanned -> scanned and verify open comment_editor updates from backup comment.
+        list.toggle_backup_comment_editor("Beta");
+        let backup_with_comment = Backup::Full(FullBackup {
+            name: "b1".to_string(),
+            comment: Some("updated note".to_string()),
+            ..Default::default()
+        });
+        // Reset Alpha's tree to None to confirm duplicates refresh rebuilds it since Alpha is expanded.
+        list.entries[0].tree = None;
+        list.update_game(
+            ScanInfo {
+                game_name: "Beta".to_string(),
+                found_files: hash_map! { StrictPath::new("/b"): make_file(20, ScanChange::Same, false) },
+                backup: Some(backup_with_comment),
+                ..Default::default()
+            },
+            None,
+            &sort,
+            &detector,
+            &hash_set!["Alpha".to_string()],
+            None,
+            &config,
+            ScanKind::Restore,
+        );
+        assert!(list.entries[1].scanned);
+        assert_eq!(
+            list.entries[1].comment_editor.as_ref().unwrap().text().trim(),
+            "updated note"
+        );
+        assert!(list.entries[0].tree.is_some());
+
+        // Updating an existing game with !can_report_game() removes it (empty scan).
+        list.update_game(
+            ScanInfo {
+                game_name: "Beta".to_string(),
+                ..Default::default()
+            },
+            None,
+            &sort,
+            &detector,
+            &HashSet::new(),
+            None,
+            &config,
+            ScanKind::Backup,
+        );
+        assert_eq!(list.find_game("Beta"), None);
+        assert_eq!(list.entries.len(), 1);
+
+        // Updating an existing game with all Removed files (!can_report_game()) also removes it.
+        list.update_game(
+            ScanInfo {
+                game_name: "Alpha".to_string(),
+                found_files: hash_map! { StrictPath::new("/a"): make_file(10, ScanChange::Removed, false) },
+                ..Default::default()
+            },
+            None,
+            &sort,
+            &detector,
+            &HashSet::new(),
+            None,
+            &config,
+            ScanKind::Backup,
+        );
+        assert!(list.entries.is_empty());
+    }
+
+    #[test]
+    fn remove_game_removes_target_and_refreshes_duplicates() {
+        let config = Config::default();
+        let detector = DuplicateDetector::default();
+        let mut list = GameList {
+            entries: vec![
+                make_entry("Target", vec![("/shared", 10, ScanChange::New, false)], true),
+                make_entry("DupPeer", vec![("/shared", 10, ScanChange::New, false)], true),
+                make_entry("Unrelated", vec![("/other", 10, ScanChange::New, false)], true),
+            ],
+            ..Default::default()
+        };
+
+        list.remove_game(
+            "Target",
+            &detector,
+            &hash_set!["DupPeer".to_string()],
+            &config,
+            ScanKind::Backup,
+        );
+
+        assert_eq!(list.find_game("Target"), None);
+        assert_eq!(list.entries.len(), 2);
+        assert!(list.entries[0].tree.is_some());
+        assert!(list.entries[1].tree.is_none());
+    }
+
+    #[test]
+    fn unscan_games_and_contains_unscanned_games() {
+        let config = Config::default();
+        let detector = DuplicateDetector::default();
+        assert!(!GameList::default().contains_unscanned_games());
+
+        let mut entry_a = make_entry("Game A", vec![("/a", 10, ScanChange::New, false)], true);
+        entry_a.scan_info.found_registry_keys.insert(
+            RegistryItem::new("HKEY_CURRENT_USER/Software/A".to_string()),
+            ScannedRegistry {
+                ignored: false,
+                change: ScanChange::New,
+                values: Default::default(),
+            },
+        );
+        let entry_b = make_entry("Game B", vec![("/b", 10, ScanChange::New, false)], true);
+        let entry_c = make_entry("Game C", vec![("/c", 10, ScanChange::New, false)], true);
+
+        let mut list = GameList {
+            entries: vec![entry_a, entry_b, entry_c],
+            ..Default::default()
+        };
+        assert!(!list.contains_unscanned_games());
+
+        list.expand_game("Game A", &detector, &config, ScanKind::Backup);
+        list.expand_game("Game B", &detector, &config, ScanKind::Backup);
+        list.expand_game("Game C", &detector, &config, ScanKind::Backup);
+
+        // Single selection clears scan data and marks unscanned, but keeps expansion.
+        list.unscan_games(&GameSelection::single("Game A".to_string()));
+        assert!(list.contains_unscanned_games());
+        assert!(!list.entries[0].scanned);
+        assert!(list.entries[0].scan_info.found_files.is_empty());
+        assert!(list.entries[0].scan_info.found_registry_keys.is_empty());
+        assert!(list.is_game_expanded("Game A"));
+        assert!(list.entries[1].scanned);
+
+        // Group selection also collapses expanded state for selected games, leaving others intact.
+        list.unscan_games(&GameSelection::group(hash_set!["Game B".to_string()]));
+        assert!(!list.entries[1].scanned);
+        assert!(list.entries[1].scan_info.found_files.is_empty());
+        assert!(!list.is_game_expanded("Game B"));
+        assert!(list.entries[2].scanned);
+        assert!(!list.entries[2].scan_info.found_files.is_empty());
+        assert!(list.is_game_expanded("Game C"));
+    }
+
+    #[test]
+    fn comment_editor_set_comment_and_toggle_locked() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (backup, layout) = make_backup_and_layout(&temp_dir, "Game A", "backup-1", Some("initial"), false);
+        let backup_id = backup.id();
+
+        let mut list = GameList {
+            entries: vec![
+                GameListEntry {
+                    scan_info: ScanInfo {
+                        game_name: "Game A".to_string(),
+                        backup: Some(backup),
+                        ..Default::default()
+                    },
+                    game_layout: Some(layout),
+                    scanned: true,
+                    ..Default::default()
+                },
+                GameListEntry {
+                    scan_info: ScanInfo {
+                        game_name: "No Backup".to_string(),
+                        ..Default::default()
+                    },
+                    scanned: true,
+                    ..Default::default()
+                },
+                GameListEntry {
+                    scan_info: ScanInfo {
+                        game_name: "No Layout".to_string(),
+                        backup: Some(Backup::Full(FullBackup {
+                            name: "b2".to_string(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                    scanned: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Failure cases before editor is opened or for missing game/backup/layout.
+        assert!(!list.set_comment("Missing", "x".to_string()));
+        assert!(!list.set_comment("Game A", "x".to_string()));
+        assert!(!list.toggle_locked("Missing"));
+        assert!(!list.toggle_locked("No Backup"));
+        assert!(!list.toggle_locked("No Layout"));
+
+        // toggle_backup_comment_editor opens pre-populated and closes on second call.
+        list.toggle_backup_comment_editor("Missing");
+        list.toggle_backup_comment_editor("Game A");
+        assert_eq!(
+            list.entries[0].comment_editor.as_ref().unwrap().text().trim(),
+            "initial"
+        );
+
+        // set_comment fails for No Backup / No Layout even when their editor is open.
+        list.toggle_backup_comment_editor("No Backup");
+        assert_eq!(list.entries[1].comment_editor.as_ref().unwrap().text().trim(), "");
+        assert!(!list.set_comment("No Backup", "note".to_string()));
+
+        list.toggle_backup_comment_editor("No Layout");
+        assert!(!list.set_comment("No Layout", "note".to_string()));
+
+        // set_comment succeeds for Game A and updates editor, ScanInfo backup, and GameLayout.
+        assert!(list.set_comment("Game A", "new comment".to_string()));
+        assert_eq!(
+            list.entries[0].comment_editor.as_ref().unwrap().text().trim(),
+            "new comment"
+        );
+        assert_eq!(
+            list.entries[0].scan_info.backup.as_ref().unwrap().comment(),
+            Some(&"new comment".to_string())
+        );
+        assert_eq!(
+            list.entries[0]
+                .game_layout
+                .as_ref()
+                .unwrap()
+                .find_by_id_flattened(&backup_id)
+                .unwrap()
+                .comment(),
+            Some(&"new comment".to_string())
+        );
+
+        // Empty string clears comment to None on both backup and layout.
+        assert!(list.set_comment("Game A", "".to_string()));
+        assert_eq!(list.entries[0].scan_info.backup.as_ref().unwrap().comment(), None);
+        assert_eq!(
+            list.entries[0]
+                .game_layout
+                .as_ref()
+                .unwrap()
+                .find_by_id_flattened(&backup_id)
+                .unwrap()
+                .comment(),
+            None
+        );
+
+        // Second toggle closes editor.
+        list.toggle_backup_comment_editor("Game A");
+        assert!(list.entries[0].comment_editor.is_none());
+
+        // toggle_locked flips false -> true -> false on both backup and layout.
+        assert!(list.toggle_locked("Game A"));
+        assert!(list.entries[0].scan_info.backup.as_ref().unwrap().locked());
+        assert!(
+            list.entries[0]
+                .game_layout
+                .as_ref()
+                .unwrap()
+                .find_by_id_flattened(&backup_id)
+                .unwrap()
+                .locked()
+        );
+
+        assert!(list.toggle_locked("Game A"));
+        assert!(!list.entries[0].scan_info.backup.as_ref().unwrap().locked());
+        assert!(
+            !list.entries[0]
+                .game_layout
+                .as_ref()
+                .unwrap()
+                .find_by_id_flattened(&backup_id)
+                .unwrap()
+                .locked()
+        );
+    }
+
+    #[test]
+    fn manifests_includes_defaults_and_entry_secondary_sources() {
+        let manifest = Manifest(btree_map! {
+            "Game A".to_string(): manifest::Game {
+                sources: btree_set![
+                    manifest::Source::Primary,
+                    manifest::Source::Secondary("sec-b".to_string()),
+                ],
+                ..Default::default()
+            },
+            "Game B".to_string(): manifest::Game {
+                sources: btree_set![
+                    manifest::Source::Secondary("sec-a".to_string()),
+                    manifest::Source::Secondary("sec-b".to_string()),
+                ],
+                ..Default::default()
+            },
+            "Not In List".to_string(): manifest::Game {
+                sources: btree_set![manifest::Source::Secondary("sec-unused".to_string())],
+                ..Default::default()
+            },
+        });
+
+        // Empty list always contains Primary and Custom.
+        assert_eq!(
+            GameList::default().manifests(&manifest),
+            vec![
+                game_filter::Manifest::new(manifest::Source::Primary),
+                game_filter::Manifest::new(manifest::Source::Custom),
+            ]
+        );
+
+        let list = GameList {
+            entries: vec![make_entry("Game A", vec![], true), make_entry("Game B", vec![], true)],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            list.manifests(&manifest),
+            vec![
+                game_filter::Manifest::new(manifest::Source::Primary),
+                game_filter::Manifest::new(manifest::Source::Custom),
+                game_filter::Manifest::new(manifest::Source::Secondary("sec-a".to_string())),
+                game_filter::Manifest::new(manifest::Source::Secondary("sec-b".to_string())),
+            ]
+        );
+    }
+}

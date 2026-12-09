@@ -124,7 +124,13 @@ impl Launchers {
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+
     use super::*;
+    use crate::{
+        resource::{ResourceFile, config::root},
+        testing::repo,
+    };
 
     fn game_with_prefix(prefix: StrictPath) -> LauncherGame {
         LauncherGame {
@@ -169,6 +175,276 @@ mod tests {
         assert_eq!(
             vec![prefix.joined("pfx"), prefix.clone()],
             game_with_prefix(prefix).prefix_candidates()
+        );
+    }
+
+    #[test]
+    fn launcher_game_replace_in_paths() {
+        let game = LauncherGame {
+            install_dir: Some(StrictPath::new("/home/user/games/foo")),
+            prefix: Some(StrictPath::new("/home/user/prefixes/foo")),
+            platform: Some(Os::Windows),
+        };
+        let replaced = game.replace_in_paths(
+            &StrictPath::new("/home/user"),
+            &StrictPath::new("/home/user/.var/app/example"),
+        );
+        assert_eq!(
+            LauncherGame {
+                install_dir: Some(StrictPath::new("/home/user/.var/app/example/games/foo")),
+                prefix: Some(StrictPath::new("/home/user/.var/app/example/prefixes/foo")),
+                platform: Some(Os::Windows),
+            },
+            replaced,
+        );
+
+        let partial = LauncherGame {
+            install_dir: None,
+            prefix: Some(StrictPath::new("/other/prefix")),
+            platform: Some(Os::Linux),
+        };
+        assert_eq!(
+            partial,
+            partial.replace_in_paths(&StrictPath::new("/home/user"), &StrictPath::new("/translated")),
+        );
+    }
+
+    #[test]
+    fn scan_dispatches_roots_skips_game_specific_and_collects_all_games() {
+        let tmp = tempfile::tempdir().unwrap();
+        let epic_v1_dir = tmp.path().join("epic-v1");
+        std::fs::create_dir_all(epic_v1_dir.join("Generic Game")).unwrap();
+        let empty_legendary = tmp.path().join("empty-legendary");
+        std::fs::create_dir_all(&empty_legendary).unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            Exact Match:
+              files:
+                <base>/file1.txt: {}
+            Fuzzy Match:
+              files:
+                <base>/file1.txt: {}
+            game-1:
+              files:
+                <base>/file1.txt: {}
+            windows-game:
+              files:
+                <base>/file1.txt: {}
+            Generic Game:
+              files:
+                <base>/file1.txt: {}
+            "#,
+        )
+        .unwrap();
+        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let subjects: Vec<_> = manifest.0.keys().cloned().collect();
+
+        let epic_v2_root = Root::Epic(root::Epic {
+            path: format!("{}/tests/launchers/epic-v2", repo()).into(),
+        });
+        let epic_v1_root = Root::Epic(root::Epic {
+            path: StrictPath::from(epic_v1_dir.as_path()),
+        });
+        let faugus_root = Root::Faugus(root::Faugus {
+            path: format!("{}/tests/launchers/faugus", repo()).into(),
+        });
+        let heroic_root = Root::Heroic(root::Heroic {
+            path: format!("{}/tests/launchers/heroic-gog-with-store-cache", repo()).into(),
+        });
+        let legendary_root = Root::Legendary(root::Legendary {
+            path: format!("{}/tests/launchers/legendary", repo()).into(),
+        });
+        let lutris_root = Root::Lutris(root::Lutris {
+            path: format!("{}/tests/launchers/lutris-spec", repo()).into(),
+            database: None,
+        });
+        let game_specific_root = Root::Lutris(root::Lutris {
+            path: StrictPath::new("/games/<game>"),
+            database: Some(format!("{}/tests/launchers/lutris-db/pga.db", repo()).into()),
+        });
+
+        let roots = vec![
+            epic_v2_root.clone(),
+            epic_v1_root.clone(),
+            faugus_root.clone(),
+            heroic_root.clone(),
+            legendary_root.clone(),
+            lutris_root.clone(),
+            game_specific_root.clone(),
+        ];
+
+        let launchers = Launchers::scan(
+            &roots,
+            &manifest,
+            &subjects,
+            &title_finder,
+            Some(StrictPath::from(empty_legendary.as_path())),
+        );
+
+        let epic_exact = LauncherGame {
+            install_dir: Some(StrictPath::new("/exact")),
+            prefix: Some(epic_v2_root.path().joined("compat/compatdata/exact/pfx")),
+            platform: Some(Os::Windows),
+        };
+        let epic_fuzzy = LauncherGame {
+            install_dir: Some(StrictPath::new("/fuzzy")),
+            prefix: None,
+            platform: None,
+        };
+        let generic_entry = LauncherGame {
+            install_dir: Some(epic_v1_root.path().joined("Generic Game")),
+            prefix: None,
+            platform: None,
+        };
+        let faugus_exact = LauncherGame {
+            install_dir: Some(StrictPath::new("/path/to/game")),
+            prefix: Some(StrictPath::new("/home/user/Faugus/game-title")),
+            platform: Some(Os::Windows),
+        };
+        let faugus_fuzzy = LauncherGame {
+            install_dir: None,
+            prefix: None,
+            platform: Some(Os::HOST),
+        };
+        let heroic_entry = LauncherGame {
+            install_dir: Some(StrictPath::new("/games/game-1")),
+            prefix: Some(StrictPath::new("/prefixes/game-1")),
+            platform: Some(Os::Windows),
+        };
+        let legendary_entry = LauncherGame {
+            install_dir: Some(StrictPath::new("/games/game-1")),
+            prefix: None,
+            platform: Some(Os::Windows),
+        };
+        let lutris_entry = LauncherGame {
+            install_dir: Some(StrictPath::new("/home/deck/Games/service/windows-game/drive_c/game")),
+            prefix: Some(StrictPath::new("/home/deck/Games/service/windows-game")),
+            platform: Some(Os::Windows),
+        };
+
+        assert_eq!(
+            vec![&epic_exact],
+            launchers.get_game(&epic_v2_root, "Exact Match").collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![&epic_fuzzy],
+            launchers.get_game(&epic_v2_root, "Fuzzy Match").collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![&generic_entry],
+            launchers.get_game(&epic_v1_root, "Generic Game").collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![&faugus_exact],
+            launchers.get_game(&faugus_root, "Exact Match").collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![&faugus_fuzzy],
+            launchers.get_game(&faugus_root, "Fuzzy Match").collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![&heroic_entry],
+            launchers.get_game(&heroic_root, "game-1").collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![&legendary_entry],
+            launchers.get_game(&legendary_root, "game-1").collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![&lutris_entry],
+            launchers.get_game(&lutris_root, "windows-game").collect::<Vec<_>>()
+        );
+        // Game-specific root is skipped even though its database points to a real Lutris DB.
+        assert_eq!(
+            Vec::<&LauncherGame>::new(),
+            launchers
+                .get_game(&game_specific_root, "windows-game")
+                .collect::<Vec<_>>()
+        );
+
+        let all: BTreeSet<(&str, &LauncherGame)> = launchers.all_games().collect();
+        assert_eq!(
+            BTreeSet::from([
+                ("Exact Match", &epic_exact),
+                ("Fuzzy Match", &epic_fuzzy),
+                ("Generic Game", &generic_entry),
+                ("Exact Match", &faugus_exact),
+                ("Fuzzy Match", &faugus_fuzzy),
+                ("game-1", &heroic_entry),
+                ("game-1", &legendary_entry),
+                ("windows-game", &lutris_entry),
+            ]),
+            all,
+        );
+    }
+
+    #[test]
+    fn scan_prunes_empty_launcher_game_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let epic_dir = tmp.path().join("epic-v2");
+        std::fs::create_dir_all(epic_dir.join("cache/prod")).unwrap();
+        std::fs::write(
+            epic_dir.join("installations.jsonl"),
+            concat!(
+                "{\"version\":1}\n",
+                "{\"itemId\":\"empty-only\",\"complete\":true,\"platform\":\"Linux\"}\n",
+                "{\"itemId\":\"mixed-empty\",\"complete\":true,\"platform\":\"Linux\"}\n",
+                "{\"itemId\":\"mixed-valid\",\"complete\":true,\"dir\":\"/games/mixed\",\"platform\":\"Linux\"}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            epic_dir.join("cache/prod/catalog-cache.json"),
+            serde_json::json!({
+                "items": {
+                    "empty-only": { "item": { "id": "empty-only", "title": "Empty Game" } },
+                    "mixed-empty": { "item": { "id": "mixed-empty", "title": "Mixed Game" } },
+                    "mixed-valid": { "item": { "id": "mixed-valid", "title": "Mixed Game" } },
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            Empty Game:
+              files:
+                <base>/file1.txt: {}
+            Mixed Game:
+              files:
+                <base>/file1.txt: {}
+            "#,
+        )
+        .unwrap();
+        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let subjects: Vec<_> = manifest.0.keys().cloned().collect();
+        let epic_root = Root::Epic(root::Epic {
+            path: StrictPath::from(epic_dir.as_path()),
+        });
+
+        let launchers = Launchers::scan(
+            std::slice::from_ref(&epic_root),
+            &manifest,
+            &subjects,
+            &title_finder,
+            None,
+        );
+
+        assert!(launchers.get_game(&epic_root, "Empty Game").next().is_none());
+        let expected = LauncherGame {
+            install_dir: Some(StrictPath::new("/games/mixed")),
+            prefix: None,
+            platform: None,
+        };
+        assert_eq!(
+            vec![&expected],
+            launchers.get_game(&epic_root, "Mixed Game").collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            vec![("Mixed Game", &expected)],
+            launchers.all_games().collect::<Vec<_>>(),
         );
     }
 }

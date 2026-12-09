@@ -320,4 +320,151 @@ mod tests {
             scanned,
         );
     }
+
+    #[test]
+    fn scan_outranks_weaker_fuzzy_competitor() {
+        use crate::resource::{ResourceFile, manifest::Store};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_common = tmp.path().join("steamapps/common");
+        std::fs::create_dir_all(steam_common.join("A Fun Game")).unwrap();
+
+        // "A Fun Game 2" scores 219 against "A Fun Game", while "A Funner Game" scores 209.
+        let manifest = Manifest::load_from_string(
+            r#"
+            A Fun Game 2:
+              files:
+                <base>/save.dat: {}
+            A Funner Game:
+              files:
+                <base>/save.dat: {}
+            "#,
+        )
+        .unwrap();
+
+        let root = Root::new(tmp.path().to_string_lossy().into_owned(), Store::Steam);
+        let subjects: Vec<_> = manifest.0.keys().cloned().collect();
+        let scanned = scan(&root, &manifest, &subjects);
+
+        let expected_common = root.games_path();
+        assert_eq!(
+            HashMap::from([(
+                "A Fun Game 2".to_string(),
+                HashSet::from([LauncherGame {
+                    install_dir: Some(expected_common.joined("A Fun Game")),
+                    prefix: None,
+                    platform: None,
+                }]),
+            )]),
+            scanned,
+        );
+    }
+
+    #[test]
+    fn scan_replaces_best_fuzzy_within_single_game() {
+        use crate::resource::{ResourceFile, manifest::Store};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_common = tmp.path().join("steamapps/common");
+        std::fs::create_dir_all(steam_common.join("abc")).unwrap();
+        std::fs::create_dir_all(steam_common.join("A Fun Game")).unwrap();
+
+        let root = Root::new(tmp.path().to_string_lossy().into_owned(), Store::Steam);
+        let expected_common = root.games_path();
+
+        // Lower-scoring expected dir ("abcd" -> "abc", 71) is checked before
+        // higher-scoring title ("A Fun Game 2" -> "A Fun Game", 219), replacing best_fuzzy.
+        let manifest_upgrade = Manifest::load_from_string(
+            r#"
+            A Fun Game 2:
+              installDir:
+                abcd: {}
+            "#,
+        )
+        .unwrap();
+        let subjects: Vec<_> = manifest_upgrade.0.keys().cloned().collect();
+        assert_eq!(
+            HashMap::from([(
+                "A Fun Game 2".to_string(),
+                HashSet::from([LauncherGame {
+                    install_dir: Some(expected_common.joined("A Fun Game")),
+                    prefix: None,
+                    platform: None,
+                }]),
+            )]),
+            scan(&root, &manifest_upgrade, &subjects),
+        );
+
+        // Higher-scoring expected dir checked first is not overwritten by a lower score.
+        let manifest_keep = Manifest::load_from_string(
+            r#"
+            abcd:
+              installDir:
+                A Fun Game 2: {}
+            "#,
+        )
+        .unwrap();
+        let subjects: Vec<_> = manifest_keep.0.keys().cloned().collect();
+        assert_eq!(
+            HashMap::from([(
+                "abcd".to_string(),
+                HashSet::from([LauncherGame {
+                    install_dir: Some(expected_common.joined("A Fun Game")),
+                    prefix: None,
+                    platform: None,
+                }]),
+            )]),
+            scan(&root, &manifest_keep, &subjects),
+        );
+    }
+
+    #[test]
+    fn scan_exact_match_suppresses_fuzzy_matches() {
+        use crate::resource::{ResourceFile, manifest::Store};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_common = tmp.path().join("steamapps/common");
+        std::fs::create_dir_all(steam_common.join("abc")).unwrap();
+        std::fs::create_dir_all(steam_common.join("A Fun Game")).unwrap();
+        std::fs::create_dir_all(steam_common.join("Exact Target")).unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            A Fun Game:
+              installDir:
+                abcd: {}
+            abcd:
+              installDir:
+                Exact Target: {}
+            "#,
+        )
+        .unwrap();
+
+        let root = Root::new(tmp.path().to_string_lossy().into_owned(), Store::Steam);
+        let subjects: Vec<_> = manifest.0.keys().cloned().collect();
+        let scanned = scan(&root, &manifest, &subjects);
+
+        let expected_common = root.games_path();
+        assert_eq!(
+            HashMap::from([
+                (
+                    "A Fun Game".to_string(),
+                    HashSet::from([LauncherGame {
+                        install_dir: Some(expected_common.joined("A Fun Game")),
+                        prefix: None,
+                        platform: None,
+                    }]),
+                ),
+                (
+                    "abcd".to_string(),
+                    HashSet::from([LauncherGame {
+                        install_dir: Some(expected_common.joined("Exact Target")),
+                        prefix: None,
+                        platform: None,
+                    }]),
+                ),
+            ]),
+            scanned,
+        );
+    }
 }

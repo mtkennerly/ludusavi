@@ -1501,4 +1501,821 @@ Overall:
             reporter.render(&StrictPath::new(s("/dev/null")))
         );
     }
+
+    #[test]
+    fn can_add_backups_in_standard_and_json_modes() {
+        use crate::scan::layout::{DifferentialBackup, FullBackup};
+
+        let t1 = chrono::DateTime::parse_from_rfc3339("2025-01-02T03:04:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t2 = chrono::DateTime::parse_from_rfc3339("2025-01-03T04:05:06Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let backups = vec![
+            Backup::Full(FullBackup {
+                name: s("backup-1"),
+                when: t1,
+                os: Some(Os::Windows),
+                comment: Some(s("first")),
+                locked: true,
+                ..Default::default()
+            }),
+            Backup::Differential(DifferentialBackup {
+                name: s("backup-2"),
+                when: t2,
+                os: None,
+                comment: None,
+                locked: false,
+                ..Default::default()
+            }),
+        ];
+
+        // Empty available_backups is a no-op in both modes.
+        let mut empty_standard = Reporter::standard();
+        empty_standard.suppress_overall();
+        empty_standard.add_backups("Official", "Display", StrictPath::new("/backups/empty"), &[]);
+        assert_eq!("", empty_standard.render(&StrictPath::new("/dev/null")));
+
+        let mut empty_json = Reporter::json();
+        empty_json.suppress_overall();
+        empty_json.add_backups("Official", "Display", StrictPath::new("/backups/empty"), &[]);
+        assert_eq!(
+            r#"
+{
+  "games": {}
+}
+            "#
+            .trim(),
+            empty_json.render(&StrictPath::new("/dev/null")),
+        );
+
+        // Standard mode uses display_title and renders os, locked, and comment annotations.
+        let mut standard = Reporter::standard();
+        standard.suppress_overall();
+        standard.add_backups(
+            "Official Name",
+            "Alias Title",
+            StrictPath::new("/backups/game"),
+            &backups,
+        );
+        let local_t1 = backups[0].when_local().format("%Y-%m-%dT%H:%M:%S");
+        let local_t2 = backups[1].when_local().format("%Y-%m-%dT%H:%M:%S");
+        assert_eq!(
+            format!(
+                "Alias Title:\n  Folder: /backups/game\n  - \"backup-1\" ({local_t1}) [Windows] [🔒] - first\n  - \"backup-2\" ({local_t2})\n"
+            ),
+            standard.render(&StrictPath::new("/dev/null")),
+        );
+
+        // JSON mode keys by official name and emits ApiGame::Stored.
+        let mut json = Reporter::json();
+        json.suppress_overall();
+        json.add_backups(
+            "Official Name",
+            "Alias Title",
+            StrictPath::new("/backups/game"),
+            &backups,
+        );
+        assert_eq!(
+            r#"
+{
+  "games": {
+    "Official Name": {
+      "backupPath": "/backups/game",
+      "backups": [
+        {
+          "name": "backup-1",
+          "when": "2025-01-02T03:04:05Z",
+          "os": "windows",
+          "comment": "first",
+          "locked": true
+        },
+        {
+          "name": "backup-2",
+          "when": "2025-01-03T04:05:06Z",
+          "locked": false
+        }
+      ]
+    }
+  }
+}
+            "#
+            .trim(),
+            json.render(&StrictPath::new("/dev/null")),
+        );
+    }
+
+    #[test]
+    fn can_add_found_titles_in_standard_and_json_modes() {
+        let games = btree_map! {
+            s("Beta"): TitleMatch { score: Some(0.8) },
+            s("alpha"): TitleMatch { score: Some(0.95) },
+            s("Gamma"): TitleMatch { score: Some(0.95) },
+            s("Delta"): TitleMatch { score: None },
+        };
+
+        let mut standard = Reporter::standard();
+        standard.suppress_overall();
+        standard.add_found_titles(&games);
+        assert_eq!(
+            "alpha\nGamma\nBeta\nDelta",
+            standard.render(&StrictPath::new("/dev/null")),
+        );
+
+        let mut json = Reporter::json();
+        json.suppress_overall();
+        json.add_found_titles(&games);
+        assert_eq!(
+            r#"
+{
+  "games": {
+    "Beta": {
+      "score": 0.8
+    },
+    "Delta": {
+      "score": null
+    },
+    "Gamma": {
+      "score": 0.95
+    },
+    "alpha": {
+      "score": 0.95
+    }
+  }
+}
+            "#
+            .trim(),
+            json.render(&StrictPath::new("/dev/null")),
+        );
+    }
+
+    #[test]
+    fn report_cloud_changes_handles_empty_and_non_empty_in_standard_and_json() {
+        let changes = vec![
+            CloudChange {
+                path: s("b/save.dat"),
+                change: ScanChange::Different,
+            },
+            CloudChange {
+                path: s("a/save.dat"),
+                change: ScanChange::New,
+            },
+        ];
+
+        report_cloud_changes(&[], false);
+        report_cloud_changes(&[], true);
+        report_cloud_changes(&changes, false);
+        report_cloud_changes(&changes, true);
+
+        let empty_output = ApiOutput::default();
+        assert_eq!(
+            r#"
+{
+  "games": {}
+}
+            "#
+            .trim(),
+            serde_json::to_string_pretty(&empty_output).unwrap(),
+        );
+
+        let output = ApiOutput {
+            cloud: changes
+                .iter()
+                .map(|x| (x.path.clone(), CloudEntry { change: x.change }))
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            r#"
+{
+  "games": {},
+  "cloud": {
+    "a/save.dat": {
+      "change": "New"
+    },
+    "b/save.dat": {
+      "change": "Different"
+    }
+  }
+}
+            "#
+            .trim(),
+            serde_json::to_string_pretty(&output).unwrap(),
+        );
+    }
+
+    #[test]
+    fn suppress_overall_omits_summary_and_json_output_matches_variant() {
+        let scan = ScanInfo {
+            game_name: s("foo"),
+            found_files: hash_map! {
+                "/file1".into(): ScannedFile::new(10, "1"),
+            },
+            ..Default::default()
+        };
+
+        let mut standard = Reporter::standard();
+        standard.suppress_overall();
+        standard.add_game(
+            "foo",
+            &scan,
+            None,
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        );
+        assert_eq!(
+            "foo [10 B]:\n  - /file1\n",
+            standard.render(&StrictPath::new("/dev/null")),
+        );
+        assert!(standard.json_output().is_none());
+
+        let mut json = Reporter::json();
+        json.suppress_overall();
+        json.add_game(
+            "foo",
+            &scan,
+            None,
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        );
+        assert_eq!(
+            r#"
+{
+  "games": {
+    "foo": {
+      "decision": "Processed",
+      "change": "Same",
+      "files": {
+        "/file1": {
+          "change": "Unknown",
+          "bytes": 10
+        }
+      },
+      "registry": {}
+    }
+  }
+}
+            "#
+            .trim(),
+            json.render(&StrictPath::new("/dev/null")),
+        );
+        let output = json.json_output().unwrap();
+        assert!(output.overall.is_none());
+    }
+
+    #[test]
+    fn error_tripping_and_api_errors_messages() {
+        assert_eq!(Vec::<String>::new(), ApiErrors::default().messages());
+        assert_eq!(
+            Vec::<String>::new(),
+            ApiErrors {
+                some_games_failed: Some(true),
+                unknown_games: Some(vec![s("Missing")]),
+                cloud_conflict: None,
+                cloud_sync_failed: None,
+            }
+            .messages(),
+        );
+        assert_eq!(
+            vec![
+                TRANSLATOR.prefix_warning(&TRANSLATOR.cloud_synchronize_conflict()),
+                TRANSLATOR.prefix_warning(&TRANSLATOR.unable_to_synchronize_with_cloud()),
+            ],
+            ApiErrors {
+                some_games_failed: None,
+                unknown_games: None,
+                cloud_conflict: Some(concern::CloudConflict {}),
+                cloud_sync_failed: Some(concern::CloudSyncFailed {}),
+            }
+            .messages(),
+        );
+
+        let mut standard = Reporter::standard();
+        standard.trip_unknown_games(vec![s("Missing")]);
+        standard.trip_cloud_conflict();
+        standard.trip_cloud_sync_failed();
+        assert_eq!(
+            format!(
+                "\nOverall:\n  Games: 0\n  Size: 0 B\n  Location: /dev/null\n\n{}\n\n{}",
+                TRANSLATOR.prefix_warning(&TRANSLATOR.cloud_synchronize_conflict()),
+                TRANSLATOR.prefix_warning(&TRANSLATOR.unable_to_synchronize_with_cloud()),
+            ),
+            standard.render(&StrictPath::new("/dev/null")),
+        );
+
+        let mut json = Reporter::json();
+        json.trip_unknown_games(vec![s("Unknown A"), s("Unknown B")]);
+        json.trip_cloud_conflict();
+        json.trip_cloud_sync_failed();
+        assert_eq!(
+            r#"
+{
+  "errors": {
+    "unknownGames": [
+      "Unknown A",
+      "Unknown B"
+    ],
+    "cloudConflict": {},
+    "cloudSyncFailed": {}
+  },
+  "overall": {
+    "totalGames": 0,
+    "totalBytes": 0,
+    "processedGames": 0,
+    "processedBytes": 0,
+    "changedGames": {
+      "new": 0,
+      "different": 0,
+      "same": 0
+    }
+  },
+  "games": {}
+}
+            "#
+            .trim(),
+            json.render(&StrictPath::new("/dev/null")),
+        );
+    }
+
+    #[test]
+    fn add_game_reports_redirected_paths_in_backup_and_restore_modes() {
+        // Backup mode: `scan.backup` is `None` -> reports `redirectedPath` and "Redirecting to:".
+        let backup_scan = ScanInfo {
+            game_name: s("foo"),
+            found_files: hash_map! {
+                "/src/save.dat".into(): ScannedFile {
+                    size: 10,
+                    hash: s("1"),
+                    original_path: None,
+                    ignored: false,
+                    change: ScanChange::New,
+                    container: None,
+                    redirected: Some(StrictPath::new("/dst/save.dat")),
+                    tags: Default::default(),
+                },
+            },
+            backup: None,
+            ..Default::default()
+        };
+
+        let mut standard_backup = Reporter::standard();
+        assert!(standard_backup.add_game(
+            "foo",
+            &backup_scan,
+            None,
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        ));
+        assert_eq!(
+            r#"
+foo [10 B] [+]:
+  - [+] /src/save.dat
+    - Redirecting to: /dst/save.dat
+
+Overall:
+  Games: 1 [+1]
+  Size: 10 B
+  Location: /dev/null
+            "#
+            .trim(),
+            standard_backup.render(&StrictPath::new("/dev/null")),
+        );
+
+        let mut json_backup = Reporter::json();
+        assert!(json_backup.add_game(
+            "foo",
+            &backup_scan,
+            None,
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        ));
+        assert_eq!(
+            r#"
+{
+  "overall": {
+    "totalGames": 1,
+    "totalBytes": 10,
+    "processedGames": 1,
+    "processedBytes": 10,
+    "changedGames": {
+      "new": 1,
+      "different": 0,
+      "same": 0
+    }
+  },
+  "games": {
+    "foo": {
+      "decision": "Processed",
+      "change": "New",
+      "files": {
+        "/src/save.dat": {
+          "change": "New",
+          "bytes": 10,
+          "redirectedPath": "/dst/save.dat"
+        }
+      },
+      "registry": {}
+    }
+  }
+}
+            "#
+            .trim(),
+            json_backup.render(&StrictPath::new("/dev/null")),
+        );
+
+        // Restore mode: `scan.backup` is `Some(...)` so `scan_kind()` is `Restore` -> reports `originalPath` and "Redirected from:".
+        let restore_scan = ScanInfo {
+            game_name: s("foo"),
+            found_files: hash_map! {
+                "/backup/save.dat".into(): ScannedFile {
+                    size: 10,
+                    hash: s("1"),
+                    original_path: Some(StrictPath::new("/orig/save.dat")),
+                    ignored: false,
+                    change: ScanChange::Different,
+                    container: None,
+                    redirected: Some(StrictPath::new("/redir/save.dat")),
+                    tags: Default::default(),
+                },
+            },
+            backup: Some(Backup::Full(Default::default())),
+            ..Default::default()
+        };
+
+        let mut standard_restore = Reporter::standard();
+        assert!(standard_restore.add_game(
+            "foo",
+            &restore_scan,
+            None,
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        ));
+        assert_eq!(
+            r#"
+foo [10 B] [Δ]:
+  - [Δ] /redir/save.dat
+    - Redirected from: /orig/save.dat
+
+Overall:
+  Games: 1 [Δ1]
+  Size: 10 B
+  Location: /dev/null
+            "#
+            .trim(),
+            standard_restore.render(&StrictPath::new("/dev/null")),
+        );
+
+        let mut json_restore = Reporter::json();
+        assert!(json_restore.add_game(
+            "foo",
+            &restore_scan,
+            None,
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        ));
+        assert_eq!(
+            r#"
+{
+  "overall": {
+    "totalGames": 1,
+    "totalBytes": 10,
+    "processedGames": 1,
+    "processedBytes": 10,
+    "changedGames": {
+      "new": 0,
+      "different": 1,
+      "same": 0
+    }
+  },
+  "games": {
+    "foo": {
+      "decision": "Processed",
+      "change": "Different",
+      "files": {
+        "/redir/save.dat": {
+          "change": "Different",
+          "bytes": 10,
+          "originalPath": "/orig/save.dat"
+        }
+      },
+      "registry": {}
+    }
+  }
+}
+            "#
+            .trim(),
+            json_restore.render(&StrictPath::new("/dev/null")),
+        );
+    }
+
+    #[test]
+    fn add_game_returns_early_when_can_report_game_is_false() {
+        let removed_only = ScanInfo {
+            game_name: s("removed-game"),
+            found_files: hash_map! {
+                "/gone.sav".into(): ScannedFile::new(100, "1").change_as(ScanChange::Removed),
+            },
+            ..Default::default()
+        };
+        assert!(!removed_only.can_report_game());
+
+        let mut standard = Reporter::standard();
+        assert!(standard.add_game(
+            "removed-game",
+            &removed_only,
+            None,
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        ));
+        assert_eq!(
+            r#"
+Overall:
+  Games: 0
+  Size: 0 B
+  Location: /dev/null
+            "#
+            .trim_end(),
+            standard.render(&StrictPath::new("/dev/null")),
+        );
+
+        let mut json = Reporter::json();
+        assert!(json.add_game(
+            "removed-game",
+            &removed_only,
+            None,
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        ));
+        assert_eq!(
+            r#"
+{
+  "overall": {
+    "totalGames": 0,
+    "totalBytes": 0,
+    "processedGames": 0,
+    "processedBytes": 0,
+    "changedGames": {
+      "new": 0,
+      "different": 0,
+      "same": 0
+    }
+  },
+  "games": {}
+}
+            "#
+            .trim(),
+            json.render(&StrictPath::new("/dev/null")),
+        );
+    }
+
+    #[test]
+    fn ignored_and_cancelled_decisions_do_not_increment_processed_totals() {
+        let ignored_scan = ScanInfo {
+            game_name: s("ignored-game"),
+            found_files: hash_map! {
+                "/a".into(): ScannedFile::new(100, "1"),
+            },
+            ..Default::default()
+        };
+        let cancelled_scan = ScanInfo {
+            game_name: s("cancelled-game"),
+            found_files: hash_map! {
+                "/b".into(): ScannedFile::new(200, "2"),
+            },
+            ..Default::default()
+        };
+
+        let mut standard = Reporter::standard();
+        standard.add_game(
+            "ignored-game",
+            &ignored_scan,
+            None,
+            &OperationStepDecision::Ignored,
+            &DuplicateDetector::default(),
+            false,
+        );
+        standard.add_game(
+            "cancelled-game",
+            &cancelled_scan,
+            None,
+            &OperationStepDecision::Cancelled,
+            &DuplicateDetector::default(),
+            false,
+        );
+        assert_eq!(
+            r#"
+ignored-game [100 B] [IGNORED]:
+  - /a
+
+cancelled-game [200 B]:
+  - /b
+
+Overall:
+  Games: 0 / 2
+  Size: 0 B / 300 B
+  Location: /dev/null
+            "#
+            .trim(),
+            standard.render(&StrictPath::new("/dev/null")),
+        );
+
+        let mut json = Reporter::json();
+        json.add_game(
+            "ignored-game",
+            &ignored_scan,
+            None,
+            &OperationStepDecision::Ignored,
+            &DuplicateDetector::default(),
+            false,
+        );
+        json.add_game(
+            "cancelled-game",
+            &cancelled_scan,
+            None,
+            &OperationStepDecision::Cancelled,
+            &DuplicateDetector::default(),
+            false,
+        );
+        assert_eq!(
+            r#"
+{
+  "overall": {
+    "totalGames": 2,
+    "totalBytes": 300,
+    "processedGames": 0,
+    "processedBytes": 0,
+    "changedGames": {
+      "new": 0,
+      "different": 0,
+      "same": 0
+    }
+  },
+  "games": {
+    "cancelled-game": {
+      "decision": "Cancelled",
+      "change": "Same",
+      "files": {
+        "/b": {
+          "change": "Unknown",
+          "bytes": 200
+        }
+      },
+      "registry": {}
+    },
+    "ignored-game": {
+      "decision": "Ignored",
+      "change": "Same",
+      "files": {
+        "/a": {
+          "change": "Unknown",
+          "bytes": 100
+        }
+      },
+      "registry": {}
+    }
+  }
+}
+            "#
+            .trim(),
+            json.render(&StrictPath::new("/dev/null")),
+        );
+    }
+
+    #[test]
+    fn json_mode_includes_api_file_tags_and_registry_value_duplicated_by() {
+        use velcro::btree_set;
+
+        let mut duplicate_detector = DuplicateDetector::default();
+        for name in ["foo", "bar"] {
+            duplicate_detector.add_game(
+                &ScanInfo {
+                    game_name: s(name),
+                    found_registry_keys: hash_map! {
+                        "HKEY_CURRENT_USER/Key1".into(): ScannedRegistry::new().with_value_same("Shared"),
+                    },
+                    ..Default::default()
+                },
+                true,
+            );
+        }
+
+        let scan = ScanInfo {
+            game_name: s("foo"),
+            found_files: hash_map! {
+                "/tagged".into(): ScannedFile::with_tags(10, "1", btree_set![Tag::Save, Tag::Config]),
+                "/untagged".into(): ScannedFile::new(20, "2"),
+            },
+            found_registry_keys: hash_map! {
+                "HKEY_CURRENT_USER/Key1".into(): ScannedRegistry::new()
+                    .with_value_same("Shared")
+                    .with_value_same("Unique"),
+            },
+            ..Default::default()
+        };
+
+        let mut standard = Reporter::standard();
+        standard.add_game(
+            "foo",
+            &scan,
+            None,
+            &OperationStepDecision::Processed,
+            &duplicate_detector,
+            false,
+        );
+        assert_eq!(
+            r#"
+foo [30 B] [DUPLICATES]:
+  - /tagged
+  - /untagged
+  - [DUPLICATED] HKEY_CURRENT_USER/Key1
+    - [DUPLICATED] Shared
+    - Unique
+
+Overall:
+  Games: 1
+  Size: 30 B
+  Location: /dev/null
+            "#
+            .trim(),
+            standard.render(&StrictPath::new("/dev/null")),
+        );
+
+        let mut json = Reporter::json();
+        json.add_game(
+            "foo",
+            &scan,
+            None,
+            &OperationStepDecision::Processed,
+            &duplicate_detector,
+            false,
+        );
+        assert_eq!(
+            r#"
+{
+  "overall": {
+    "totalGames": 1,
+    "totalBytes": 30,
+    "processedGames": 1,
+    "processedBytes": 30,
+    "changedGames": {
+      "new": 0,
+      "different": 0,
+      "same": 1
+    }
+  },
+  "games": {
+    "foo": {
+      "decision": "Processed",
+      "change": "Same",
+      "files": {
+        "/tagged": {
+          "change": "Unknown",
+          "bytes": 10,
+          "tags": [
+            "save",
+            "config"
+          ]
+        },
+        "/untagged": {
+          "change": "Unknown",
+          "bytes": 20
+        }
+      },
+      "registry": {
+        "HKEY_CURRENT_USER/Key1": {
+          "change": "Unknown",
+          "duplicatedBy": [
+            "bar"
+          ],
+          "values": {
+            "Shared": {
+              "change": "Same",
+              "duplicatedBy": [
+                "bar"
+              ]
+            },
+            "Unique": {
+              "change": "Same"
+            }
+          }
+        }
+      }
+    }
+  }
+}
+            "#
+            .trim(),
+            json.render(&StrictPath::new("/dev/null")),
+        );
+    }
 }

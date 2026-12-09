@@ -533,4 +533,116 @@ mod tests {
         let actual = normalize_install_dir(&install_dir, &prefix);
         assert_eq!(None, actual);
     }
+
+    #[test]
+    fn pending_evaluate_prefers_lutris_id_slug_over_normalized_name() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            Slug Matched Game:
+              id:
+                lutris: custom-slug
+              files:
+                <base>/file1.txt: {}
+            Name Matched Game:
+              files:
+                <base>/file1.txt: {}
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+
+        // Matching slug takes precedence over a name that also matches another game.
+        let by_slug = Pending {
+            name: Some("Name Matched Game".to_string()),
+            slug: Some("custom-slug".to_string()),
+            prefix: Some(StrictPath::new("/prefix/slug")),
+            platform: None,
+            install_dir: Some(StrictPath::new("/games/slug")),
+        };
+        assert_eq!(
+            Some((
+                "Slug Matched Game".to_string(),
+                LauncherGame {
+                    install_dir: Some(StrictPath::new("/games/slug")),
+                    prefix: Some(StrictPath::new("/prefix/slug")),
+                    platform: Some(Os::Windows),
+                },
+            )),
+            by_slug.evaluate(&finder),
+        );
+
+        // Unknown slug falls back to normalized name.
+        let by_name = Pending {
+            name: Some("Name Matched Game".to_string()),
+            slug: Some("unknown-slug".to_string()),
+            prefix: None,
+            platform: Some(Os::Linux),
+            install_dir: Some(StrictPath::new("/games/name")),
+        };
+        assert_eq!(
+            Some((
+                "Name Matched Game".to_string(),
+                LauncherGame {
+                    install_dir: Some(StrictPath::new("/games/name")),
+                    prefix: None,
+                    platform: Some(Os::Linux),
+                },
+            )),
+            by_name.evaluate(&finder),
+        );
+
+        // Neither slug nor name matches.
+        let unmatched = Pending {
+            name: Some("Unknown Game".to_string()),
+            slug: Some("unknown-slug".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(None, unmatched.evaluate(&finder));
+    }
+
+    #[test]
+    fn can_scan_spec_prefers_working_dir_over_exe() {
+        let spec = spec::Data {
+            game: spec::Game {
+                exe: Some(absolute_path("/install/drive_c/game/launcher.exe")),
+                prefix: Some(absolute_path("/prefix")),
+                working_dir: Some(absolute_path("/custom/working-dir")),
+            },
+            game_slug: Some("custom-slug".into()),
+            name: Some("Windows Game".into()),
+        };
+        assert_eq!(
+            Some(Pending {
+                name: Some("Windows Game".into()),
+                slug: Some("custom-slug".into()),
+                prefix: Some(absolute_path("/prefix")),
+                platform: None,
+                install_dir: Some(absolute_path("/custom/working-dir")),
+            }),
+            scan_spec(spec, &absolute_path("/tmp")),
+        );
+    }
+
+    #[test]
+    fn can_scan_spec_with_relative_exe_and_no_prefix() {
+        let spec = spec::Data {
+            game: spec::Game {
+                exe: Some(StrictPath::new("drive_c/game/launcher.exe")),
+                prefix: None,
+                working_dir: None,
+            },
+            game_slug: None,
+            name: Some("Windows Game with Relative Exe".into()),
+        };
+        assert_eq!(
+            Some(Pending {
+                name: Some("Windows Game with Relative Exe".into()),
+                slug: None,
+                prefix: None,
+                platform: None,
+                install_dir: None,
+            }),
+            scan_spec(spec, &absolute_path("/tmp")),
+        );
+    }
 }

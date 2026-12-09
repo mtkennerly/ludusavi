@@ -155,7 +155,12 @@ impl From<Hives> for regashii::Registry {
                 let mut key = Key::new();
                 for (entry_name, entry) in entries.0 {
                     let Ok(value) = Value::try_from(entry) else { continue };
-                    key.insert(entry_name.into(), value);
+                    let value_name = if entry_name.is_empty() {
+                        regashii::ValueName::Default
+                    } else {
+                        entry_name.into()
+                    };
+                    key.insert(value_name, value);
                 }
                 registry.insert(format!("{hive_name}\\{key_name}").into(), key);
             }
@@ -512,6 +517,134 @@ HKEY_CURRENT_USER:
             .trim(),
             hives.serialize(Format::Yaml).trim()
         );
+    }
+
+    #[test]
+    fn hives_can_be_deserialized_and_round_tripped() {
+        let hives = Hives(btree_map! {
+            s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                s("Software\\Ludusavi"): Entries::default(),
+                s("Software\\Ludusavi\\game3"): Entries(btree_map! {
+                    s(""): Entry::Sz(s("default-val")),
+                    s("sz"): Entry::Sz(s("foo")),
+                    s("multiSz"): Entry::MultiSz(s("bar\nbaz")),
+                    s("expandSz"): Entry::ExpandSz(s("%APPDATA%\\game")),
+                    s("dword"): Entry::Dword(1),
+                    s("qword"): Entry::Qword(2),
+                    s("binary"): Entry::Binary(vec![1, 2, 3]),
+                }),
+                s("Software\\Ludusavi\\invalid"): Entries(btree_map! {
+                    s("dword"): Entry::Raw {
+                        kind: RegistryKind::Dword,
+                        data: vec![0, 0, 0, 0, 0, 0, 0, 0],
+                    },
+                    s("none"): Entry::Raw {
+                        kind: RegistryKind::None,
+                        data: vec![9, 8],
+                    },
+                }),
+            }),
+            s("HKEY_LOCAL_MACHINE"): Keys(btree_map! {
+                s("SOFTWARE\\Ludusavi"): Entries(btree_map! {
+                    s("flag"): Entry::Dword(42),
+                }),
+            }),
+        });
+
+        for format in Format::ALL {
+            let serialized = hives.serialize(*format);
+            let deserialized = Hives::deserialize(&serialized, *format).unwrap();
+            assert_eq!(hives, deserialized, "round-trip failed for {format:?}");
+        }
+    }
+
+    #[test]
+    fn hives_deserialize_skips_deletions_and_unknown_entries() {
+        let reg = r#"
+Windows Registry Editor Version 5.00
+
+[-HKEY_CURRENT_USER\Software\Ludusavi\deleted]
+
+[-HKEY_CURRENT_USER\Software\Ludusavi\replaced]
+
+[HKEY_CURRENT_USER\Software\Ludusavi\replaced]
+"kept"="yes"
+"removed"=-
+"#
+        .trim();
+        assert_eq!(
+            Some(Hives(btree_map! {
+                s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                    s("Software\\Ludusavi\\replaced"): Entries(btree_map! {
+                        s("kept"): Entry::Sz(s("yes")),
+                    }),
+                }),
+            })),
+            Hives::deserialize(reg, Format::Reg),
+        );
+
+        let yaml = r#"
+---
+HKEY_CURRENT_USER:
+  "Software\\Ludusavi\\game":
+    known:
+      sz: ok
+    futureType: someFutureVariant
+"#;
+        assert_eq!(
+            Some(Hives(btree_map! {
+                s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                    s("Software\\Ludusavi\\game"): Entries(btree_map! {
+                        s("known"): Entry::Sz(s("ok")),
+                        s("futureType"): Entry::Unknown,
+                    }),
+                }),
+            })),
+            Hives::deserialize(yaml, Format::Yaml),
+        );
+    }
+
+    #[test]
+    fn hives_save_load_and_sha1() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hives = Hives(btree_map! {
+            s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                s("Software\\Ludusavi\\game"): Entries(btree_map! {
+                    s("sz"): Entry::Sz(s("foo")),
+                }),
+            }),
+        });
+
+        assert_eq!(None, Hives::default().sha1(Format::Reg));
+        assert!(hives.sha1(Format::Reg).is_some());
+        assert!(hives.sha1(Format::Yaml).is_some());
+
+        for format in Format::ALL {
+            let file = StrictPath::from(tmp.path()).joined(format.filename());
+            assert_eq!(*format, Format::from(&file));
+            assert_eq!(None, Hives::load(&file));
+
+            hives.save(&file).unwrap();
+            assert_eq!(Some(hives.clone()), Hives::load(&file));
+
+            // Saving identical content is a no-op and stays readable.
+            hives.save(&file).unwrap();
+            assert_eq!(Some(hives.clone()), Hives::load(&file));
+        }
+    }
+
+    #[test]
+    fn item_split_hive() {
+        assert_eq!(
+            Some((s("HKEY_CURRENT_USER"), s("Software\\Ludusavi\\game"))),
+            RegistryItem::new(s("HKEY_CURRENT_USER/Software/Ludusavi/game")).split_hive()
+        );
+        assert_eq!(
+            Some((s("HKEY_CURRENT_USER"), s("Software\\Ludusavi\\game"))),
+            RegistryItem::from_hive_and_key("HKEY_CURRENT_USER", "Software\\Ludusavi\\game").split_hive()
+        );
+        assert_eq!(None, RegistryItem::new(s("HKEY_CURRENT_USER")).split_hive());
+        assert_eq!(None, RegistryItem::new(s("")).split_hive());
     }
 
     #[test]

@@ -3318,4 +3318,726 @@ customGames:
             entry,
         );
     }
+
+    #[test]
+    fn migrate_strips_blank_entries_and_drops_empty_custom_games() {
+        let mut config = Config::default();
+        config.apps.rclone.path = StrictPath::new("rclone");
+        config.roots = vec![
+            Root::new("   ", Store::Steam),
+            Root::new("/games/steam", Store::Steam),
+            Root::new("", Store::Other),
+        ];
+        config.manifest.secondary = vec![
+            SecondaryManifestConfig::Local {
+                path: StrictPath::new("  "),
+                enable: true,
+                integration: Integration::Extend,
+            },
+            SecondaryManifestConfig::Remote {
+                url: s(""),
+                enable: true,
+                integration: Integration::Extend,
+            },
+            SecondaryManifestConfig::Remote {
+                url: s("https://example.com/extra.yaml"),
+                enable: true,
+                integration: Integration::Extend,
+            },
+        ];
+        config.redirects = vec![
+            RedirectConfig {
+                kind: RedirectKind::Restore,
+                source: StrictPath::new(""),
+                target: StrictPath::new("/dst"),
+            },
+            RedirectConfig {
+                kind: RedirectKind::Restore,
+                source: StrictPath::new("/src"),
+                target: StrictPath::new("   "),
+            },
+            RedirectConfig {
+                kind: RedirectKind::Bidirectional,
+                source: StrictPath::new("/src"),
+                target: StrictPath::new("/dst"),
+            },
+        ];
+        config.backup.filter.ignored_paths = vec![StrictPath::new("   "), StrictPath::new("/ignored/dir")];
+        config.backup.filter.ignored_registry = vec![
+            RegistryItem::from("  "),
+            RegistryItem::from("HKEY_CURRENT_USER/Software/Ignored"),
+        ];
+        config.custom_games = vec![
+            CustomGame {
+                name: s("   "),
+                files: vec![s(""), s("   ")],
+                registry: vec![s(" ")],
+                install_dir: vec![s("\t")],
+                wine_prefix: vec![s(" ")],
+                ..Default::default()
+            },
+            CustomGame {
+                name: s("Kept Game"),
+                files: vec![s("  "), s("/save.dat")],
+                registry: vec![s(""), s("HKEY_CURRENT_USER/Software/Kept")],
+                install_dir: vec![s(" "), s("KeptDir")],
+                wine_prefix: vec![s(""), s("/pfx")],
+                ..Default::default()
+            },
+        ];
+
+        let migrated = ResourceFile::migrate(config);
+
+        assert_eq!(vec![Root::new("/games/steam", Store::Steam)], migrated.roots);
+        assert_eq!(
+            vec![SecondaryManifestConfig::Remote {
+                url: s("https://example.com/extra.yaml"),
+                enable: true,
+                integration: Integration::Extend,
+            }],
+            migrated.manifest.secondary,
+        );
+        assert_eq!(
+            vec![RedirectConfig {
+                kind: RedirectKind::Bidirectional,
+                source: StrictPath::new("/src"),
+                target: StrictPath::new("/dst"),
+            }],
+            migrated.redirects,
+        );
+        assert_eq!(
+            vec![StrictPath::new("/ignored/dir")],
+            migrated.backup.filter.ignored_paths,
+        );
+        assert!(
+            migrated
+                .backup
+                .filter
+                .is_path_ignored(&StrictPath::new("/ignored/dir/a.sav"))
+        );
+        assert_eq!(
+            vec![RegistryItem::from("HKEY_CURRENT_USER/Software/Ignored")],
+            migrated.backup.filter.ignored_registry,
+        );
+        assert_eq!(
+            vec![CustomGame {
+                name: s("Kept Game"),
+                files: vec![s("/save.dat")],
+                registry: vec![s("HKEY_CURRENT_USER/Software/Kept")],
+                install_dir: vec![s("KeptDir")],
+                wine_prefix: vec![s("/pfx")],
+                ..Default::default()
+            }],
+            migrated.custom_games,
+        );
+    }
+
+    #[test]
+    fn display_name_follows_chains_ignores_inactive_and_breaks_cycles() {
+        let config = Config {
+            custom_games: vec![
+                CustomGame {
+                    name: s("Alias 1"),
+                    alias: Some(s("Official")),
+                    prefer_alias: true,
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s("Alias 2"),
+                    alias: Some(s("Alias 1")),
+                    prefer_alias: true,
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s("Disabled Alias"),
+                    alias: Some(s("Disabled Target")),
+                    prefer_alias: true,
+                    ignore: true,
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s("Unpreferred Alias"),
+                    alias: Some(s("Unpreferred Target")),
+                    prefer_alias: false,
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s(""),
+                    alias: Some(s("Empty Name Target")),
+                    prefer_alias: true,
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s("Empty Alias Target"),
+                    alias: Some(s("")),
+                    prefer_alias: true,
+                    ..Default::default()
+                },
+                // 2-cycle: 10 hops from "CycleA" lands back on "CycleA".
+                CustomGame {
+                    name: s("CycleB"),
+                    alias: Some(s("CycleA")),
+                    prefer_alias: true,
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s("CycleA"),
+                    alias: Some(s("CycleB")),
+                    prefer_alias: true,
+                    ..Default::default()
+                },
+                // 3-cycle: 10 hops from "TriA" (10 % 3 == 1) lands on "TriB".
+                CustomGame {
+                    name: s("TriB"),
+                    alias: Some(s("TriA")),
+                    prefer_alias: true,
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s("TriC"),
+                    alias: Some(s("TriB")),
+                    prefer_alias: true,
+                    ..Default::default()
+                },
+                CustomGame {
+                    name: s("TriA"),
+                    alias: Some(s("TriC")),
+                    prefer_alias: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!("Unmapped", config.display_name("Unmapped"));
+        assert_eq!("Alias 2", config.display_name("Official"));
+        assert_eq!("Disabled Target", config.display_name("Disabled Target"));
+        assert_eq!("Unpreferred Target", config.display_name("Unpreferred Target"));
+        assert_eq!("Empty Name Target", config.display_name("Empty Name Target"));
+        assert_eq!("", config.display_name(""));
+        assert_eq!("CycleA", config.display_name("CycleA"));
+        assert_eq!("TriB", config.display_name("TriA"));
+    }
+
+    #[test]
+    fn merge_root_populates_missing_lutris_database_only() {
+        use crate::testing::absolute_path;
+
+        let steam = Root::new(absolute_path("/games/steam"), Store::Steam);
+        let lutris_no_db = Root::Lutris(root::Lutris {
+            path: absolute_path("/games/lutris"),
+            database: None,
+        });
+        let db1 = absolute_path("/games/lutris/pga.db");
+        let db2 = absolute_path("/other/pga.db");
+
+        let mut config = Config {
+            roots: vec![steam.clone(), lutris_no_db.clone()],
+            ..Default::default()
+        };
+
+        // Non-Lutris root never merges.
+        assert_eq!(None, config.merge_root(&steam));
+        // Lutris candidate with no database does not merge.
+        assert_eq!(None, config.merge_root(&lutris_no_db));
+        // Lutris candidate with a different path does not merge.
+        assert_eq!(
+            None,
+            config.merge_root(&Root::Lutris(root::Lutris {
+                path: absolute_path("/games/other-lutris"),
+                database: Some(db1.clone()),
+            })),
+        );
+
+        // Matching Lutris root with missing database merges and returns its index.
+        let candidate = Root::Lutris(root::Lutris {
+            path: absolute_path("/games/lutris/"),
+            database: Some(db1.clone()),
+        });
+        assert_eq!(Some(1), config.merge_root(&candidate));
+        assert_eq!(Some(&db1), config.roots[1].lutris_database());
+
+        // Once a database is set, a subsequent candidate does not overwrite it.
+        assert_eq!(
+            None,
+            config.merge_root(&Root::Lutris(root::Lutris {
+                path: absolute_path("/games/lutris"),
+                database: Some(db2),
+            })),
+        );
+        assert_eq!(Some(&db1), config.roots[1].lutris_database());
+    }
+
+    #[test]
+    fn any_saves_ignored_checks_paths_and_registry_per_scan_kind() {
+        let mut config = Config::default();
+        assert!(!config.any_saves_ignored("game", ScanKind::Backup));
+        assert!(!config.any_saves_ignored("game", ScanKind::Restore));
+
+        // Enabled-only path entry does not count as ignored.
+        config.backup.toggled_paths = ToggledPaths::new(btree_map! {
+            s("game"): btree_map! { StrictPath::new("/a"): true },
+        });
+        assert!(!config.any_saves_ignored("game", ScanKind::Backup));
+
+        // Disabled backup path triggers Backup only.
+        config.backup.toggled_paths = ToggledPaths::new(btree_map! {
+            s("game"): btree_map! { StrictPath::new("/a"): false },
+        });
+        assert!(config.any_saves_ignored("game", ScanKind::Backup));
+        assert!(!config.any_saves_ignored("game", ScanKind::Restore));
+
+        // Disabled backup registry value triggers Backup even when toggled_paths is empty.
+        config.backup.toggled_paths = ToggledPaths::default();
+        config.backup.toggled_registry = ToggledRegistry::new(btree_map! {
+            s("game"): btree_map! {
+                RegistryItem::from("HKEY_CURRENT_USER/Key"): ToggledRegistryEntry::Complex {
+                    key: Some(true),
+                    values: btree_map! { s("v"): false },
+                },
+            },
+        });
+        assert!(config.any_saves_ignored("game", ScanKind::Backup));
+        assert!(!config.any_saves_ignored("game", ScanKind::Restore));
+
+        // Restore toggled path & registry trigger Restore only.
+        config.backup.toggled_registry = ToggledRegistry::default();
+        config.restore.toggled_paths = ToggledPaths::new(btree_map! {
+            s("game"): btree_map! { StrictPath::new("/b"): false },
+        });
+        assert!(!config.any_saves_ignored("game", ScanKind::Backup));
+        assert!(config.any_saves_ignored("game", ScanKind::Restore));
+
+        config.restore.toggled_paths = ToggledPaths::default();
+        config.restore.toggled_registry = ToggledRegistry::new(btree_map! {
+            s("game"): btree_map! {
+                RegistryItem::from("HKEY_CURRENT_USER/Key"): ToggledRegistryEntry::Key(false),
+            },
+        });
+        assert!(!config.any_saves_ignored("game", ScanKind::Backup));
+        assert!(config.any_saves_ignored("game", ScanKind::Restore));
+    }
+
+    #[test]
+    fn should_show_game_respects_all_visibility_flags() {
+        let mut config = Config::default();
+        config.disable_game_for_backup("disabled-backup");
+        config.disable_game_for_restore("disabled-restore");
+
+        // Defaults show everything.
+        assert!(config.should_show_game("disabled-backup", ScanKind::Backup, false, false));
+
+        // show_deselected_games = false filters per ScanKind.
+        config.scan.show_deselected_games = false;
+        assert!(!config.should_show_game("disabled-backup", ScanKind::Backup, true, true));
+        assert!(config.should_show_game("disabled-backup", ScanKind::Restore, true, true));
+        assert!(!config.should_show_game("disabled-restore", ScanKind::Restore, true, true));
+        assert!(config.should_show_game("enabled", ScanKind::Backup, true, true));
+
+        // show_unchanged_games = false hides scanned+unchanged, but keeps unscanned.
+        config.scan.show_deselected_games = true;
+        config.scan.show_unchanged_games = false;
+        assert!(!config.should_show_game("enabled", ScanKind::Backup, false, true));
+        assert!(config.should_show_game("enabled", ScanKind::Backup, true, true));
+        assert!(config.should_show_game("enabled", ScanKind::Backup, false, false));
+
+        // show_unscanned_games = false hides unscanned games.
+        config.scan.show_unchanged_games = true;
+        config.scan.show_unscanned_games = false;
+        assert!(!config.should_show_game("enabled", ScanKind::Backup, false, false));
+        assert!(config.should_show_game("enabled", ScanKind::Backup, false, true));
+    }
+
+    #[test]
+    fn expanded_roots_preserves_game_specific_and_globs_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = StrictPath::from(tmp.path()).interpreted().unwrap().rendered();
+        let dir1 = base.joined("dir1");
+        let dir2 = base.joined("dir2");
+        dir1.create_dirs().unwrap();
+        dir2.create_dirs().unwrap();
+
+        let glob_root = Root::new(format!("{}/dir*", base.render()), Store::Other);
+        let game_specific = Root::new(format!("{}/<game>/saves", base.render()), Store::Other);
+
+        let config = Config {
+            roots: vec![glob_root, game_specific.clone()],
+            ..Default::default()
+        };
+
+        let expanded = config.expanded_roots();
+        assert_eq!(3, expanded.len());
+        assert!(
+            expanded
+                .iter()
+                .any(|r| r.store() == Store::Other && r.path().equivalent(&dir1))
+        );
+        assert!(
+            expanded
+                .iter()
+                .any(|r| r.store() == Store::Other && r.path().equivalent(&dir2))
+        );
+        assert!(expanded.contains(&game_specific));
+    }
+
+    #[test]
+    fn cloud_filter_and_backup_filter_exclude_rules() {
+        let all_cloud = CloudMetadata {
+            epic: true,
+            gog: true,
+            origin: true,
+            steam: true,
+            uplay: true,
+        };
+
+        // When `exclude` is false, nothing is excluded even if all store flags are true.
+        let inactive = CloudFilter {
+            exclude: false,
+            epic: true,
+            gog: true,
+            origin: true,
+            steam: true,
+            uplay: true,
+        };
+        assert!(!inactive.excludes(&all_cloud));
+
+        // Individual store flags match only their own store.
+        let cases = [
+            (
+                CloudFilter {
+                    exclude: true,
+                    epic: true,
+                    ..Default::default()
+                },
+                CloudMetadata {
+                    epic: true,
+                    ..Default::default()
+                },
+                CloudMetadata {
+                    steam: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                CloudFilter {
+                    exclude: true,
+                    gog: true,
+                    ..Default::default()
+                },
+                CloudMetadata {
+                    gog: true,
+                    ..Default::default()
+                },
+                CloudMetadata {
+                    epic: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                CloudFilter {
+                    exclude: true,
+                    origin: true,
+                    ..Default::default()
+                },
+                CloudMetadata {
+                    origin: true,
+                    ..Default::default()
+                },
+                CloudMetadata {
+                    gog: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                CloudFilter {
+                    exclude: true,
+                    steam: true,
+                    ..Default::default()
+                },
+                CloudMetadata {
+                    steam: true,
+                    ..Default::default()
+                },
+                CloudMetadata {
+                    uplay: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                CloudFilter {
+                    exclude: true,
+                    uplay: true,
+                    ..Default::default()
+                },
+                CloudMetadata {
+                    uplay: true,
+                    ..Default::default()
+                },
+                CloudMetadata {
+                    origin: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (filter, matching, non_matching) in cases {
+            assert!(filter.excludes(&matching));
+            assert!(!filter.excludes(&non_matching));
+            assert!(!filter.excludes(&CloudMetadata::default()));
+        }
+
+        // BackupFilter::excludes honors `explicit` and `has_backup` overrides.
+        let backup_filter = BackupFilter {
+            cloud: CloudFilter {
+                exclude: true,
+                steam: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let steam_cloud = CloudMetadata {
+            steam: true,
+            ..Default::default()
+        };
+        assert!(backup_filter.excludes(false, false, &steam_cloud));
+        assert!(!backup_filter.excludes(true, false, &steam_cloud));
+        assert!(!backup_filter.excludes(false, true, &steam_cloud));
+        assert!(!backup_filter.excludes(false, false, &CloudMetadata::default()));
+    }
+
+    #[test]
+    fn backup_filter_globs_expand_folders_and_tolerate_invalid_patterns() {
+        let mut filter = BackupFilter::default();
+        assert!(!filter.is_path_ignored(&StrictPath::new("/games/save.dat")));
+
+        filter.ignored_paths = vec![StrictPath::new("/bad/[unclosed"), StrictPath::new("/games/cache")];
+        filter.build_globs();
+
+        // Exact folder, direct child, nested child, and case-insensitive variants match.
+        assert!(filter.is_path_ignored(&StrictPath::new("/games/cache")));
+        assert!(filter.is_path_ignored(&StrictPath::new("/games/cache/file.tmp")));
+        assert!(filter.is_path_ignored(&StrictPath::new("/GAMES/CACHE/sub/deep.tmp")));
+        // Sibling with shared string prefix does not match.
+        assert!(!filter.is_path_ignored(&StrictPath::new("/games/cache2/file.tmp")));
+        assert!(!filter.is_path_ignored(&StrictPath::new("/games/other/file.tmp")));
+
+        // Emptying ignored_paths and rebuilding clears compiled globs.
+        filter.ignored_paths.clear();
+        filter.build_globs();
+        assert!(!filter.is_path_ignored(&StrictPath::new("/games/cache/file.tmp")));
+    }
+
+    #[test]
+    fn backup_filter_is_registry_ignored_matches_exact_and_prefix() {
+        let mut filter = BackupFilter::default();
+        assert!(!filter.is_registry_ignored(&RegistryItem::from("HKEY_CURRENT_USER/Software/Vendor")));
+
+        filter.ignored_registry = vec![RegistryItem::from("HKEY_CURRENT_USER/Software/Vendor")];
+
+        assert!(filter.is_registry_ignored(&RegistryItem::from("HKEY_CURRENT_USER/Software/Vendor")));
+        assert!(filter.is_registry_ignored(&RegistryItem::from(r"HKEY_CURRENT_USER\Software\Vendor")));
+        assert!(filter.is_registry_ignored(&RegistryItem::from("HKEY_CURRENT_USER/Software/Vendor/Game/Sub")));
+        assert!(!filter.is_registry_ignored(&RegistryItem::from("HKEY_CURRENT_USER/Software/Vendor2")));
+        assert!(!filter.is_registry_ignored(&RegistryItem::from("HKEY_CURRENT_USER/Software")));
+    }
+
+    #[test]
+    fn backup_formats_and_compression_level_clamping() {
+        let mut formats = BackupFormats::default();
+        assert_eq!(BackupFormat::Simple, formats.chosen);
+        assert_eq!(None, formats.level());
+        assert_eq!(None, formats.range());
+        formats.set_level(3);
+        assert_eq!(None, formats.level());
+
+        formats.chosen = BackupFormat::Zip;
+        formats.zip.compression = ZipCompression::None;
+        assert_eq!(None, formats.level());
+        assert_eq!(None, formats.range());
+        formats.set_level(3);
+        assert_eq!(None, formats.level());
+
+        formats.zip.compression = ZipCompression::Deflate;
+        assert_eq!(Some(6), formats.level());
+        assert_eq!(Some(1..=9), formats.range());
+        formats.set_level(3);
+        assert_eq!(Some(3), formats.level());
+
+        formats.zip.compression = ZipCompression::Bzip2;
+        assert_eq!(Some(6), formats.level());
+        assert_eq!(Some(1..=9), formats.range());
+        formats.set_level(9);
+        assert_eq!(Some(9), formats.level());
+
+        formats.zip.compression = ZipCompression::Zstd;
+        assert_eq!(Some(10), formats.level());
+        assert_eq!(Some(-7..=22), formats.range());
+        formats.set_level(-5);
+        assert_eq!(Some(-5), formats.level());
+
+        // Compression::set_level clamps to each method's valid range.
+        let mut compression = Compression::default();
+        compression.set_level(&ZipCompression::None, 99);
+
+        compression.set_level(&ZipCompression::Deflate, 0);
+        assert_eq!(1, compression.deflate.level);
+        compression.set_level(&ZipCompression::Deflate, 50);
+        assert_eq!(9, compression.deflate.level);
+        compression.set_level(&ZipCompression::Deflate, 5);
+        assert_eq!(5, compression.deflate.level);
+
+        compression.set_level(&ZipCompression::Bzip2, -3);
+        assert_eq!(1, compression.bzip2.level);
+        compression.set_level(&ZipCompression::Bzip2, 99);
+        assert_eq!(9, compression.bzip2.level);
+        compression.set_level(&ZipCompression::Bzip2, 4);
+        assert_eq!(4, compression.bzip2.level);
+
+        compression.set_level(&ZipCompression::Zstd, -100);
+        assert_eq!(-7, compression.zstd.level);
+        compression.set_level(&ZipCompression::Zstd, 100);
+        assert_eq!(22, compression.zstd.level);
+        compression.set_level(&ZipCompression::Zstd, 0);
+        assert_eq!(0, compression.zstd.level);
+    }
+
+    #[test]
+    fn backup_format_and_zip_compression_from_str() {
+        use std::str::FromStr;
+
+        assert_eq!(Ok(BackupFormat::Simple), BackupFormat::from_str("simple"));
+        assert_eq!(Ok(BackupFormat::Zip), BackupFormat::from_str("zip"));
+        assert!(BackupFormat::from_str("tar").is_err());
+
+        assert_eq!(Ok(ZipCompression::None), ZipCompression::from_str("none"));
+        assert_eq!(Ok(ZipCompression::Deflate), ZipCompression::from_str("deflate"));
+        assert_eq!(Ok(ZipCompression::Bzip2), ZipCompression::from_str("bzip2"));
+        assert_eq!(Ok(ZipCompression::Zstd), ZipCompression::from_str("zstd"));
+        assert!(ZipCompression::from_str("lz4").is_err());
+    }
+
+    #[test]
+    fn automatic_backup_clamps_poll_interval_and_converts_durations() {
+        let mut auto = AutomaticBackup::default();
+        assert_eq!(
+            std::time::Duration::from_secs(AutomaticBackup::DEFAULT_POLL_INTERVAL),
+            auto.poll_interval_duration(),
+        );
+        assert_eq!(
+            std::time::Duration::from_secs(AutomaticBackup::DEFAULT_EXIT_DELAY),
+            auto.exit_delay_duration(),
+        );
+
+        auto.set_poll_interval(0);
+        assert_eq!(AutomaticBackup::MIN_POLL_INTERVAL, auto.poll_interval);
+        assert_eq!(std::time::Duration::from_secs(1), auto.poll_interval_duration());
+
+        auto.set_poll_interval(15);
+        assert_eq!(15, auto.poll_interval);
+        assert_eq!(std::time::Duration::from_secs(15), auto.poll_interval_duration());
+
+        // Direct 0 value (e.g. from config file) is still clamped by `poll_interval_duration()`.
+        auto.poll_interval = 0;
+        assert_eq!(std::time::Duration::from_secs(1), auto.poll_interval_duration());
+
+        auto.exit_delay = 0;
+        assert_eq!(std::time::Duration::ZERO, auto.exit_delay_duration());
+    }
+
+    #[test]
+    fn manifest_config_secondary_manifest_urls_respects_enable_and_force() {
+        let config = ManifestConfig {
+            url: None,
+            enable: true,
+            secondary: vec![
+                SecondaryManifestConfig::Local {
+                    path: StrictPath::new("/local/enabled.yaml"),
+                    enable: true,
+                    integration: Integration::Extend,
+                },
+                SecondaryManifestConfig::Local {
+                    path: StrictPath::new("/local/disabled.yaml"),
+                    enable: false,
+                    integration: Integration::Extend,
+                },
+                SecondaryManifestConfig::Remote {
+                    url: s("https://example.com/enabled.yaml"),
+                    enable: true,
+                    integration: Integration::Extend,
+                },
+                SecondaryManifestConfig::Remote {
+                    url: s("https://example.com/disabled.yaml"),
+                    enable: false,
+                    integration: Integration::Override,
+                },
+            ],
+        };
+
+        assert_eq!(
+            vec!["https://example.com/enabled.yaml"],
+            config.secondary_manifest_urls(false),
+        );
+        assert_eq!(
+            vec!["https://example.com/enabled.yaml", "https://example.com/disabled.yaml",],
+            config.secondary_manifest_urls(true),
+        );
+    }
+
+    #[test]
+    fn event_invalidates_watch_categorizes_events() {
+        let invalidating = [
+            Event::GameListEntryEnabled {
+                name: s("game"),
+                enabled: false,
+                scan_kind: ScanKind::Backup,
+            },
+            Event::Root(EditAction::Add),
+            Event::RootStore(0, Store::Steam),
+            Event::RootLutrisDatabase(0, s("/pga.db")),
+            Event::SecondaryManifest(EditAction::Add),
+            Event::SecondaryManifestKind(0, SecondaryManifestConfigKind::Local),
+            Event::SecondaryManifestIntegration(0, Integration::Override),
+            Event::SecondaryManifestEnabled {
+                index: 0,
+                enabled: false,
+            },
+            Event::PrimaryManifestEnabled { enabled: false },
+            Event::CustomGame(EditAction::Add),
+            Event::CustomGameKind(0, CustomGameKind::Alias),
+            Event::CustomGameIntegration(0, Integration::Extend),
+            Event::CustomGameAlias(0, s("other")),
+            Event::CustomGameInstallDir(0, EditAction::Add),
+            Event::CustomGameWinePrefix(0, EditAction::Add),
+            Event::CustomGameExecutable(0, EditAction::Add),
+            Event::CustomGameEnabled {
+                index: 0,
+                enabled: false,
+            },
+        ];
+        for event in &invalidating {
+            assert!(event.invalidates_watch(), "expected invalidation for {event:?}");
+        }
+
+        let non_invalidating = [
+            Event::GameListEntryEnabled {
+                name: s("game"),
+                enabled: false,
+                scan_kind: ScanKind::Restore,
+            },
+            Event::Theme(Theme::Dark),
+            Event::Language(Language::Spanish),
+            Event::BackupTarget(s("/backup")),
+            Event::CustomGaleAliasDisplay(0, true),
+            Event::CustomGameFile(0, EditAction::Add),
+            Event::CustomGameRegistry(0, EditAction::Add),
+            Event::CloudFilter(CloudFilter::default()),
+            Event::AutomaticBackupEnabled(true),
+            Event::AutomaticBackupPollInterval(5),
+            Event::AutomaticBackupExitDelay(2),
+            Event::SortCustomGames,
+            Event::ToggleCloudSynchronize,
+        ];
+        for event in &non_invalidating {
+            assert!(!event.invalidates_watch(), "unexpected invalidation for {event:?}");
+        }
+    }
 }

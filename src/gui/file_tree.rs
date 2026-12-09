@@ -605,3 +605,468 @@ impl FileTree {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use velcro::{btree_map, hash_map};
+
+    use super::*;
+    use crate::{
+        scan::{ScannedRegistry, ScannedRegistryValue},
+        testing::absolute_path,
+    };
+
+    fn make_file(size: u64, change: ScanChange, ignored: bool) -> ScannedFile {
+        ScannedFile {
+            size,
+            hash: "h1".to_string(),
+            ignored,
+            change,
+            ..Default::default()
+        }
+    }
+
+    fn root_file_key() -> TreeNodeKey {
+        TreeNodeKey::File(if cfg!(target_os = "windows") { "X:" } else { "" }.to_string())
+    }
+
+    #[test]
+    fn check_ignored_distinguishes_backup_restore_and_node_paths() {
+        let mut config = Config::default();
+        let file_a = absolute_path("/games/a.sav");
+        let file_b = absolute_path("/games/b.sav");
+        let reg_a = RegistryItem::new("HKEY_CURRENT_USER/Software/GameA".to_string());
+        let reg_b = RegistryItem::new("HKEY_CURRENT_USER/Software/GameB".to_string());
+
+        config.backup.toggled_paths.toggle("Game", &file_a);
+        config.restore.toggled_paths.toggle("Game", &file_b);
+        config.backup.toggled_registry.toggle("Game", &reg_a, None);
+        config.restore.toggled_registry.toggle("Game", &reg_b, Some("val1"));
+
+        assert!(check_ignored(
+            "Game",
+            &FileTreeNodePath::File(file_a.clone()),
+            &config,
+            ScanKind::Backup
+        ));
+        assert!(!check_ignored(
+            "Game",
+            &FileTreeNodePath::File(file_a),
+            &config,
+            ScanKind::Restore
+        ));
+        assert!(!check_ignored(
+            "Game",
+            &FileTreeNodePath::File(file_b.clone()),
+            &config,
+            ScanKind::Backup
+        ));
+        assert!(check_ignored(
+            "Game",
+            &FileTreeNodePath::File(file_b),
+            &config,
+            ScanKind::Restore
+        ));
+
+        assert!(check_ignored(
+            "Game",
+            &FileTreeNodePath::RegistryKey(reg_a.clone()),
+            &config,
+            ScanKind::Backup
+        ));
+        assert!(!check_ignored(
+            "Game",
+            &FileTreeNodePath::RegistryKey(reg_a.clone()),
+            &config,
+            ScanKind::Restore
+        ));
+        assert!(check_ignored(
+            "Game",
+            &FileTreeNodePath::RegistryValue(reg_a.clone(), "any".to_string()),
+            &config,
+            ScanKind::Backup
+        ));
+        assert!(!check_ignored(
+            "Game",
+            &FileTreeNodePath::RegistryValue(reg_a, "any".to_string()),
+            &config,
+            ScanKind::Restore
+        ));
+
+        assert!(!check_ignored(
+            "Game",
+            &FileTreeNodePath::RegistryKey(reg_b.clone()),
+            &config,
+            ScanKind::Restore
+        ));
+        assert!(check_ignored(
+            "Game",
+            &FileTreeNodePath::RegistryValue(reg_b.clone(), "val1".to_string()),
+            &config,
+            ScanKind::Restore
+        ));
+        assert!(!check_ignored(
+            "Game",
+            &FileTreeNodePath::RegistryValue(reg_b.clone(), "val1".to_string()),
+            &config,
+            ScanKind::Backup
+        ));
+        assert!(!check_ignored(
+            "Game",
+            &FileTreeNodePath::RegistryValue(reg_b, "val2".to_string()),
+            &config,
+            ScanKind::Restore
+        ));
+    }
+
+    #[test]
+    fn initialize_nodes_builds_unix_root_and_propagates_file_metadata() {
+        let save_path = StrictPath::new("/home/user/save.dat");
+        let other_path = StrictPath::new("/home/user/other.dat");
+        let save_file = make_file(42, ScanChange::Different, false);
+        let other_file = make_file(10, ScanChange::New, false);
+
+        let scan_info = ScanInfo {
+            game_name: "Game 1".to_string(),
+            found_files: hash_map! {
+                save_path.clone(): save_file.clone(),
+                other_path.clone(): other_file.clone(),
+            },
+            ..Default::default()
+        };
+        let other_game = ScanInfo {
+            game_name: "Game 2".to_string(),
+            found_files: hash_map! {
+                save_path.clone(): make_file(42, ScanChange::Same, false),
+            },
+            ..Default::default()
+        };
+
+        let mut detector = DuplicateDetector::default();
+        detector.add_game(&scan_info, true);
+        detector.add_game(&other_game, true);
+
+        let backup_info = BackupInfo {
+            failed_files: hash_map! {
+                other_path.clone(): BackupError::Raw("permission denied".to_string()),
+            },
+            ..Default::default()
+        };
+
+        let tree = FileTree::new(
+            scan_info,
+            Some(&backup_info),
+            &detector,
+            &Config::default(),
+            ScanKind::Backup,
+        );
+
+        let root = &tree.nodes[&TreeNodeKey::File("".to_string())];
+        assert_eq!(root.path, FileTreeNodePath::File(StrictPath::new("/")));
+        assert_eq!(root.keys, vec![TreeNodeKey::File("".to_string())]);
+        assert_eq!(root.node_type, FileTreeNodeType::File);
+
+        let home = &root.nodes[&TreeNodeKey::File("home".to_string())];
+        assert_eq!(home.path, FileTreeNodePath::File(StrictPath::new("/home")));
+
+        let user = &home.nodes[&TreeNodeKey::File("user".to_string())];
+        assert_eq!(user.path, FileTreeNodePath::File(StrictPath::new("/home/user")));
+
+        let save_node = &user.nodes[&TreeNodeKey::File("save.dat".to_string())];
+        assert_eq!(
+            save_node.path,
+            FileTreeNodePath::File(StrictPath::new("/home/user/save.dat"))
+        );
+        assert_eq!(save_node.error, None);
+        assert_eq!(save_node.duplicated, Duplication::Duplicate);
+        assert_eq!(save_node.change, ScanChange::Different);
+        assert_eq!(save_node.scanned_file, Some((save_path, save_file)));
+
+        let other_node = &user.nodes[&TreeNodeKey::File("other.dat".to_string())];
+        assert_eq!(
+            other_node.path,
+            FileTreeNodePath::File(StrictPath::new("/home/user/other.dat"))
+        );
+        assert_eq!(other_node.error, Some("permission denied".to_string()));
+        assert_eq!(other_node.duplicated, Duplication::Unique);
+        assert_eq!(other_node.change, ScanChange::New);
+        assert_eq!(other_node.scanned_file, Some((other_path, other_file)));
+    }
+
+    #[test]
+    fn initialize_nodes_builds_windows_drive_and_registry_tree_with_propagation() {
+        let win_file = StrictPath::new("C:/Games/save.dat");
+        let reg_key = RegistryItem::new("HKEY_CURRENT_USER/Software/MyGame".to_string());
+
+        let scan_info = ScanInfo {
+            game_name: "Game 1".to_string(),
+            found_files: hash_map! {
+                win_file.clone(): make_file(100, ScanChange::New, false),
+            },
+            found_registry_keys: hash_map! {
+                reg_key.clone(): ScannedRegistry {
+                    ignored: false,
+                    change: ScanChange::Different,
+                    values: btree_map! {
+                        "v1".to_string(): ScannedRegistryValue {
+                            ignored: false,
+                            change: ScanChange::New,
+                        },
+                        "v2".to_string(): ScannedRegistryValue {
+                            ignored: false,
+                            change: ScanChange::Same,
+                        },
+                    },
+                },
+            },
+            ..Default::default()
+        };
+        let other_game = ScanInfo {
+            game_name: "Game 2".to_string(),
+            found_registry_keys: hash_map! {
+                reg_key.clone(): ScannedRegistry {
+                    ignored: false,
+                    change: ScanChange::Same,
+                    values: btree_map! {
+                        "v1".to_string(): ScannedRegistryValue {
+                            ignored: false,
+                            change: ScanChange::Same,
+                        },
+                    },
+                },
+            },
+            ..Default::default()
+        };
+
+        let mut detector = DuplicateDetector::default();
+        detector.add_game(&scan_info, true);
+        detector.add_game(&other_game, true);
+
+        let backup_info = BackupInfo {
+            failed_registry: hash_map! {
+                reg_key.clone(): BackupError::Raw("access denied".to_string()),
+            },
+            ..Default::default()
+        };
+
+        let tree = FileTree::new(
+            scan_info,
+            Some(&backup_info),
+            &detector,
+            &Config::default(),
+            ScanKind::Backup,
+        );
+
+        let drive = &tree.nodes[&TreeNodeKey::File("C:".to_string())];
+        assert_eq!(drive.path, FileTreeNodePath::File(StrictPath::new("C:")));
+        let games = &drive.nodes[&TreeNodeKey::File("Games".to_string())];
+        assert_eq!(games.path, FileTreeNodePath::File(StrictPath::new("C:/Games")));
+        let leaf = &games.nodes[&TreeNodeKey::File("save.dat".to_string())];
+        assert_eq!(leaf.path, FileTreeNodePath::File(StrictPath::new("C:/Games/save.dat")));
+
+        let hive = &tree.nodes[&TreeNodeKey::RegistryKey("HKEY_CURRENT_USER".to_string())];
+        let software = &hive.nodes[&TreeNodeKey::RegistryKey("Software".to_string())];
+        let my_game = &software.nodes[&TreeNodeKey::RegistryKey("MyGame".to_string())];
+        assert_eq!(my_game.path, FileTreeNodePath::RegistryKey(reg_key.clone()));
+        assert_eq!(my_game.node_type, FileTreeNodeType::RegistryKey);
+        assert_eq!(my_game.error, Some("access denied".to_string()));
+        assert_eq!(my_game.duplicated, Duplication::Duplicate);
+        assert_eq!(my_game.change, ScanChange::Different);
+
+        let v1 = &my_game.nodes[&TreeNodeKey::RegistryValue("v1".to_string())];
+        assert_eq!(
+            v1.path,
+            FileTreeNodePath::RegistryValue(reg_key.clone(), "v1".to_string())
+        );
+        assert_eq!(v1.node_type, FileTreeNodeType::RegistryValue("v1".to_string()));
+        assert_eq!(v1.error, None);
+        assert_eq!(v1.duplicated, Duplication::Duplicate);
+        assert_eq!(v1.change, ScanChange::New);
+
+        let v2 = &my_game.nodes[&TreeNodeKey::RegistryValue("v2".to_string())];
+        assert_eq!(v2.path, FileTreeNodePath::RegistryValue(reg_key, "v2".to_string()));
+        assert_eq!(v2.node_type, FileTreeNodeType::RegistryValue("v2".to_string()));
+        assert_eq!(v2.error, None);
+        assert_eq!(v2.duplicated, Duplication::Unique);
+        assert_eq!(v2.change, ScanChange::Same);
+    }
+
+    #[test]
+    fn calculate_directory_size_handles_ignored_nested_and_zero() {
+        let scan_info = ScanInfo {
+            game_name: "Game".to_string(),
+            found_files: hash_map! {
+                StrictPath::new("/root/a.dat"): make_file(100, ScanChange::New, false),
+                StrictPath::new("/root/sub/b.dat"): make_file(250, ScanChange::New, true),
+                StrictPath::new("/root/sub/c.dat"): make_file(50, ScanChange::New, false),
+                StrictPath::new("/only_ignored/d.dat"): make_file(75, ScanChange::New, true),
+                StrictPath::new("/zero/e.dat"): make_file(0, ScanChange::New, false),
+            },
+            found_registry_keys: hash_map! {
+                RegistryItem::new("HKEY_CURRENT_USER/Software/G".to_string()): ScannedRegistry {
+                    ignored: false,
+                    change: ScanChange::New,
+                    values: btree_map! {
+                        "v".to_string(): ScannedRegistryValue {
+                            ignored: false,
+                            change: ScanChange::New,
+                        },
+                    },
+                },
+            },
+            ..Default::default()
+        };
+
+        let tree = FileTree::new(
+            scan_info,
+            None,
+            &DuplicateDetector::default(),
+            &Config::default(),
+            ScanKind::Backup,
+        );
+
+        let fs_root = &tree.nodes[&TreeNodeKey::File("".to_string())];
+        let root_dir = &fs_root.nodes[&TreeNodeKey::File("root".to_string())];
+        assert_eq!(root_dir.calculate_directory_size(true), Some(400));
+        assert_eq!(root_dir.calculate_directory_size(false), Some(150));
+
+        let sub_dir = &root_dir.nodes[&TreeNodeKey::File("sub".to_string())];
+        assert_eq!(sub_dir.calculate_directory_size(true), Some(300));
+        assert_eq!(sub_dir.calculate_directory_size(false), Some(50));
+
+        let only_ignored = &fs_root.nodes[&TreeNodeKey::File("only_ignored".to_string())];
+        assert_eq!(only_ignored.calculate_directory_size(true), Some(75));
+        assert_eq!(only_ignored.calculate_directory_size(false), None);
+
+        let zero_dir = &fs_root.nodes[&TreeNodeKey::File("zero".to_string())];
+        assert_eq!(zero_dir.calculate_directory_size(true), None);
+        assert_eq!(zero_dir.calculate_directory_size(false), None);
+
+        let reg_root = &tree.nodes[&TreeNodeKey::RegistryKey("HKEY_CURRENT_USER".to_string())];
+        assert_eq!(reg_root.calculate_directory_size(true), None);
+        assert_eq!(reg_root.calculate_directory_size(false), None);
+    }
+
+    #[test]
+    fn expansion_rules_toggle_reset_and_clear() {
+        let mut config = Config::default();
+        let ignored_dir = absolute_path("/ignored_dir");
+        config.backup.toggled_paths.toggle("Game", &ignored_dir);
+
+        let mut found_files = HashMap::new();
+        for i in 0..29 {
+            found_files.insert(
+                absolute_path(&format!("/small/file_{i}.dat")),
+                make_file(1, ScanChange::New, false),
+            );
+        }
+        for i in 0..30 {
+            found_files.insert(
+                absolute_path(&format!("/large/file_{i}.dat")),
+                make_file(1, ScanChange::New, false),
+            );
+        }
+        found_files.insert(
+            absolute_path("/ignored_dir/file.dat"),
+            make_file(1, ScanChange::New, true),
+        );
+
+        let scan_info = ScanInfo {
+            game_name: "Game".to_string(),
+            found_files,
+            ..Default::default()
+        };
+
+        let mut tree = FileTree::new(
+            scan_info,
+            None,
+            &DuplicateDetector::default(),
+            &config,
+            ScanKind::Backup,
+        );
+
+        let root_key = root_file_key();
+        let small_keys = vec![root_key.clone(), TreeNodeKey::File("small".to_string())];
+        let large_keys = vec![root_key.clone(), TreeNodeKey::File("large".to_string())];
+        let ignored_keys = vec![root_key.clone(), TreeNodeKey::File("ignored_dir".to_string())];
+
+        // Empty key -> false; missing key -> true.
+        assert!(!tree.expansion.expanded(&[]));
+        assert!(tree.expansion.expanded(&[TreeNodeKey::File("missing".to_string())]));
+        assert!(
+            tree.expansion
+                .expanded(&[root_key.clone(), TreeNodeKey::File("missing".to_string())])
+        );
+
+        // !ignored && len < 30 -> true; len >= 30 -> false; ignored -> false.
+        assert!(tree.expansion.expanded(&small_keys));
+        assert!(!tree.expansion.expanded(&large_keys));
+        assert!(!tree.expansion.expanded(&ignored_keys));
+
+        // expand_or_collapse_keys toggles existing keys and ignores empty/missing keys.
+        tree.expand_or_collapse_keys(&small_keys);
+        assert!(!tree.expansion.expanded(&small_keys));
+        tree.expand_or_collapse_keys(&large_keys);
+        assert!(tree.expansion.expanded(&large_keys));
+        tree.expand_or_collapse_keys(&[]);
+        tree.expand_or_collapse_keys(&[TreeNodeKey::File("missing".to_string())]);
+        assert!(!tree.expansion.expanded(&small_keys));
+        assert!(tree.expansion.expanded(&large_keys));
+
+        // reset_nodes rebuilds nodes while preserving prior expansion state.
+        let replacement_scan = ScanInfo {
+            game_name: "Game".to_string(),
+            found_files: hash_map! {
+                absolute_path("/small/only.dat"): make_file(5, ScanChange::Same, false),
+            },
+            ..Default::default()
+        };
+        tree.reset_nodes(
+            replacement_scan,
+            None,
+            &DuplicateDetector::default(),
+            &config,
+            ScanKind::Backup,
+        );
+        assert!(!tree.nodes.is_empty());
+        assert!(!tree.expansion.expanded(&small_keys));
+        assert!(tree.expansion.expanded(&large_keys));
+
+        // clear_nodes clears nodes without discarding expansion state.
+        tree.clear_nodes();
+        assert!(tree.nodes.is_empty());
+        assert!(!tree.expansion.expanded(&small_keys));
+        assert!(tree.expansion.expanded(&large_keys));
+    }
+
+    #[test]
+    fn anything_showable_for_leaves_and_branches() {
+        let leaf = FileTreeNode::new(
+            "Game",
+            vec![TreeNodeKey::File("a.sav".to_string())],
+            FileTreeNodePath::File(StrictPath::new("/a.sav")),
+            FileTreeNodeType::File,
+            &Config::default(),
+            ScanKind::Backup,
+        );
+        assert!(leaf.anything_showable());
+
+        let scan_info = ScanInfo {
+            game_name: "Game".to_string(),
+            found_files: hash_map! {
+                StrictPath::new("/dir/sub/a.sav"): make_file(1, ScanChange::New, false),
+            },
+            ..Default::default()
+        };
+        let tree = FileTree::new(
+            scan_info,
+            None,
+            &DuplicateDetector::default(),
+            &Config::default(),
+            ScanKind::Backup,
+        );
+        let root = &tree.nodes[&TreeNodeKey::File("".to_string())];
+        assert!(root.anything_showable());
+    }
+}

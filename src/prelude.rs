@@ -228,22 +228,22 @@ pub fn sha1(content: String) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-pub fn get_threads_from_env() -> Option<NonZeroUsize> {
-    if let Ok(raw) = std::env::var(ENV_THREADS) {
-        if let Ok(threads) = raw.parse::<NonZeroUsize>() {
-            log::debug!("Using threads '{}' from {} environment variable", raw, ENV_THREADS);
-            Some(threads)
-        } else {
-            log::warn!(
-                "Ignoring invalid threads '{}' from {} environment variable",
-                raw,
-                ENV_THREADS
-            );
-            None
-        }
+fn parse_threads(raw: &str) -> Option<NonZeroUsize> {
+    if let Ok(threads) = raw.parse::<NonZeroUsize>() {
+        log::debug!("Using threads '{}' from {} environment variable", raw, ENV_THREADS);
+        Some(threads)
     } else {
+        log::warn!(
+            "Ignoring invalid threads '{}' from {} environment variable",
+            raw,
+            ENV_THREADS
+        );
         None
     }
+}
+
+pub fn get_threads_from_env() -> Option<NonZeroUsize> {
+    std::env::var(ENV_THREADS).ok().and_then(|raw| parse_threads(&raw))
 }
 
 pub fn initialize_rayon(threads: NonZeroUsize) {
@@ -513,5 +513,143 @@ mod tests {
         root.joined(PORTABLE_FLAG_FILE_NAME).write_with_content("").unwrap();
 
         assert_eq!(portable_app_dir(&exe, true), None);
+    }
+
+    #[test]
+    fn macos_app_bundle_parent_handles_case_insensitivity_and_nameless_bundle() {
+        let (_tmp, root) = temp_root();
+        let mixed = root.joined("Ludusavi.APP/CONTENTS/MACOS");
+        assert_eq!(macos_app_bundle_parent(&mixed), Some(root.clone()));
+
+        let nameless = root.joined(".app/Contents/MacOS");
+        assert_eq!(macos_app_bundle_parent(&nameless), None);
+
+        let bare = StrictPath::new(".app/Contents/MacOS".to_string());
+        assert_eq!(macos_app_bundle_parent(&bare), None);
+    }
+
+    #[test]
+    fn command_error_formats_and_quotes_commands() {
+        let launched = CommandError::Launched {
+            program: "/path with spaces/tool".to_string(),
+            args: vec!["--flag".to_string(), "value with spaces".to_string()],
+            raw: "not found".to_string(),
+        };
+        assert_eq!(
+            "\"/path with spaces/tool\" --flag \"value with spaces\"",
+            launched.command(),
+        );
+
+        let terminated = CommandError::Terminated {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string(), "a b".to_string()],
+        };
+        assert_eq!("rclone sync \"a b\"", terminated.command());
+
+        let exited = CommandError::Exited {
+            program: "rclone".to_string(),
+            args: vec!["--verbose".to_string()],
+            code: 2,
+            stdout: None,
+            stderr: None,
+        };
+        assert_eq!("rclone --verbose", exited.command());
+    }
+
+    #[test]
+    fn run_command_handles_success_exit_error_launch_error_and_privacy_redaction() {
+        #[cfg(target_os = "windows")]
+        let (shell, flag) = ("cmd", "/C");
+        #[cfg(not(target_os = "windows"))]
+        let (shell, flag) = ("sh", "-c");
+
+        // Success with trimmed stdout.
+        let ok = run_command(shell, &[flag, "echo hello world"], &[0], Privacy::Public).unwrap();
+        assert_eq!(0, ok.code);
+        assert_eq!("hello world", ok.stdout);
+        assert_eq!("", ok.stderr);
+
+        // Non-zero exit with Privacy::Public preserves args and separates non-empty vs empty streams.
+        let err_public = run_command(shell, &[flag, "echo oops 1>&2 && exit 7"], &[0], Privacy::Public)
+            .err()
+            .unwrap();
+        match err_public {
+            CommandError::Exited {
+                program,
+                args,
+                code,
+                stdout,
+                stderr,
+            } => {
+                assert_eq!(shell, program);
+                assert_eq!(vec![flag.to_string(), "echo oops 1>&2 && exit 7".to_string()], args);
+                assert_eq!(7, code);
+                assert_eq!(None, stdout);
+                assert_eq!(Some("oops".to_string()), stderr);
+            }
+            other => panic!("expected Exited, got {other:?}"),
+        }
+
+        // Non-zero exit with Privacy::Private redacts args.
+        let err_private = run_command(shell, &[flag, "exit 3"], &[0], Privacy::Private)
+            .err()
+            .unwrap();
+        match err_private {
+            CommandError::Exited {
+                args,
+                code,
+                stdout,
+                stderr,
+                ..
+            } => {
+                assert_eq!(vec!["**REDACTED**".to_string()], args);
+                assert_eq!(3, code);
+                assert_eq!(None, stdout);
+                assert_eq!(None, stderr);
+            }
+            other => panic!("expected Exited, got {other:?}"),
+        }
+
+        // Nonexistent executable returns Launched and respects Privacy.
+        let missing = "ludusavi-definitely-nonexistent-binary-xyz";
+        let launch_public = run_command(missing, &["secret-arg"], &[0], Privacy::Public)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            launch_public,
+            CommandError::Launched { ref args, .. } if args == &vec!["secret-arg".to_string()]
+        ));
+
+        let launch_private = run_command(missing, &["secret-arg"], &[0], Privacy::Private)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            launch_private,
+            CommandError::Launched { ref args, .. } if args == &vec!["**REDACTED**".to_string()]
+        ));
+    }
+
+    #[test]
+    fn parse_threads_handles_valid_and_invalid_values() {
+        assert_eq!(NonZeroUsize::new(1), parse_threads("1"));
+        assert_eq!(NonZeroUsize::new(8), parse_threads("8"));
+        assert_eq!(None, parse_threads("0"));
+        assert_eq!(None, parse_threads("-2"));
+        assert_eq!(None, parse_threads("abc"));
+        assert_eq!(None, parse_threads(""));
+    }
+
+    #[test]
+    fn sha1_matches_known_vectors() {
+        assert_eq!("da39a3ee5e6b4b0d3255bfef95601890afd80709", sha1(String::new()));
+        assert_eq!("a9993e364706816aba3e25717850c26c9cd0d89d", sha1("abc".to_string()));
+    }
+
+    #[test]
+    fn security_serde_round_trips() {
+        assert_eq!("\"safe\"", serde_json::to_string(&Security::Safe).unwrap());
+        assert_eq!("\"unsafe\"", serde_json::to_string(&Security::Unsafe).unwrap());
+        assert_eq!(Security::Safe, serde_json::from_str("\"safe\"").unwrap());
+        assert_eq!(Security::Unsafe, serde_json::from_str("\"unsafe\"").unwrap());
     }
 }

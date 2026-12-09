@@ -83,6 +83,8 @@ pub fn detect_wine_user_from_raw_path(path: &str, prefix: &str) -> Option<String
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+
     use super::*;
     use std::fs;
 
@@ -202,5 +204,51 @@ mod tests {
                 prefix
             )
         );
+    }
+
+    #[test]
+    fn valid_prefix_with_user_reg_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("user_reg_only");
+        fs::create_dir_all(prefix.join("drive_c/users/myuser")).unwrap();
+        fs::File::create(prefix.join("user.reg")).unwrap();
+
+        let result = Prefix::validated(&StrictPath::from(prefix.as_path())).unwrap();
+        assert_eq!("myuser", result.wine_user);
+    }
+
+    #[test]
+    fn valid_prefix_with_dosdevices_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("dosdevices_only");
+        fs::create_dir_all(prefix.join("drive_c/users/myuser")).unwrap();
+        fs::create_dir_all(prefix.join("dosdevices")).unwrap();
+
+        let result = Prefix::validated(&StrictPath::from(prefix.as_path())).unwrap();
+        assert_eq!("myuser", result.wine_user);
+
+        // A file named `dosdevices` (not a directory) is not a valid marker.
+        let bad_prefix = tmp.path().join("dosdevices_file");
+        fs::create_dir_all(bad_prefix.join("drive_c/users/myuser")).unwrap();
+        fs::File::create(bad_prefix.join("dosdevices")).unwrap();
+        assert!(Prefix::validated(&StrictPath::from(bad_prefix.as_path())).is_none());
+    }
+
+    #[test]
+    fn fails_with_empty_or_system_only_users_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let empty_users = tmp.path().join("empty_users");
+        fs::create_dir_all(empty_users.join("drive_c/users")).unwrap();
+        fs::File::create(empty_users.join("system.reg")).unwrap();
+        assert!(Prefix::validated(&StrictPath::from(empty_users.as_path())).is_none());
+
+        let system_only = tmp.path().join("system_only");
+        for sys_user in ["Public", "Default", "Default User", "All Users"] {
+            fs::create_dir_all(system_only.join("drive_c/users").join(sys_user)).unwrap();
+        }
+        fs::File::create(system_only.join("drive_c/users/not_a_dir")).unwrap();
+        fs::File::create(system_only.join("system.reg")).unwrap();
+        assert!(Prefix::validated(&StrictPath::from(system_only.as_path())).is_none());
     }
 }

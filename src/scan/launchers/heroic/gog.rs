@@ -199,4 +199,117 @@ mod tests {
             games,
         );
     }
+
+    #[test]
+    fn scan_falls_back_to_gog_id_when_title_does_not_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("store_cache")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("gog_store")).unwrap();
+        std::fs::write(
+            tmp.path().join("store_cache/gog_library.json"),
+            serde_json::json!({
+                "games": [
+                    {
+                        "app_name": "1234567890",
+                        "title": "Completely Unrelated Store Title"
+                    },
+                    {
+                        "app_name": "not-a-number",
+                        "title": "Unrecognized Game"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("gog_store/installed.json"),
+            serde_json::json!({
+                "installed": [
+                    {
+                        "appName": "1234567890",
+                        "platform": "windows",
+                        "install_path": "/games/gog-id-match"
+                    },
+                    {
+                        "appName": "not-a-number",
+                        "platform": "windows",
+                        "install_path": "/games/unrecognized"
+                    },
+                    {
+                        "appName": "9999999999",
+                        "platform": "windows",
+                        "install_path": "/games/not-in-library"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            Official GOG Title:
+              gog:
+                id: 1234567890
+              files:
+                <base>/file1.txt: {}
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let root = root::Heroic {
+            path: StrictPath::from(tmp.path()),
+        };
+
+        assert_eq!(
+            hash_map! {
+                "Official GOG Title".to_string(): hash_set![LauncherGame {
+                    install_dir: Some(StrictPath::new("/games/gog-id-match")),
+                    prefix: None,
+                    platform: Some(Os::Windows),
+                }],
+            },
+            scan(&root, &finder),
+        );
+    }
+
+    #[test]
+    fn scan_handles_missing_and_corrupt_json_files() {
+        // Missing library and installed files.
+        let empty = tempfile::tempdir().unwrap();
+        let empty_root = root::Heroic {
+            path: StrictPath::from(empty.path()),
+        };
+        assert!(get_library(&empty_root).is_empty());
+        assert_eq!(HashMap::new(), scan(&empty_root, &title_finder()));
+
+        // Corrupt library JSON.
+        let corrupt_lib = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(corrupt_lib.path().join("store_cache")).unwrap();
+        std::fs::write(corrupt_lib.path().join("store_cache/gog_library.json"), "{corrupt").unwrap();
+        let corrupt_lib_root = root::Heroic {
+            path: StrictPath::from(corrupt_lib.path()),
+        };
+        assert!(get_library(&corrupt_lib_root).is_empty());
+        assert_eq!(HashMap::new(), scan(&corrupt_lib_root, &title_finder()));
+
+        // Valid library JSON with missing installed.json.
+        let missing_installed = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(missing_installed.path().join("store_cache")).unwrap();
+        std::fs::write(
+            missing_installed.path().join("store_cache/gog_library.json"),
+            serde_json::json!({ "games": [{ "app_name": "app-1", "title": "game-1" }] }).to_string(),
+        )
+        .unwrap();
+        let missing_installed_root = root::Heroic {
+            path: StrictPath::from(missing_installed.path()),
+        };
+        assert_eq!(HashMap::new(), scan(&missing_installed_root, &title_finder()));
+
+        // Valid library JSON with corrupt installed.json.
+        std::fs::create_dir_all(missing_installed.path().join("gog_store")).unwrap();
+        std::fs::write(missing_installed.path().join("gog_store/installed.json"), "{corrupt").unwrap();
+        assert_eq!(HashMap::new(), scan(&missing_installed_root, &title_finder()));
+    }
 }

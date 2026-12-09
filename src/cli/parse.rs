@@ -979,10 +979,21 @@ pub struct Cli {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
+    use pretty_assertions::assert_eq;
 
     use super::*;
     use crate::testing::{repo_raw, s};
+
+    fn default_cli(sub: Option<Subcommand>) -> Cli {
+        Cli {
+            config: None,
+            no_manifest_update: false,
+            try_manifest_update: false,
+            debug: false,
+            sub,
+        }
+    }
 
     fn check_args(args: &[&str], expected: Cli) {
         assert_eq!(expected, Cli::parse_from(args));
@@ -1832,5 +1843,619 @@ mod tests {
             })
         ));
         assert!(Cli::try_parse_from(["ludusavi", "watch", "--notifications", "--no-notifications"]).is_err());
+    }
+
+    #[test]
+    fn cli_command_debug_assert() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_and_converts_all_cli_sort_variants() {
+        let cases = [
+            ("name", CliSort::Name, SortKey::Name, false),
+            ("name-rev", CliSort::NameReversed, SortKey::Name, true),
+            ("size", CliSort::Size, SortKey::Size, false),
+            ("size-rev", CliSort::SizeReversed, SortKey::Size, true),
+            ("status", CliSort::Status, SortKey::Status, false),
+            ("status-rev", CliSort::StatusReversed, SortKey::Status, true),
+        ];
+
+        for (raw, expected_cli_sort, key, reversed) in cases {
+            assert_eq!(Ok(expected_cli_sort), raw.parse::<CliSort>());
+            assert_eq!(Sort { key, reversed }, Sort::from(expected_cli_sort));
+        }
+
+        assert_eq!(
+            Err("invalid sort key: unknown".to_string()),
+            "unknown".parse::<CliSort>()
+        );
+
+        for (value, sort) in [("status", CliSort::Status), ("status-rev", CliSort::StatusReversed)] {
+            let backup = Cli::parse_from(["ludusavi", "backup", "--sort", value]);
+            assert!(matches!(
+                backup.sub,
+                Some(Subcommand::Backup { sort: Some(parsed), .. }) if parsed == sort
+            ));
+
+            let restore = Cli::parse_from(["ludusavi", "restore", "--sort", value]);
+            assert!(matches!(
+                restore.sub,
+                Some(Subcommand::Restore { sort: Some(parsed), .. }) if parsed == sort
+            ));
+        }
+
+        check_args_err(
+            &["ludusavi", "backup", "--sort", "unknown"],
+            clap::error::ErrorKind::InvalidValue,
+        );
+    }
+
+    #[test]
+    fn accepts_top_level_flags() {
+        check_args(
+            &[
+                "ludusavi",
+                "--config",
+                "tests/config",
+                "--no-manifest-update",
+                "--try-manifest-update",
+                "--debug",
+                "config",
+                "path",
+            ],
+            Cli {
+                config: Some(PathBuf::from("tests/config")),
+                no_manifest_update: true,
+                try_manifest_update: true,
+                debug: true,
+                sub: Some(Subcommand::Config {
+                    sub: ConfigSubcommand::Path,
+                }),
+            },
+        );
+    }
+
+    #[test]
+    fn accepts_cli_manifest_subcommands() {
+        check_args(
+            &["ludusavi", "manifest", "show"],
+            default_cli(Some(Subcommand::Manifest {
+                sub: ManifestSubcommand::Show { api: false },
+            })),
+        );
+        check_args(
+            &["ludusavi", "manifest", "show", "--api"],
+            default_cli(Some(Subcommand::Manifest {
+                sub: ManifestSubcommand::Show { api: true },
+            })),
+        );
+        check_args(
+            &["ludusavi", "manifest", "update"],
+            default_cli(Some(Subcommand::Manifest {
+                sub: ManifestSubcommand::Update { force: false },
+            })),
+        );
+        check_args(
+            &["ludusavi", "manifest", "update", "--force"],
+            default_cli(Some(Subcommand::Manifest {
+                sub: ManifestSubcommand::Update { force: true },
+            })),
+        );
+    }
+
+    #[test]
+    fn accepts_cli_config_subcommands() {
+        check_args(
+            &["ludusavi", "config", "path"],
+            default_cli(Some(Subcommand::Config {
+                sub: ConfigSubcommand::Path,
+            })),
+        );
+        check_args(
+            &["ludusavi", "config", "show"],
+            default_cli(Some(Subcommand::Config {
+                sub: ConfigSubcommand::Show {
+                    api: false,
+                    default: false,
+                },
+            })),
+        );
+        check_args(
+            &["ludusavi", "config", "show", "--api", "--default"],
+            default_cli(Some(Subcommand::Config {
+                sub: ConfigSubcommand::Show {
+                    api: true,
+                    default: true,
+                },
+            })),
+        );
+    }
+
+    #[test]
+    fn accepts_cli_cloud_set_subcommands() {
+        check_args(
+            &["ludusavi", "cloud", "set", "none"],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::None,
+                },
+            })),
+        );
+        check_args(
+            &["ludusavi", "cloud", "set", "custom", "--id", "my-remote"],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::Custom { id: s("my-remote") },
+                },
+            })),
+        );
+        check_args(
+            &["ludusavi", "cloud", "set", "box"],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::Box,
+                },
+            })),
+        );
+        check_args(
+            &["ludusavi", "cloud", "set", "dropbox"],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::Dropbox,
+                },
+            })),
+        );
+        check_args(
+            &["ludusavi", "cloud", "set", "google-drive"],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::GoogleDrive,
+                },
+            })),
+        );
+        check_args(
+            &["ludusavi", "cloud", "set", "onedrive"],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::OneDrive,
+                },
+            })),
+        );
+        check_args(
+            &[
+                "ludusavi",
+                "cloud",
+                "set",
+                "ftp",
+                "--host",
+                "ftp.example.com",
+                "--username",
+                "alice",
+            ],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::Ftp {
+                        host: s("ftp.example.com"),
+                        port: 21,
+                        username: s("alice"),
+                        password: s(""),
+                    },
+                },
+            })),
+        );
+        check_args(
+            &[
+                "ludusavi",
+                "cloud",
+                "set",
+                "ftp",
+                "--host",
+                "ftp.example.com",
+                "--port",
+                "2121",
+                "--username",
+                "alice",
+                "--password",
+                "secret",
+            ],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::Ftp {
+                        host: s("ftp.example.com"),
+                        port: 2121,
+                        username: s("alice"),
+                        password: s("secret"),
+                    },
+                },
+            })),
+        );
+        check_args(
+            &[
+                "ludusavi",
+                "cloud",
+                "set",
+                "smb",
+                "--host",
+                "smb.example.com",
+                "--username",
+                "bob",
+            ],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::Smb {
+                        host: s("smb.example.com"),
+                        port: 445,
+                        username: s("bob"),
+                        password: s(""),
+                    },
+                },
+            })),
+        );
+        check_args(
+            &[
+                "ludusavi",
+                "cloud",
+                "set",
+                "smb",
+                "--host",
+                "smb.example.com",
+                "--port",
+                "4450",
+                "--username",
+                "bob",
+                "--password",
+                "pass",
+            ],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::Smb {
+                        host: s("smb.example.com"),
+                        port: 4450,
+                        username: s("bob"),
+                        password: s("pass"),
+                    },
+                },
+            })),
+        );
+        check_args(
+            &[
+                "ludusavi",
+                "cloud",
+                "set",
+                "webdav",
+                "--url",
+                "https://dav.example.com",
+                "--username",
+                "carol",
+            ],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Set {
+                    sub: CloudSetSubcommand::WebDav {
+                        url: s("https://dav.example.com"),
+                        username: s("carol"),
+                        password: s(""),
+                        provider: WebDavProvider::Other,
+                    },
+                },
+            })),
+        );
+
+        let providers = [
+            ("other", WebDavProvider::Other),
+            ("nextcloud", WebDavProvider::Nextcloud),
+            ("owncloud", WebDavProvider::Owncloud),
+            ("sharepoint", WebDavProvider::Sharepoint),
+            ("sharepoint-ntlm", WebDavProvider::SharepointNtlm),
+        ];
+        for (raw, provider) in providers {
+            check_args(
+                &[
+                    "ludusavi",
+                    "cloud",
+                    "set",
+                    "webdav",
+                    "--url",
+                    "https://dav.example.com",
+                    "--username",
+                    "carol",
+                    "--password",
+                    "pw",
+                    "--provider",
+                    raw,
+                ],
+                default_cli(Some(Subcommand::Cloud {
+                    sub: CloudSubcommand::Set {
+                        sub: CloudSetSubcommand::WebDav {
+                            url: s("https://dav.example.com"),
+                            username: s("carol"),
+                            password: s("pw"),
+                            provider,
+                        },
+                    },
+                })),
+            );
+        }
+
+        check_args_err(
+            &[
+                "ludusavi",
+                "cloud",
+                "set",
+                "webdav",
+                "--url",
+                "https://dav.example.com",
+                "--username",
+                "carol",
+                "--provider",
+                "invalid",
+            ],
+            clap::error::ErrorKind::InvalidValue,
+        );
+    }
+
+    #[test]
+    fn accepts_cli_cloud_upload_and_download() {
+        check_args(
+            &["ludusavi", "cloud", "upload"],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Upload {
+                    local: None,
+                    cloud: None,
+                    force: false,
+                    preview: false,
+                    api: false,
+                    gui: false,
+                    games: vec![],
+                },
+            })),
+        );
+        check_args(
+            &[
+                "ludusavi",
+                "cloud",
+                "upload",
+                "--local",
+                "tests/backup",
+                "--cloud",
+                "remote/path",
+                "--force",
+                "--preview",
+                "--api",
+                "--gui",
+                "game1",
+                "game2",
+            ],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Upload {
+                    local: Some(StrictPath::relative(s("tests/backup"), Some(repo_raw()))),
+                    cloud: Some(s("remote/path")),
+                    force: true,
+                    preview: true,
+                    api: true,
+                    gui: true,
+                    games: vec![s("game1"), s("game2")],
+                },
+            })),
+        );
+        check_args(
+            &["ludusavi", "cloud", "download"],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Download {
+                    local: None,
+                    cloud: None,
+                    force: false,
+                    preview: false,
+                    api: false,
+                    gui: false,
+                    games: vec![],
+                },
+            })),
+        );
+        check_args(
+            &[
+                "ludusavi",
+                "cloud",
+                "download",
+                "--local",
+                "tests/backup",
+                "--cloud",
+                "remote/path",
+                "--force",
+                "--preview",
+                "--api",
+                "--gui",
+                "game1",
+            ],
+            default_cli(Some(Subcommand::Cloud {
+                sub: CloudSubcommand::Download {
+                    local: Some(StrictPath::relative(s("tests/backup"), Some(repo_raw()))),
+                    cloud: Some(s("remote/path")),
+                    force: true,
+                    preview: true,
+                    api: true,
+                    gui: true,
+                    games: vec![s("game1")],
+                },
+            })),
+        );
+    }
+
+    #[test]
+    fn accepts_cli_api_subcommand() {
+        check_args(&["ludusavi", "api"], default_cli(Some(Subcommand::Api { input: None })));
+        check_args(
+            &["ludusavi", "api", r#"{"requests":[]}"#],
+            default_cli(Some(Subcommand::Api {
+                input: Some(s(r#"{"requests":[]}"#)),
+            })),
+        );
+    }
+
+    #[test]
+    fn accepts_cli_schema_subcommands() {
+        let kinds = [
+            ("api-input", SchemaSubcommand::ApiInput),
+            ("api-output", SchemaSubcommand::ApiOutput),
+            ("config", SchemaSubcommand::Config),
+            ("general-output", SchemaSubcommand::GeneralOutput),
+        ];
+
+        for (raw_kind, kind) in kinds {
+            check_args(
+                &["ludusavi", "schema", raw_kind],
+                default_cli(Some(Subcommand::Schema {
+                    format: None,
+                    kind: kind.clone(),
+                })),
+            );
+            check_args(
+                &["ludusavi", "schema", "--format", "json", raw_kind],
+                default_cli(Some(Subcommand::Schema {
+                    format: Some(SerializationFormat::Json),
+                    kind: kind.clone(),
+                })),
+            );
+            check_args(
+                &["ludusavi", "schema", "--format", "yaml", raw_kind],
+                default_cli(Some(Subcommand::Schema {
+                    format: Some(SerializationFormat::Yaml),
+                    kind,
+                })),
+            );
+        }
+    }
+
+    #[test]
+    fn validates_wrap_name_source_and_commands() {
+        check_args_err(
+            &["ludusavi", "wrap", "--", "game.exe"],
+            clap::error::ErrorKind::MissingRequiredArgument,
+        );
+        check_args_err(
+            &[
+                "ludusavi", "wrap", "--name", "foo", "--infer", "steam", "--", "game.exe",
+            ],
+            clap::error::ErrorKind::ArgumentConflict,
+        );
+        check_args_err(
+            &["ludusavi", "wrap", "--name", "foo"],
+            clap::error::ErrorKind::MissingRequiredArgument,
+        );
+
+        for (raw, launcher) in [("heroic", Launcher::Heroic), ("lutris", Launcher::Lutris)] {
+            let parsed = Cli::parse_from(["ludusavi", "wrap", "--infer", raw, "--", "game.exe"]);
+            assert!(matches!(
+                parsed.sub,
+                Some(Subcommand::Wrap {
+                    name_source: WrapSubcommand {
+                        infer: Some(found),
+                        name: None,
+                    },
+                    ..
+                }) if found == launcher
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_conflicting_and_invalid_subcommand_flags() {
+        check_args_err(
+            &["ludusavi", "backups", "edit", "--lock", "--unlock", "game1"],
+            clap::error::ErrorKind::ArgumentConflict,
+        );
+        check_args_err(
+            &["ludusavi", "backup", "--cloud-sync", "--no-cloud-sync"],
+            clap::error::ErrorKind::ArgumentConflict,
+        );
+        check_args_err(
+            &["ludusavi", "restore", "--cloud-sync", "--no-cloud-sync"],
+            clap::error::ErrorKind::ArgumentConflict,
+        );
+        check_args_err(
+            &[
+                "ludusavi",
+                "wrap",
+                "--name",
+                "game1",
+                "--cloud-sync",
+                "--no-cloud-sync",
+                "--",
+                "game.exe",
+            ],
+            clap::error::ErrorKind::ArgumentConflict,
+        );
+        check_args_err(
+            &["ludusavi", "watch", "--cloud-sync", "--no-cloud-sync"],
+            clap::error::ErrorKind::ArgumentConflict,
+        );
+        check_args_err(
+            &["ludusavi", "watch", "--full-limit", "0"],
+            clap::error::ErrorKind::ValueValidation,
+        );
+    }
+
+    #[test]
+    fn reports_force_and_gui_for_subcommands() {
+        let cases: &[(&[&str], bool, bool)] = &[
+            (&["ludusavi", "backup"], false, false),
+            (&["ludusavi", "backup", "--force", "--gui"], true, true),
+            (&["ludusavi", "restore"], false, false),
+            (&["ludusavi", "restore", "--force", "--gui"], true, true),
+            (&["ludusavi", "complete", "bash"], false, false),
+            (&["ludusavi", "backups"], false, false),
+            (&["ludusavi", "find"], false, false),
+            (&["ludusavi", "manifest", "show"], false, false),
+            (&["ludusavi", "config", "path"], false, false),
+            (&["ludusavi", "cloud", "set", "none"], false, false),
+            (&["ludusavi", "cloud", "upload"], false, false),
+            (&["ludusavi", "cloud", "upload", "--force", "--gui"], true, true),
+            (&["ludusavi", "cloud", "download"], false, false),
+            (&["ludusavi", "cloud", "download", "--force", "--gui"], true, true),
+            (&["ludusavi", "wrap", "--name", "game", "--", "game.exe"], false, false),
+            (
+                &[
+                    "ludusavi", "wrap", "--name", "game", "--force", "--gui", "--", "game.exe",
+                ],
+                true,
+                true,
+            ),
+            (&["ludusavi", "watch"], true, false),
+            (&["ludusavi", "api"], false, false),
+            (&["ludusavi", "schema", "config"], false, false),
+            (&["ludusavi", "gui"], false, true),
+        ];
+
+        for (args, expected_force, expected_gui) in cases {
+            let sub = Cli::parse_from(*args).sub.unwrap();
+            assert_eq!((*expected_force, *expected_gui), (sub.force(), sub.gui()), "{args:?}");
+        }
+
+        let cloud_set = CloudSubcommand::Set {
+            sub: CloudSetSubcommand::None,
+        };
+        assert_eq!((false, false), (cloud_set.force(), cloud_set.gui()));
+
+        let cloud_upload = CloudSubcommand::Upload {
+            local: None,
+            cloud: None,
+            force: true,
+            preview: false,
+            api: false,
+            gui: false,
+            games: vec![],
+        };
+        assert_eq!((true, false), (cloud_upload.force(), cloud_upload.gui()));
+
+        let cloud_download = CloudSubcommand::Download {
+            local: None,
+            cloud: None,
+            force: false,
+            preview: false,
+            api: false,
+            gui: true,
+            games: vec![],
+        };
+        assert_eq!((false, true), (cloud_download.force(), cloud_download.gui()));
     }
 }

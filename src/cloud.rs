@@ -32,7 +32,7 @@ pub struct CloudChange {
     pub change: ScanChange,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RcloneProcessEvent {
     Progress { current: f32, max: f32 },
     Change(CloudChange),
@@ -82,6 +82,18 @@ impl RcloneProcess {
     }
 
     pub fn events(&mut self) -> Vec<RcloneProcessEvent> {
+        let events = match self.stderr.as_mut() {
+            Some(stderr) => Self::parse_events(stderr),
+            None => vec![],
+        };
+
+        if !events.is_empty() {
+            log::trace!("New Rclone events: {events:?}");
+        }
+        events
+    }
+
+    fn parse_events<R: BufRead>(reader: &mut R) -> Vec<RcloneProcessEvent> {
         let mut events = vec![];
 
         #[derive(Debug, serde::Deserialize)]
@@ -99,59 +111,54 @@ impl RcloneProcess {
             total_bytes: f32,
         }
 
-        if let Some(stderr) = self.stderr.as_mut() {
-            for line in stderr.lines().take(10).filter_map(|x| x.ok()) {
-                match serde_json::from_str::<Log>(&line) {
-                    Ok(Log::Skip { skipped, object }) => match skipped.as_str() {
-                        "copy" => events.push(RcloneProcessEvent::Change(CloudChange {
-                            path: object,
-                            change: ScanChange::Different,
-                        })),
-                        "delete" => events.push(RcloneProcessEvent::Change(CloudChange {
-                            path: object,
-                            change: ScanChange::Removed,
-                        })),
-                        raw => {
-                            log::trace!("Unhandled Rclone 'skipped': {raw}");
-                        }
-                    },
-                    Ok(Log::Change { msg, object }) => match msg.as_str() {
-                        "Copied (new)" => events.push(RcloneProcessEvent::Change(CloudChange {
-                            path: object,
-                            change: ScanChange::New,
-                        })),
-                        "Copied (replaced existing)" => events.push(RcloneProcessEvent::Change(CloudChange {
-                            path: object,
-                            change: ScanChange::Different,
-                        })),
-                        "Deleted" => events.push(RcloneProcessEvent::Change(CloudChange {
-                            path: object,
-                            change: ScanChange::Removed,
-                        })),
-                        raw => {
-                            log::trace!("Unhandled Rclone 'msg': {raw}");
-                        }
-                    },
-                    Ok(Log::Stats {
-                        stats: Stats { bytes, total_bytes },
-                    }) => {
-                        if total_bytes > 0.0 {
-                            events.push(RcloneProcessEvent::Progress {
-                                current: bytes,
-                                max: total_bytes,
-                            });
-                        }
+        for line in reader.lines().take(10).filter_map(|x| x.ok()) {
+            match serde_json::from_str::<Log>(&line) {
+                Ok(Log::Skip { skipped, object }) => match skipped.as_str() {
+                    "copy" => events.push(RcloneProcessEvent::Change(CloudChange {
+                        path: object,
+                        change: ScanChange::Different,
+                    })),
+                    "delete" => events.push(RcloneProcessEvent::Change(CloudChange {
+                        path: object,
+                        change: ScanChange::Removed,
+                    })),
+                    raw => {
+                        log::trace!("Unhandled Rclone 'skipped': {raw}");
                     }
-                    Err(_) => {
-                        log::trace!("Unhandled Rclone message: {line}");
+                },
+                Ok(Log::Change { msg, object }) => match msg.as_str() {
+                    "Copied (new)" => events.push(RcloneProcessEvent::Change(CloudChange {
+                        path: object,
+                        change: ScanChange::New,
+                    })),
+                    "Copied (replaced existing)" => events.push(RcloneProcessEvent::Change(CloudChange {
+                        path: object,
+                        change: ScanChange::Different,
+                    })),
+                    "Deleted" => events.push(RcloneProcessEvent::Change(CloudChange {
+                        path: object,
+                        change: ScanChange::Removed,
+                    })),
+                    raw => {
+                        log::trace!("Unhandled Rclone 'msg': {raw}");
                     }
+                },
+                Ok(Log::Stats {
+                    stats: Stats { bytes, total_bytes },
+                }) => {
+                    if total_bytes > 0.0 {
+                        events.push(RcloneProcessEvent::Progress {
+                            current: bytes,
+                            max: total_bytes,
+                        });
+                    }
+                }
+                Err(_) => {
+                    log::trace!("Unhandled Rclone message: {line}");
                 }
             }
         }
 
-        if !events.is_empty() {
-            log::trace!("New Rclone events: {events:?}");
-        }
         events
     }
 
@@ -723,6 +730,332 @@ mod tests {
         let progress = args.iter().position(|x| x == "--progress").unwrap();
         let no_progress = args.iter().position(|x| x == "--progress=false").unwrap();
         assert!(progress < no_progress);
+    }
+
+    #[test]
+    fn parse_events_handles_skip_change_stats_malformed_and_batch_limit() {
+        use std::io::Cursor;
+
+        use pretty_assertions::assert_eq;
+
+        // 12 lines total: first call reads at most 10 lines, second reads the remaining 2.
+        let lines = [
+            r#"{"skipped":"copy","object":"game1/a.txt"}"#,
+            r#"{"skipped":"delete","object":"game1/b.txt"}"#,
+            r#"{"skipped":"update","object":"game1/ignored.txt"}"#,
+            r#"{"msg":"Copied (new)","object":"game2/new.txt"}"#,
+            r#"{"msg":"Copied (replaced existing)","object":"game2/mod.txt"}"#,
+            r#"{"msg":"Deleted","object":"game2/del.txt"}"#,
+            r#"{"msg":"Unchanged skipping","object":"game2/same.txt"}"#,
+            r#"{"stats":{"bytes":50.0,"totalBytes":200.0}}"#,
+            r#"{"stats":{"bytes":0.0,"totalBytes":0.0}}"#,
+            "not json at all",
+            r#"{"msg":"Copied (new)","object":"batch2/file1.txt"}"#,
+            r#"{"stats":{"bytes":10.0,"totalBytes":10.0}}"#,
+        ]
+        .join("\n");
+
+        let mut cursor = Cursor::new(lines.as_bytes());
+
+        let first_batch = RcloneProcess::parse_events(&mut cursor);
+        assert_eq!(
+            vec![
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game1/a.txt".to_string(),
+                    change: ScanChange::Different,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game1/b.txt".to_string(),
+                    change: ScanChange::Removed,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game2/new.txt".to_string(),
+                    change: ScanChange::New,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game2/mod.txt".to_string(),
+                    change: ScanChange::Different,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game2/del.txt".to_string(),
+                    change: ScanChange::Removed,
+                }),
+                RcloneProcessEvent::Progress {
+                    current: 50.0,
+                    max: 200.0,
+                },
+            ],
+            first_batch,
+        );
+
+        let second_batch = RcloneProcess::parse_events(&mut cursor);
+        assert_eq!(
+            vec![
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "batch2/file1.txt".to_string(),
+                    change: ScanChange::New,
+                }),
+                RcloneProcessEvent::Progress {
+                    current: 10.0,
+                    max: 10.0,
+                },
+            ],
+            second_batch,
+        );
+
+        assert!(RcloneProcess::parse_events(&mut cursor).is_empty());
+    }
+
+    #[test]
+    fn validate_cloud_path_and_config_precedence() {
+        use pretty_assertions::assert_eq;
+
+        assert_eq!(Err(Error::CloudPathInvalid), validate_cloud_path(""));
+        assert_eq!(Err(Error::CloudPathInvalid), validate_cloud_path("/"));
+        assert_eq!(Ok(()), validate_cloud_path("ludusavi-backup"));
+        assert_eq!(Ok(()), validate_cloud_path("/ludusavi-backup"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_rclone = StrictPath::from(tmp.path()).joined("rclone-bin");
+        fake_rclone.write_with_content("").unwrap();
+        let missing_rclone = StrictPath::from(tmp.path()).joined("does-not-exist");
+
+        let mut config = Config::default();
+        config.apps.rclone.path = missing_rclone;
+        config.cloud.remote = None;
+        // RcloneUnavailable takes precedence over CloudNotConfigured and CloudPathInvalid.
+        assert_eq!(Err(Error::RcloneUnavailable), validate_cloud_config(&config, ""));
+
+        config.apps.rclone.path = fake_rclone;
+        // CloudNotConfigured takes precedence over CloudPathInvalid.
+        assert_eq!(Err(Error::CloudNotConfigured), validate_cloud_config(&config, ""));
+
+        let remote = Remote::Custom {
+            id: "my-remote".to_string(),
+        };
+        config.cloud.remote = Some(remote.clone());
+        assert_eq!(Err(Error::CloudPathInvalid), validate_cloud_config(&config, "/"));
+        assert_eq!(Ok(remote), validate_cloud_config(&config, "backups"));
+    }
+
+    #[test]
+    fn rclone_path_args_sync_args_and_custom_remote_noop() {
+        use pretty_assertions::assert_eq;
+
+        let rclone = Rclone::new(
+            App {
+                path: StrictPath::new("nonexistent-rclone-binary".to_string()),
+                arguments: r#"--config "/path with spaces/rclone.conf" --transfers 4"#.to_string(),
+            },
+            Remote::Custom {
+                id: "my-cloud".to_string(),
+            },
+        );
+
+        assert_eq!("my-cloud:foo/bar/baz", rclone.path(r#"foo\bar/baz"#));
+        assert_eq!(
+            vec![
+                "--config".to_string(),
+                "/path with spaces/rclone.conf".to_string(),
+                "--transfers".to_string(),
+                "4".to_string(),
+                "sync".to_string(),
+            ],
+            rclone.args(&["sync".to_string()]),
+        );
+
+        // Unbalanced quotes in custom arguments are ignored gracefully instead of panicking.
+        let unbalanced = Rclone::new(
+            App {
+                path: StrictPath::new("rclone".to_string()),
+                arguments: "--config \"unterminated".to_string(),
+            },
+            Remote::Custom {
+                id: "my-cloud".to_string(),
+            },
+        );
+        assert_eq!(vec!["sync".to_string()], unbalanced.args(&["sync".to_string()]));
+
+        // Upload preview with game filters.
+        let upload_preview = rclone.sync_args(
+            &StrictPath::new("/tmp/local".to_string()),
+            r#"folder\sub"#,
+            SyncDirection::Upload,
+            Finality::Preview,
+            &["Game A".to_string(), "Game B".to_string()],
+        );
+        assert_eq!(
+            vec![
+                "sync".to_string(),
+                "-v".to_string(),
+                "--use-json-log".to_string(),
+                "--stats=100ms".to_string(),
+                "--progress=false".to_string(),
+                "--dry-run".to_string(),
+                "--include=/Game A/**".to_string(),
+                "--include=/Game B/**".to_string(),
+                StrictPath::new("/tmp/local".to_string()).render(),
+                "my-cloud:folder/sub".to_string(),
+            ],
+            upload_preview,
+        );
+
+        // Download final swaps source/destination and omits --dry-run.
+        let download_final = rclone.sync_args(
+            &StrictPath::new("/tmp/local".to_string()),
+            "backups",
+            SyncDirection::Download,
+            Finality::Final,
+            &[],
+        );
+        assert!(!download_final.contains(&"--dry-run".to_string()));
+        assert_eq!(
+            vec![
+                "my-cloud:backups".to_string(),
+                StrictPath::new("/tmp/local".to_string()).render(),
+            ],
+            download_final[download_final.len() - 2..].to_vec(),
+        );
+
+        // Custom remote needs_configuration() == false, so configure/unconfigure are no-ops.
+        assert!(rclone.configure_remote().is_ok());
+        assert!(rclone.unconfigure_remote().is_ok());
+    }
+
+    #[test]
+    fn remote_serde_skips_passwords_and_exposes_metadata_and_conversions() {
+        use pretty_assertions::assert_eq;
+
+        let secret = "super-secret-password-123";
+        let ftp = Remote::Ftp {
+            id: "r-ftp".to_string(),
+            host: "ftp.example.com".to_string(),
+            port: 2121,
+            username: "alice".to_string(),
+            password: secret.to_string(),
+        };
+        let smb = Remote::Smb {
+            id: "r-smb".to_string(),
+            host: "nas.local".to_string(),
+            port: 445,
+            username: "bob".to_string(),
+            password: secret.to_string(),
+        };
+        let webdav = Remote::WebDav {
+            id: "r-dav".to_string(),
+            url: "https://dav.example.com".to_string(),
+            username: "carol".to_string(),
+            password: secret.to_string(),
+            provider: WebDavProvider::SharepointNtlm,
+        };
+
+        // Passwords must never appear in YAML or JSON output and must default to "" on load.
+        for remote in [&ftp, &smb, &webdav] {
+            let yaml = serde_yaml::to_string(remote).unwrap();
+            let json = serde_json::to_string(remote).unwrap();
+            assert!(!yaml.contains(secret), "password leaked into YAML: {yaml}");
+            assert!(!json.contains(secret), "password leaked into JSON: {json}");
+
+            let from_yaml: Remote = serde_yaml::from_str(&yaml).unwrap();
+            let from_json: Remote = serde_json::from_str(&json).unwrap();
+            for loaded in [from_yaml, from_json] {
+                match loaded {
+                    Remote::Ftp { password, .. } | Remote::Smb { password, .. } | Remote::WebDav { password, .. } => {
+                        assert_eq!("", password)
+                    }
+                    other => panic!("unexpected variant: {other:?}"),
+                }
+            }
+        }
+
+        // config_args, slug, needs_configuration, description across variants.
+        assert_eq!(None, Remote::Custom { id: "c".to_string() }.config_args());
+        assert!(!Remote::Custom { id: "c".to_string() }.needs_configuration());
+        assert_eq!("", Remote::Custom { id: "c".to_string() }.slug());
+        assert_eq!(None, Remote::Custom { id: "c".to_string() }.description());
+
+        assert_eq!(None, Remote::Box { id: "b".to_string() }.config_args());
+        assert_eq!("box", Remote::Box { id: "b".to_string() }.slug());
+        assert_eq!(None, Remote::Dropbox { id: "d".to_string() }.config_args());
+        assert_eq!("dropbox", Remote::Dropbox { id: "d".to_string() }.slug());
+        assert_eq!(
+            Some(vec!["scope=drive".to_string()]),
+            Remote::GoogleDrive { id: "g".to_string() }.config_args(),
+        );
+        assert_eq!("drive", Remote::GoogleDrive { id: "g".to_string() }.slug());
+        assert_eq!(
+            Some(vec![
+                "drive_type=personal".to_string(),
+                "access_scopes=Files.ReadWrite,offline_access".to_string(),
+            ]),
+            Remote::OneDrive { id: "o".to_string() }.config_args(),
+        );
+        assert_eq!(
+            Some(vec![
+                "host=ftp.example.com".to_string(),
+                "port=2121".to_string(),
+                "user=alice".to_string(),
+                format!("pass={secret}"),
+            ]),
+            ftp.config_args(),
+        );
+        assert_eq!(Some("alice@ftp.example.com:2121".to_string()), ftp.description());
+        assert_eq!(
+            Some(vec![
+                "host=nas.local".to_string(),
+                "port=445".to_string(),
+                "user=bob".to_string(),
+                format!("pass={secret}"),
+            ]),
+            smb.config_args(),
+        );
+        assert_eq!(Some("bob@nas.local:445".to_string()), smb.description());
+        assert_eq!(
+            Some(vec![
+                "url=https://dav.example.com".to_string(),
+                "user=carol".to_string(),
+                format!("pass={secret}"),
+                "vendor=sharepoint-ntlm".to_string(),
+            ]),
+            webdav.config_args(),
+        );
+        assert_eq!(
+            Some("Sharepoint (NTLM) - https://dav.example.com".to_string()),
+            webdav.description(),
+        );
+
+        // RemoteChoice <-> Remote conversions.
+        assert_eq!(RemoteChoice::None, RemoteChoice::from(None));
+        assert_eq!(Err(()), Remote::try_from(RemoteChoice::None));
+        for &choice in RemoteChoice::ALL {
+            if choice == RemoteChoice::None {
+                continue;
+            }
+            let remote = Remote::try_from(choice).unwrap();
+            assert_eq!(choice, RemoteChoice::from(Some(&remote)));
+            match &remote {
+                Remote::Custom { id } => assert_eq!("ludusavi", id),
+                Remote::Ftp { port, .. } => assert_eq!(21, *port),
+                Remote::Smb { port, .. } => assert_eq!(445, *port),
+                Remote::WebDav { provider, .. } => assert_eq!(WebDavProvider::Other, *provider),
+                _ => assert!(remote.id().starts_with("ludusavi-")),
+            }
+        }
+    }
+
+    #[test]
+    fn webdav_provider_round_trips_and_rejects_invalid() {
+        use std::str::FromStr;
+
+        use pretty_assertions::assert_eq;
+
+        assert_eq!(WebDavProvider::ALL.len(), WebDavProvider::ALL_CLI.len());
+        for (&provider, &cli_slug) in WebDavProvider::ALL.iter().zip(WebDavProvider::ALL_CLI.iter()) {
+            assert_eq!(cli_slug, provider.slug());
+            assert_eq!(Ok(provider), WebDavProvider::from_str(provider.slug()));
+            assert!(!provider.to_string().is_empty());
+        }
+        assert!(WebDavProvider::from_str("not-a-provider").is_err());
     }
 }
 

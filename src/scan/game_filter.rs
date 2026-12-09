@@ -155,3 +155,166 @@ impl Manifest {
             || (self.source == manifest::Source::Custom && customized)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use velcro::{btree_set, hash_map};
+
+    use super::*;
+    use crate::{
+        path::StrictPath,
+        scan::{ScannedFile, ScannedRegistry, registry::RegistryItem},
+    };
+
+    #[test]
+    fn uniqueness_qualifies() {
+        assert!(Uniqueness::Unique.qualifies(Duplication::Unique));
+        assert!(!Uniqueness::Unique.qualifies(Duplication::Resolved));
+        assert!(!Uniqueness::Unique.qualifies(Duplication::Duplicate));
+
+        assert!(!Uniqueness::Duplicate.qualifies(Duplication::Unique));
+        assert!(Uniqueness::Duplicate.qualifies(Duplication::Resolved));
+        assert!(Uniqueness::Duplicate.qualifies(Duplication::Duplicate));
+    }
+
+    #[test]
+    fn completeness_qualifies() {
+        let complete = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/a"): ScannedFile::new(1, "h1"),
+            },
+            found_registry_keys: hash_map! {
+                RegistryItem::from("HKEY_CURRENT_USER/a"): ScannedRegistry::new().with_value_same("v1"),
+            },
+            ..Default::default()
+        };
+        assert!(Completeness::Complete.qualifies(&complete));
+        assert!(!Completeness::Partial.qualifies(&complete));
+
+        let partial_file = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/a"): ScannedFile::new(1, "h1").ignored(),
+            },
+            ..Default::default()
+        };
+        assert!(!Completeness::Complete.qualifies(&partial_file));
+        assert!(Completeness::Partial.qualifies(&partial_file));
+
+        let partial_reg_key = ScanInfo {
+            found_registry_keys: hash_map! {
+                RegistryItem::from("HKEY_CURRENT_USER/a"): ScannedRegistry::new().ignored(),
+            },
+            ..Default::default()
+        };
+        assert!(!Completeness::Complete.qualifies(&partial_reg_key));
+        assert!(Completeness::Partial.qualifies(&partial_reg_key));
+
+        let partial_reg_value = ScanInfo {
+            found_registry_keys: hash_map! {
+                RegistryItem::from("HKEY_CURRENT_USER/a"): ScannedRegistry::new().with_value("v1", ScanChange::Same, true),
+            },
+            ..Default::default()
+        };
+        assert!(!Completeness::Complete.qualifies(&partial_reg_value));
+        assert!(Completeness::Partial.qualifies(&partial_reg_value));
+    }
+
+    #[test]
+    fn enablement_qualifies() {
+        assert!(Enablement::Enabled.qualifies(true));
+        assert!(!Enablement::Enabled.qualifies(false));
+        assert!(!Enablement::Disabled.qualifies(true));
+        assert!(Enablement::Disabled.qualifies(false));
+    }
+
+    #[test]
+    fn change_qualifies_including_removed_matching_none() {
+        let scan_new = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/a"): ScannedFile::with_change(1, "h1", ScanChange::New),
+            },
+            ..Default::default()
+        };
+        let scan_diff = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/a"): ScannedFile::with_change(1, "h1", ScanChange::Different),
+            },
+            ..Default::default()
+        };
+        let scan_same = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/a"): ScannedFile::with_change(1, "h1", ScanChange::Same),
+            },
+            ..Default::default()
+        };
+        let scan_unknown = ScanInfo::default();
+        let scan_removed = ScanInfo {
+            found_files: hash_map! {
+                StrictPath::new("/a"): ScannedFile::with_change(1, "h1", ScanChange::Removed),
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(ScanChange::Removed, scan_removed.overall_change());
+
+        for (scan, expected) in [
+            (&scan_new, Some(Change::New)),
+            (&scan_diff, Some(Change::Updated)),
+            (&scan_same, Some(Change::Unchanged)),
+            (&scan_unknown, Some(Change::Unscanned)),
+            (&scan_removed, None),
+        ] {
+            for filter in Change::ALL {
+                assert_eq!(expected == Some(*filter), filter.qualifies(scan));
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_qualifies_combines_sources_and_customized() {
+        let primary_filter = Manifest::new(manifest::Source::Primary);
+        let custom_filter = Manifest::new(manifest::Source::Custom);
+        let secondary_filter = Manifest::new(manifest::Source::Secondary("extra".to_string()));
+
+        let primary_game = manifest::Game {
+            sources: btree_set![manifest::Source::Primary],
+            ..Default::default()
+        };
+        let custom_source_game = manifest::Game {
+            sources: btree_set![manifest::Source::Custom],
+            ..Default::default()
+        };
+        let secondary_game = manifest::Game {
+            sources: btree_set![manifest::Source::Secondary("extra".to_string())],
+            ..Default::default()
+        };
+        let multi_source_game = manifest::Game {
+            sources: btree_set![
+                manifest::Source::Primary,
+                manifest::Source::Secondary("extra".to_string()),
+            ],
+            ..Default::default()
+        };
+
+        // Primary filter
+        assert!(!primary_filter.qualifies(None, false));
+        assert!(!primary_filter.qualifies(None, true));
+        assert!(primary_filter.qualifies(Some(&primary_game), false));
+        assert!(!primary_filter.qualifies(Some(&secondary_game), true));
+        assert!(primary_filter.qualifies(Some(&multi_source_game), false));
+
+        // Secondary filter
+        assert!(!secondary_filter.qualifies(None, true));
+        assert!(!secondary_filter.qualifies(Some(&primary_game), true));
+        assert!(secondary_filter.qualifies(Some(&secondary_game), false));
+        assert!(secondary_filter.qualifies(Some(&multi_source_game), false));
+
+        // Custom filter matches either Source::Custom in game.sources OR customized=true
+        assert!(!custom_filter.qualifies(None, false));
+        assert!(custom_filter.qualifies(None, true));
+        assert!(custom_filter.qualifies(Some(&custom_source_game), false));
+        assert!(!custom_filter.qualifies(Some(&primary_game), false));
+        assert!(custom_filter.qualifies(Some(&primary_game), true));
+    }
+}

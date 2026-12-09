@@ -408,3 +408,57 @@ pub mod operation {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn progress_state_machine_transitions() {
+        let mut progress = Progress::default();
+        assert!(!progress.visible());
+        assert_eq!(progress.current, 0.0);
+        assert_eq!(progress.max, 0.0);
+        assert!(!progress.prepared);
+        assert!(progress.start_time.is_none());
+        assert!(progress.current_time.is_none());
+
+        progress.start();
+        assert!(progress.visible());
+        assert_eq!(progress.current, 0.0);
+        assert_eq!(progress.max, 100.0);
+        assert!(!progress.prepared);
+        assert!(progress.start_time.is_some());
+
+        progress.step();
+        progress.step();
+        assert_eq!(progress.current, 2.0);
+
+        progress.set_max(15.0);
+        assert_eq!(progress.max, 15.0);
+        assert!(progress.prepared);
+        assert!(progress.visible());
+
+        progress.set(7.0, 20.0);
+        assert_eq!(progress.current, 7.0);
+        assert_eq!(progress.max, 20.0);
+        assert!(progress.prepared);
+        assert!(progress.visible());
+
+        progress.update_time();
+        assert!(progress.current_time.is_some());
+
+        progress.set_max(0.0);
+        assert!(!progress.visible());
+
+        progress.reset();
+        assert!(!progress.visible());
+        assert_eq!(progress.current, 0.0);
+        assert_eq!(progress.max, 0.0);
+        assert!(!progress.prepared);
+        assert!(progress.start_time.is_none());
+        assert!(progress.current_time.is_none());
+    }
+}

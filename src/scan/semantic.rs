@@ -305,6 +305,8 @@ fn materialize_to_wine(semantic: &Path, prefix: &Prefix) -> Option<StrictPath> {
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+
     use super::*;
 
     fn make_prefix(path: &std::path::Path, user: &str) {
@@ -832,5 +834,157 @@ mod tests {
         let candidates = PrefixCandidates::new(&cfg, &manifest, &roots, &launchers, &SteamShortcuts::default(), &games);
         let preferred = candidates.for_game("game", &cfg).unwrap().preferred_prefix.unwrap();
         assert_eq!(StrictPath::from(pfx_a.as_path()).render(), preferred.path.render());
+    }
+
+    #[test]
+    fn materialize_to_windows_handles_win_drive_and_missing_known_folders() {
+        let full_kf = KnownFolders {
+            saved_games: Some("C:/Users/Alice/Saved Games".to_string()),
+            documents: Some("C:/Users/Alice/Documents/".to_string()),
+            local_app_data: Some("C:/Users/Alice/AppData/Local".to_string()),
+            local_low_app_data: Some("C:/Users/Alice/AppData/LocalLow".to_string()),
+            app_data: Some("C:/Users/Alice/AppData/Roaming".to_string()),
+            public: Some("C:/Users/Public".to_string()),
+            program_data: Some("C:/ProgramData".to_string()),
+            windows: Some("C:/Windows".to_string()),
+            user_profile: Some("C:/Users/Alice".to_string()),
+        };
+
+        // WinDrive(_) cannot be materialized to a Windows known folder.
+        assert_eq!(
+            None,
+            materialize_to_windows(
+                &Path {
+                    base: Base::WinDrive('c'),
+                    tail: "Games/save.dat".to_string(),
+                },
+                &full_kf,
+            ),
+        );
+        assert_eq!(
+            None,
+            materialize_to_windows(
+                &Path {
+                    base: Base::WinDrive('d'),
+                    tail: "Games/save.dat".to_string(),
+                },
+                &full_kf,
+            ),
+        );
+
+        // Trailing slash on known folder path is trimmed cleanly.
+        assert_eq!(
+            Some(StrictPath::new("C:/Users/Alice/Documents/Game/save.dat")),
+            materialize_to_windows(
+                &Path {
+                    base: Base::WinDocuments,
+                    tail: "Game/save.dat".to_string(),
+                },
+                &full_kf,
+            ),
+        );
+
+        // Missing known folders return None for every known-folder base.
+        let empty_kf = KnownFolders::default();
+        for base in [
+            Base::WinHome,
+            Base::WinDocuments,
+            Base::WinAppData,
+            Base::WinLocalAppData,
+            Base::WinLocalAppDataLow,
+            Base::WinSavedGames,
+            Base::WinPublic,
+            Base::WinProgramData,
+            Base::WinDir,
+        ] {
+            assert_eq!(
+                None,
+                materialize_to_windows(
+                    &Path {
+                        base,
+                        tail: "Game/save.dat".to_string(),
+                    },
+                    &empty_kf,
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn override_custom_game_with_empty_or_invalid_prefix_falls_back_to_detected() {
+        let first_dir = tempfile::tempdir().unwrap();
+        make_prefix(first_dir.path(), "user1");
+        let first = StrictPath::from(first_dir.path());
+
+        let detected_dir = tempfile::tempdir().unwrap();
+        make_prefix(&detected_dir.path().join("pfx"), "steamuser");
+        let detected = StrictPath::from(detected_dir.path());
+
+        for override_prefixes in [vec![], vec!["   ".to_string()], vec!["/nonexistent/prefix".to_string()]] {
+            let mut cfg = config();
+            cfg.custom_games = vec![
+                crate::resource::config::CustomGame {
+                    name: "game".to_string(),
+                    integration: Integration::Extend,
+                    wine_prefix: vec![first.render()],
+                    ..Default::default()
+                },
+                crate::resource::config::CustomGame {
+                    name: "game".to_string(),
+                    integration: Integration::Override,
+                    wine_prefix: override_prefixes,
+                    ..Default::default()
+                },
+            ];
+
+            let wine = Wine::for_game("game", &cfg, &[detected.joined("pfx"), detected.clone()]).unwrap();
+            assert!(wine.detected);
+            assert_eq!(detected.joined("pfx"), wine.preferred_prefix.unwrap().path);
+        }
+    }
+
+    #[test]
+    fn is_proton_prefix_path_detects_nested_non_pfx_prefix() {
+        let nested_semantics = BackupSemantics {
+            directories: [
+                (
+                    "/home/deck/prefix".to_string(),
+                    crate::scan::layout::DirectorySemantics {
+                        kind: SemanticDirKind::Wine,
+                    },
+                ),
+                (
+                    "/home/deck/prefix/custom_nested".to_string(),
+                    crate::scan::layout::DirectorySemantics {
+                        kind: SemanticDirKind::Wine,
+                    },
+                ),
+            ]
+            .into(),
+        };
+
+        assert!(is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/custom_nested/drive_c/users/deck/save.dat"),
+            &[&nested_semantics],
+        ));
+        assert!(!is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/drive_c/users/deck/save.dat"),
+            &[&nested_semantics],
+        ));
+
+        // Without an enclosing Wine prefix, a non-pfx directory is not treated as nested.
+        let standalone_semantics = BackupSemantics {
+            directories: [(
+                "/home/deck/prefix/custom_nested".to_string(),
+                crate::scan::layout::DirectorySemantics {
+                    kind: SemanticDirKind::Wine,
+                },
+            )]
+            .into(),
+        };
+        assert!(!is_proton_prefix_path(
+            &StrictPath::new("/home/deck/prefix/custom_nested/drive_c/users/deck/save.dat"),
+            &[&standalone_semantics],
+        ));
     }
 }

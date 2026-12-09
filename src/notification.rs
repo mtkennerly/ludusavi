@@ -194,6 +194,8 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+
     use super::*;
 
     #[test]
@@ -212,6 +214,28 @@ mod tests {
     }
 
     #[test]
+    fn write_cached_icon_skips_rewrite_when_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("ludusavi");
+        let bytes = b"icon-bytes";
+
+        let icon_path = write_cached_icon(&subdir, "icon.png", bytes).unwrap();
+        let older = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        filetime::set_file_mtime(&icon_path, older).unwrap();
+        let mtime_before = std::fs::metadata(&icon_path).unwrap().modified().unwrap();
+
+        let cached_path = write_cached_icon(&subdir, "icon.png", bytes).unwrap();
+        assert_eq!(cached_path, icon_path);
+        let mtime_after = std::fs::metadata(&icon_path).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after);
+
+        let updated_path = write_cached_icon(&subdir, "icon.png", b"updated-bytes").unwrap();
+        assert_eq!(updated_path, icon_path);
+        assert_eq!(b"updated-bytes", std::fs::read(&icon_path).unwrap().as_slice());
+        assert!(std::fs::metadata(&icon_path).unwrap().modified().unwrap() > mtime_before);
+    }
+
+    #[test]
     fn builds_composited_windows_notification_icon() {
         let png = build_windows_notification_icon(crate::APP_ICON_BYTES).expect("composited PNG");
         let img = image::load_from_memory(&png).expect("valid PNG").to_rgba8();
@@ -224,5 +248,42 @@ mod tests {
             img.pixels()
                 .any(|p| p[0] > 200 && p[1] < 140 && p[2] > 140 && p[3] == 255)
         );
+    }
+
+    #[test]
+    fn build_windows_notification_icon_returns_none_for_invalid_png() {
+        assert_eq!(None, build_windows_notification_icon(b""));
+        assert_eq!(None, build_windows_notification_icon(b"not a valid png"));
+    }
+
+    #[test]
+    fn build_windows_notification_icon_composites_transparent_semi_transparent_and_opaque_pixels() {
+        let source = image::RgbaImage::from_fn(12, 12, |_x, y| {
+            if y < 4 {
+                image::Rgba([255, 255, 255, 0])
+            } else if y < 8 {
+                image::Rgba([255, 0, 0, 128])
+            } else {
+                image::Rgba([0, 255, 0, 255])
+            }
+        });
+        let mut source_png = Vec::new();
+        image::DynamicImage::ImageRgba8(source)
+            .write_to(&mut std::io::Cursor::new(&mut source_png), image::ImageFormat::Png)
+            .unwrap();
+
+        let png = build_windows_notification_icon(&source_png).expect("composited PNG");
+        let img = image::load_from_memory(&png).expect("valid PNG").to_rgba8();
+
+        assert_eq!((64, 64), img.dimensions());
+        // Rounded corner is transparent; badge margin outside the icon is opaque dark charcoal.
+        assert_eq!(0, img.get_pixel(0, 0)[3]);
+        assert_eq!(image::Rgba([0x23, 0x23, 0x23, 0xff]), *img.get_pixel(3, 32));
+        // Transparent band leaves the dark badge background intact.
+        assert_eq!(image::Rgba([0x23, 0x23, 0x23, 0xff]), *img.get_pixel(32, 14));
+        // Semi-transparent red ([255, 0, 0, 128]) composites over [0x23, 0x23, 0x23, 0xff].
+        assert_eq!(image::Rgba([145, 17, 17, 255]), *img.get_pixel(32, 32));
+        // Opaque green replaces the badge background completely.
+        assert_eq!(image::Rgba([0, 255, 0, 255]), *img.get_pixel(32, 50));
     }
 }

@@ -2224,6 +2224,143 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "windows")]
+    fn can_scan_game_for_backup_with_registry_diff_against_previous_backup() {
+        let previous = LatestBackup {
+            scan: ScanInfo::default(),
+            when: chrono::Utc::now(),
+            registry_content: Some(registry::Hives(btree_map! {
+                s("HKEY_CURRENT_USER"): registry::Keys(btree_map! {
+                    s("Software\\Ludusavi"): registry::Entries::default(),
+                    s("Software\\Ludusavi\\game3"): registry::Entries(btree_map! {
+                        s("sz"): registry::Entry::Sz(s("foo")),
+                        s("dword"): registry::Entry::Dword(999),
+                        s("removedVal"): registry::Entry::Dword(7),
+                    }),
+                    s("Software\\Ludusavi\\removedKey"): registry::Entries(btree_map! {
+                        s("gone"): registry::Entry::Sz(s("bye")),
+                    }),
+                }),
+            })),
+        };
+
+        let scan = scan_game_for_backup(
+            &manifest().0["game3-outer"],
+            "game3-outer",
+            &config().roots,
+            &StrictPath::new(repo()),
+            &Launchers::scan_dirs(&config().roots, &manifest(), &["game3-outer".to_string()]),
+            &BackupFilter::default(),
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            Some(&previous),
+            &[],
+            false,
+            &Default::default(),
+            ONLY_CONSTRUCTIVE,
+        );
+
+        assert_eq!(
+            hash_map! {
+                "HKEY_CURRENT_USER/Software/Ludusavi".into(): ScannedRegistry::new().change_as(ScanChange::Same),
+                "HKEY_CURRENT_USER/Software/Ludusavi/game3".into(): ScannedRegistry::new()
+                    .change_as(ScanChange::Same)
+                    .with_value("binary", ScanChange::New, false)
+                    .with_value("dword", ScanChange::Different, false)
+                    .with_value("expandSz", ScanChange::New, false)
+                    .with_value("multiSz", ScanChange::New, false)
+                    .with_value("qword", ScanChange::New, false)
+                    .with_value("sz", ScanChange::Same, false)
+                    .with_value("removedVal", ScanChange::Removed, false),
+                "HKEY_CURRENT_USER/Software/Ludusavi/invalid".into(): ScannedRegistry::new()
+                    .change_as(ScanChange::New)
+                    .with_value_new("dword"),
+                "HKEY_CURRENT_USER/Software/Ludusavi/other".into(): ScannedRegistry::new()
+                    .change_as(ScanChange::New),
+                "HKEY_CURRENT_USER/Software/Ludusavi/removedKey".into(): ScannedRegistry::new()
+                    .change_as(ScanChange::Removed),
+            },
+            scan.found_registry_keys,
+        );
+        assert!(scan.has_backups);
+        let dumped = scan.dumped_registry.unwrap();
+        let hkcu = &dumped.0["HKEY_CURRENT_USER"].0;
+        assert!(!hkcu.contains_key("Software\\Ludusavi\\removedKey"));
+        assert!(!hkcu["Software\\Ludusavi\\game3"].0.contains_key("removedVal"));
+        assert_eq!(
+            Some(&registry::Entry::Dword(1)),
+            hkcu["Software\\Ludusavi\\game3"].0.get("dword"),
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn can_scan_game_for_backup_with_registry_hklm_virtualstore_candidates() {
+        let vs_key = registry::win::TempRegKey::under_hkcu(
+            "Software\\Classes\\VirtualStore\\MACHINE\\SOFTWARE\\LudusaviTest",
+            "hklm-expand",
+        );
+        let unique_leaf = vs_key.subkey.rsplit('\\').next().unwrap().to_string();
+        let vs_wow_subkey =
+            format!("Software\\Classes\\VirtualStore\\MACHINE\\SOFTWARE\\Wow6432Node\\LudusaviTest\\{unique_leaf}");
+        let vs_wow_guard = registry::win::TempRegKey::at_hkcu(vs_wow_subkey.clone());
+
+        let live = registry::Hives(btree_map! {
+            s("HKEY_CURRENT_USER"): registry::Keys(btree_map! {
+                vs_key.subkey.clone(): registry::Entries(btree_map! {
+                    s("a"): registry::Entry::Dword(1),
+                }),
+                vs_wow_subkey.clone(): registry::Entries(btree_map! {
+                    s("b"): registry::Entry::Dword(2),
+                }),
+            }),
+        });
+        live.restore("hklm-game", &ToggledRegistry::default()).unwrap();
+
+        let game = Manifest::load_from_string(&format!(
+            r#"
+            hklm-game:
+              registry:
+                HKEY_LOCAL_MACHINE/SOFTWARE/LudusaviTest/{unique_leaf}: {{}}
+            "#
+        ))
+        .unwrap()
+        .0
+        .remove("hklm-game")
+        .unwrap();
+
+        let scan = scan_game_for_backup(
+            &game,
+            "hklm-game",
+            &[],
+            &StrictPath::new(repo()),
+            &Launchers::default(),
+            &BackupFilter::default(),
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            None,
+            &[],
+            false,
+            &Default::default(),
+            ONLY_CONSTRUCTIVE,
+        );
+
+        assert_eq!(
+            hash_map! {
+                vs_key.item(None): ScannedRegistry::new()
+                    .change_as(ScanChange::New)
+                    .with_value_new("a"),
+                vs_wow_guard.item(None): ScannedRegistry::new()
+                    .change_as(ScanChange::New)
+                    .with_value_new("b"),
+            },
+            scan.found_registry_keys,
+        );
+    }
+
+    #[test]
     fn can_scan_game_for_backup_with_exact_exclusions() {
         let mut filter = BackupFilter {
             ignored_paths: vec![format!("{}/tests/root1/game1/subdir/file2.txt", repo()).into()],
@@ -2912,6 +3049,1173 @@ mod tests {
                 .contains("drive_c/users/steamuser/Documents/Saved Games/Hades/Profile1.sav"),
             "should map through new prefix with new username: {}",
             path.raw()
+        );
+    }
+
+    fn parsed_raw(paths: HashSet<(StrictPath, bool)>) -> HashSet<(String, bool)> {
+        paths.into_iter().map(|(p, cs)| (p.raw().to_string(), cs)).collect()
+    }
+
+    #[test]
+    fn parse_paths_deduplicates_store_user_id_wildcards() {
+        let root = Root::new("/root", Store::Other);
+        let manifest_dir = StrictPath::new("/manifest");
+        let game = Game::default();
+        let ids = game.all_ids();
+        let entry = GameFileEntry::default();
+
+        assert_eq!(
+            velcro::hash_set![(s("/root/saves/*/save.dat"), false)],
+            parsed_raw(parse_paths(
+                "<root>/saves/*<storeUserId>/save.dat",
+                &entry,
+                &root,
+                Some("game"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+        assert_eq!(
+            velcro::hash_set![(s("/root/saves/*/save.dat"), false)],
+            parsed_raw(parse_paths(
+                "<root>/saves/<storeUserId>*/save.dat",
+                &entry,
+                &root,
+                Some("game"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+        assert_eq!(
+            velcro::hash_set![(s("/root/saves/*/save.dat"), true)],
+            parsed_raw(parse_paths(
+                "<root>/saves/*<storeUserId>*/save.dat",
+                &entry,
+                &root,
+                Some("game"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Linux,
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_paths_expands_store_game_id_per_store() {
+        let mut game = Game::default();
+        game.gog.id = Some(100);
+        game.id.gog_extra.insert(101);
+        game.id.lutris = Some(s("my-lutris-slug"));
+        game.steam.id = Some(200);
+        game.id.steam_extra.insert(201);
+        let ids = game.all_ids();
+        let shortcut = SteamShortcut {
+            id: 202,
+            start_dir: None,
+            exe: None,
+        };
+        let entry = GameFileEntry::default();
+        let manifest_dir = StrictPath::new("/manifest");
+
+        assert_eq!(
+            velcro::hash_set![(s("/gog/100/save.dat"), false), (s("/gog/101/save.dat"), false),],
+            parsed_raw(parse_paths(
+                "<root>/<storeGameId>/save.dat",
+                &entry,
+                &Root::new("/gog", Store::Gog),
+                Some("dir"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+
+        assert_eq!(
+            velcro::hash_set![(s("/lutris/my-lutris-slug/save.dat"), false)],
+            parsed_raw(parse_paths(
+                "<root>/<storeGameId>/save.dat",
+                &entry,
+                &Root::new("/lutris", Store::Lutris),
+                Some("dir"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+
+        assert_eq!(
+            velcro::hash_set![
+                (s("/steam/200/save.dat"), false),
+                (s("/steam/201/save.dat"), false),
+                (s("/steam/202/save.dat"), false),
+            ],
+            parsed_raw(parse_paths(
+                "<root>/<storeGameId>/save.dat",
+                &entry,
+                &Root::new("/steam", Store::Steam),
+                Some("dir"),
+                None,
+                &ids,
+                &manifest_dir,
+                Some(&shortcut),
+                Os::Windows,
+            ))
+        );
+
+        // Unsupported stores drop `<storeGameId>` paths.
+        assert_eq!(
+            HashSet::new(),
+            parsed_raw(parse_paths(
+                "<root>/<storeGameId>/save.dat",
+                &entry,
+                &Root::new("/epic", Store::Epic),
+                Some("dir"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+        assert_eq!(
+            HashSet::new(),
+            parsed_raw(parse_paths(
+                "<root>/<storeGameId>/save.dat",
+                &entry,
+                &Root::new("/other", Store::Other),
+                Some("dir"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+
+        // Missing Lutris ID drops `<storeGameId>` path.
+        let empty_game = Game::default();
+        let empty_ids = empty_game.all_ids();
+        assert_eq!(
+            HashSet::new(),
+            parsed_raw(parse_paths(
+                "<root>/<storeGameId>/save.dat",
+                &entry,
+                &Root::new("/lutris", Store::Lutris),
+                Some("dir"),
+                None,
+                &empty_ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn parse_paths_windows_saved_games_and_virtualstore() {
+        let root = Root::new("C:/Games", Store::Other);
+        let manifest_dir = StrictPath::new("C:/manifest");
+        let game = Game::default();
+        let ids = game.all_ids();
+        let entry = GameFileEntry::default();
+
+        if let Some(saved_games) = CommonPath::SavedGames.get_globbable() {
+            let forward = parsed_raw(parse_paths(
+                "<home>/Saved Games/MyGame/save.dat",
+                &entry,
+                &root,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ));
+            assert!(forward.contains(&(format!("{saved_games}/MyGame/save.dat"), false)));
+
+            let backward = parsed_raw(parse_paths(
+                "<home>\\Saved Games\\MyGame\\save.dat",
+                &entry,
+                &root,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ));
+            assert!(backward.contains(&(format!("{saved_games}/MyGame\\save.dat"), false)));
+        }
+
+        let data_local = CommonPath::DataLocal.get_globbable().unwrap();
+
+        let pf = parsed_raw(parse_paths(
+            "C:/Program Files/MyGame/save.dat",
+            &entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Windows,
+        ));
+        assert!(pf.contains(&(s("C:/Program Files/MyGame/save.dat"), false)));
+        assert!(pf.contains(&(
+            format!("{data_local}/VirtualStore/Program Files/MyGame/save.dat"),
+            false
+        )));
+
+        let pf86 = parsed_raw(parse_paths(
+            "C:\\Program Files (x86)\\MyGame\\save.dat",
+            &entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Windows,
+        ));
+        assert!(pf86.contains(&(
+            format!("{data_local}/VirtualStore/Program Files (x86)/MyGame\\save.dat"),
+            false
+        )));
+
+        let prog_data = parsed_raw(parse_paths(
+            "<winProgramData>/MyGame/save.dat",
+            &entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Windows,
+        ));
+        assert!(prog_data.contains(&(s("C:/ProgramData/MyGame/save.dat"), false)));
+        assert!(prog_data.contains(&(format!("{data_local}/VirtualStore/ProgramData/MyGame/save.dat"), false)));
+
+        let win_dir = parsed_raw(parse_paths(
+            "<winDir>/MyGame/save.dat",
+            &entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Windows,
+        ));
+        assert!(win_dir.contains(&(s("C:/Windows/MyGame/save.dat"), false)));
+        assert!(win_dir.contains(&(format!("{data_local}/VirtualStore/Windows/MyGame/save.dat"), false)));
+
+        // Non-C drive and non-virtualized C directories do not expand to VirtualStore.
+        let other_drive = parsed_raw(parse_paths(
+            "D:/Program Files/MyGame/save.dat",
+            &entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Windows,
+        ));
+        assert!(!other_drive.iter().any(|(p, _)| p.contains("VirtualStore")));
+
+        let non_virtualized = parsed_raw(parse_paths(
+            "C:/Games/MyGame/save.dat",
+            &entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Windows,
+        ));
+        assert!(!non_virtualized.iter().any(|(p, _)| p.contains("VirtualStore")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn parse_paths_linux_flatpak_expansions() {
+        let home = CommonPath::Home.get_globbable().unwrap();
+        let entry = GameFileEntry::default();
+        let manifest_dir = StrictPath::new("/manifest");
+        let mut game = Game::default();
+        game.id.flatpak = Some(s("org.example.Game"));
+        let ids = game.all_ids();
+
+        for (suffix, store) in [
+            (root::Faugus::FLATPAK_SUFFIX, Store::Faugus),
+            (root::Heroic::FLATPAK_SUFFIX, Store::Heroic),
+            (root::Lutris::FLATPAK_SUFFIX_DATA, Store::Lutris),
+            (root::Lutris::FLATPAK_SUFFIX_CONFIG, Store::Lutris),
+        ] {
+            let root = Root::new(format!("/home/user/{suffix}"), store);
+            let root_glob = root.path().globbable();
+
+            let data_paths = parsed_raw(parse_paths(
+                "<xdgData>/game/save.dat",
+                &entry,
+                &root,
+                Some("game"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Linux,
+            ));
+            assert!(data_paths.contains(&(format!("{root_glob}/../../data/game/save.dat"), true)));
+
+            let config_paths = parsed_raw(parse_paths(
+                "<xdgConfig>/game/cfg.ini",
+                &entry,
+                &root,
+                Some("game"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Linux,
+            ));
+            assert!(config_paths.contains(&(format!("{root_glob}/../../config/game/cfg.ini"), true)));
+        }
+
+        // Steam Flatpak root expansion.
+        let steam_root = Root::new(format!("/home/user/{}", root::Steam::FLATPAK_SUFFIX), Store::Steam);
+        let steam_glob = steam_root.path().globbable();
+        let steam_data = parsed_raw(parse_paths(
+            "<xdgData>/game/save.dat",
+            &entry,
+            &steam_root,
+            Some("game"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(steam_data.contains(&(format!("{steam_glob}../../.local/share/game/save.dat"), true)));
+        let steam_config = parsed_raw(parse_paths(
+            "<xdgConfig>/game/cfg.ini",
+            &entry,
+            &steam_root,
+            Some("game"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(steam_config.contains(&(format!("{steam_glob}../../.config/game/cfg.ini"), true)));
+
+        // Default XDG fallback + game Flatpak ID under host home and Store::OtherHome.
+        let other_home = Root::new("/alt-home", Store::OtherHome);
+        let xdg_data = parsed_raw(parse_paths(
+            "<xdgData>/game/save.dat",
+            &entry,
+            &other_home,
+            Some("game"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(xdg_data.contains(&(format!("{home}/.local/share/game/save.dat"), true)));
+        assert!(xdg_data.contains(&(format!("{home}/.var/app/org.example.Game/data/game/save.dat"), true)));
+        assert!(xdg_data.contains(&(s("/alt-home/.var/app/org.example.Game/data/game/save.dat"), true)));
+
+        let xdg_config = parsed_raw(parse_paths(
+            "<xdgConfig>/game/cfg.ini",
+            &entry,
+            &other_home,
+            Some("game"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(xdg_config.contains(&(format!("{home}/.config/game/cfg.ini"), true)));
+        assert!(xdg_config.contains(&(format!("{home}/.var/app/org.example.Game/config/game/cfg.ini"), true)));
+        assert!(xdg_config.contains(&(s("/alt-home/.var/app/org.example.Game/config/game/cfg.ini"), true)));
+    }
+
+    #[test]
+    fn parse_paths_steam_shortcut_start_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let start_dir = StrictPath::from(tmp.path());
+        let interpreted = start_dir.interpret().unwrap();
+        let shortcut = SteamShortcut {
+            id: 999,
+            start_dir: Some(start_dir),
+            exe: None,
+        };
+        let root = Root::new("/steam", Store::Steam);
+        let manifest_dir = StrictPath::new("/manifest");
+        let game = Game::default();
+        let ids = game.all_ids();
+        let entry = GameFileEntry::default();
+
+        let with_shortcut = parsed_raw(parse_paths(
+            "<base>/save.dat",
+            &entry,
+            &root,
+            Some("game"),
+            None,
+            &ids,
+            &manifest_dir,
+            Some(&shortcut),
+            Os::Windows,
+        ));
+        assert!(with_shortcut.contains(&(format!("{interpreted}/save.dat"), false)));
+
+        let without_shortcut = parsed_raw(parse_paths(
+            "<base>/save.dat",
+            &entry,
+            &root,
+            Some("game"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Windows,
+        ));
+        assert_eq!(HashSet::new(), without_shortcut);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn parse_paths_steam_proton_compatdata_and_uplay() {
+        use crate::resource::manifest::GameFileConstraint;
+
+        let mut game = Game::default();
+        game.steam.id = Some(100);
+        game.id.steam_extra.insert(200);
+        let ids = game.all_ids();
+        let shortcut = SteamShortcut {
+            id: 300,
+            start_dir: None,
+            exe: None,
+        };
+        let root = Root::new("/steam", Store::Steam);
+        let manifest_dir = StrictPath::new("/manifest");
+
+        let appdata = parsed_raw(parse_paths(
+            "<winAppData>/MyGame/save.dat",
+            &GameFileEntry::default(),
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            Some(&shortcut),
+            Os::Linux,
+        ));
+        for id in [100, 200, 300] {
+            let prefix = format!("/steam/steamapps/compatdata/{id}/pfx/drive_c");
+            assert!(appdata.contains(&(
+                format!("{prefix}/users/steamuser/AppData/Roaming/MyGame/save.dat"),
+                false
+            )));
+            assert!(appdata.contains(&(
+                format!("{prefix}/users/steamuser/Application Data/MyGame/save.dat"),
+                false
+            )));
+        }
+
+        let uplay_entry = GameFileEntry {
+            when: BTreeSet::from([GameFileConstraint {
+                os: None,
+                store: Some(Store::Uplay),
+            }]),
+            ..Default::default()
+        };
+        let expected_uplay = s(
+            "/steam/steamapps/compatdata/100/pfx/drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/savegames/*/42",
+        );
+
+        let with_uplay = parsed_raw(parse_paths(
+            "<root>/savegames/<storeUserId>/42",
+            &uplay_entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(with_uplay.contains(&(expected_uplay.clone(), true)));
+
+        let without_uplay = parsed_raw(parse_paths(
+            "<root>/savegames/<storeUserId>/42",
+            &GameFileEntry::default(),
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(!without_uplay.contains(&(expected_uplay, true)));
+    }
+
+    #[test]
+    fn parse_paths_other_wine_includes_winxp_aliases() {
+        let root = Root::new("/wine", Store::OtherWine);
+        let manifest_dir = StrictPath::new("/manifest");
+        let game = Game::default();
+        let ids = game.all_ids();
+        let entry = GameFileEntry::default();
+
+        let docs = parsed_raw(parse_paths(
+            "<winDocuments>/MyGame/save.dat",
+            &entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(docs.contains(&(s("/wine/drive_*/users/*/Documents/MyGame/save.dat"), false)));
+        assert!(docs.contains(&(s("/wine/drive_*/users/*/My Documents/MyGame/save.dat"), false)));
+
+        let appdata = parsed_raw(parse_paths(
+            "<winAppData>/MyGame/save.dat",
+            &entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(appdata.contains(&(s("/wine/drive_*/users/*/AppData/Roaming/MyGame/save.dat"), false)));
+        assert!(appdata.contains(&(s("/wine/drive_*/users/*/Application Data/MyGame/save.dat"), false)));
+
+        let local_appdata = parsed_raw(parse_paths(
+            "<winLocalAppData>/MyGame/save.dat",
+            &entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(local_appdata.contains(&(s("/wine/drive_*/users/*/AppData/Local/MyGame/save.dat"), false)));
+        assert!(local_appdata.contains(&(
+            s("/wine/drive_*/users/*/Local Settings/Application Data/MyGame/save.dat"),
+            false
+        )));
+
+        let local_low = parsed_raw(parse_paths(
+            "<winLocalAppDataLow>/MyGame/save.dat",
+            &entry,
+            &root,
+            Some("MyGame"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(local_low.contains(&(s("/wine/drive_*/users/*/AppData/LocalLow/MyGame/save.dat"), false)));
+    }
+
+    #[test]
+    fn parse_paths_filters_unmatched_placeholders() {
+        let root = Root::new("/root", Store::Other);
+        let manifest_dir = StrictPath::new("/manifest");
+        let game = Game::default();
+        let ids = game.all_ids();
+        let entry = GameFileEntry::default();
+
+        assert_eq!(
+            HashSet::new(),
+            parsed_raw(parse_paths(
+                "<root>/<unknownPlaceholder>/save.dat",
+                &entry,
+                &root,
+                Some("game"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+        assert_eq!(
+            HashSet::new(),
+            parsed_raw(parse_paths(
+                "<base>/save.dat",
+                &entry,
+                &root,
+                Some("game"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+        assert_eq!(
+            HashSet::new(),
+            parsed_raw(parse_paths(
+                "<root>/<game>/save.dat",
+                &entry,
+                &root,
+                None::<&str>,
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+    }
+
+    #[test]
+    fn can_scan_game_for_backup_with_steam_cloud_screenshots_and_proton_reg() {
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path();
+
+        let cloud = steam_root.join("userdata/123/4200/remote/cloud.sav");
+        let screenshot = steam_root.join("userdata/123/760/remote/4200/screenshots/shot.jpg");
+        let proton_reg = steam_root.join("steamapps/compatdata/4200/pfx/user.reg");
+
+        std::fs::create_dir_all(cloud.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(screenshot.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(proton_reg.parent().unwrap()).unwrap();
+        std::fs::write(&cloud, "cloud").unwrap();
+        std::fs::write(&screenshot, "shot").unwrap();
+        std::fs::write(&proton_reg, "reg").unwrap();
+
+        let cloud_key = StrictPath::from(cloud).interpreted().unwrap().rendered();
+        let shot_key = StrictPath::from(screenshot).interpreted().unwrap().rendered();
+        let reg_key = StrictPath::from(proton_reg).interpreted().unwrap().rendered();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            steam-game:
+              steam:
+                id: 4200
+              registry:
+                HKEY_CURRENT_USER/Software/Ludusavi/fake: {}
+            steam-game-no-reg:
+              steam:
+                id: 4200
+            "#,
+        )
+        .unwrap();
+
+        let roots = &[Root::new(StrictPath::from(steam_root), Store::Steam)];
+
+        // Screenshots included + registry present -> finds cloud save, screenshot, and Proton .reg.
+        let scan_all = scan_game_for_backup(
+            &manifest.0["steam-game"],
+            "steam-game",
+            roots,
+            &StrictPath::from(steam_root),
+            &Launchers::default(),
+            &BackupFilter {
+                exclude_store_screenshots: false,
+                ..Default::default()
+            },
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            None,
+            &[],
+            false,
+            &Default::default(),
+            ONLY_CONSTRUCTIVE,
+        );
+        assert_eq!(
+            velcro::hash_set![cloud_key.clone(), shot_key.clone(), reg_key.clone()],
+            scan_all.found_files.keys().cloned().collect()
+        );
+
+        // Screenshots excluded -> omits screenshot while keeping cloud save and Proton .reg.
+        let scan_no_shots = scan_game_for_backup(
+            &manifest.0["steam-game"],
+            "steam-game",
+            roots,
+            &StrictPath::from(steam_root),
+            &Launchers::default(),
+            &BackupFilter {
+                exclude_store_screenshots: true,
+                ..Default::default()
+            },
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            None,
+            &[],
+            false,
+            &Default::default(),
+            ONLY_CONSTRUCTIVE,
+        );
+        assert_eq!(
+            velcro::hash_set![cloud_key.clone(), reg_key],
+            scan_no_shots.found_files.keys().cloned().collect()
+        );
+
+        // Without manifest registry entries -> skips Proton .reg.
+        let scan_no_reg = scan_game_for_backup(
+            &manifest.0["steam-game-no-reg"],
+            "steam-game-no-reg",
+            roots,
+            &StrictPath::from(steam_root),
+            &Launchers::default(),
+            &BackupFilter::default(),
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            None,
+            &[],
+            false,
+            &Default::default(),
+            ONLY_CONSTRUCTIVE,
+        );
+        assert_eq!(
+            velcro::hash_set![cloud_key, shot_key],
+            scan_no_reg.found_files.keys().cloned().collect()
+        );
+    }
+
+    #[test]
+    fn can_scan_game_for_backup_merges_tags_across_overlapping_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let save_path = tmp.path().join("mygame/save.txt");
+        std::fs::create_dir_all(save_path.parent().unwrap()).unwrap();
+        std::fs::write(&save_path, "hello").unwrap();
+
+        let expected_key = StrictPath::from(save_path).interpreted().unwrap().rendered();
+        let manifest = Manifest::load_from_string(
+            r#"
+            mygame:
+              files:
+                <root>/<game>/save.txt:
+                  tags:
+                    - config
+                <root>/<game>:
+                  tags:
+                    - save
+            "#,
+        )
+        .unwrap();
+
+        let roots = &[Root::new(StrictPath::from(tmp.path()), Store::Other)];
+        let scan = scan_game_for_backup(
+            &manifest.0["mygame"],
+            "mygame",
+            roots,
+            &StrictPath::from(tmp.path()),
+            &Launchers::default(),
+            &BackupFilter::default(),
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            None,
+            &[],
+            false,
+            &Default::default(),
+            ONLY_CONSTRUCTIVE,
+        );
+
+        assert_eq!(
+            Some(&BTreeSet::from([Tag::Save, Tag::Config])),
+            scan.found_files.get(&expected_key).map(|f| &f.tags)
+        );
+    }
+
+    #[test]
+    fn can_scan_game_for_backup_marks_removed_and_suppresses_redirected_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live_path = tmp.path().join("mygame/present.txt");
+        std::fs::create_dir_all(live_path.parent().unwrap()).unwrap();
+        std::fs::write(&live_path, "a").unwrap();
+
+        let live_key = StrictPath::from(live_path).interpreted().unwrap().rendered();
+        let live_hash = live_key.sha1();
+        let missing_key = StrictPath::from(tmp.path())
+            .interpreted()
+            .unwrap()
+            .rendered()
+            .joined("mygame/gone.txt")
+            .rendered();
+        let redirected_target = StrictPath::from(tmp.path())
+            .interpreted()
+            .unwrap()
+            .rendered()
+            .joined("redirected/present.txt")
+            .rendered();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            mygame:
+              files:
+                <root>/<game>: {}
+            "#,
+        )
+        .unwrap();
+        let roots = &[Root::new(StrictPath::from(tmp.path()), Store::Other)];
+
+        let previous = LatestBackup {
+            scan: ScanInfo {
+                found_files: hash_map! {
+                    StrictPath::new("/backup/mygame/present.txt"): ScannedFile {
+                        size: 1,
+                        hash: live_hash,
+                        original_path: Some(live_key.clone()),
+                        ..Default::default()
+                    },
+                    StrictPath::new("/backup/mygame/gone.txt"): ScannedFile {
+                        size: 5,
+                        hash: s("deadbeef"),
+                        original_path: Some(missing_key.clone()),
+                        ..Default::default()
+                    },
+                },
+                ..Default::default()
+            },
+            when: chrono::Utc::now(),
+            registry_content: None,
+        };
+
+        // Without redirect: present file is Same, missing file is marked Removed.
+        let scan = scan_game_for_backup(
+            &manifest.0["mygame"],
+            "mygame",
+            roots,
+            &StrictPath::from(tmp.path()),
+            &Launchers::default(),
+            &BackupFilter::default(),
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            Some(&previous),
+            &[],
+            false,
+            &Default::default(),
+            ONLY_CONSTRUCTIVE,
+        );
+        assert_eq!(
+            Some(ScanChange::Same),
+            scan.found_files.get(&live_key).map(|f| f.change)
+        );
+        assert_eq!(
+            Some(&ScannedFile {
+                change: ScanChange::Removed,
+                size: 0,
+                hash: s(""),
+                redirected: None,
+                original_path: None,
+                ignored: false,
+                container: None,
+                tags: Default::default(),
+            }),
+            scan.found_files.get(&missing_key)
+        );
+
+        // With backup redirect on live_key: live_key is New with redirect and NOT falsely marked Removed.
+        let scan_redirected = scan_game_for_backup(
+            &manifest.0["mygame"],
+            "mygame",
+            roots,
+            &StrictPath::from(tmp.path()),
+            &Launchers::default(),
+            &BackupFilter::default(),
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            Some(&previous),
+            &[RedirectConfig {
+                kind: RedirectKind::Backup,
+                source: live_key.clone(),
+                target: redirected_target.clone(),
+            }],
+            false,
+            &Default::default(),
+            ONLY_CONSTRUCTIVE,
+        );
+        assert_eq!(
+            Some(ScanChange::New),
+            scan_redirected.found_files.get(&live_key).map(|f| f.change)
+        );
+        assert_eq!(
+            Some(Some(redirected_target)),
+            scan_redirected.found_files.get(&live_key).map(|f| f.redirected.clone())
+        );
+        assert_eq!(
+            Some(ScanChange::Removed),
+            scan_redirected.found_files.get(&missing_key).map(|f| f.change)
+        );
+    }
+
+    #[test]
+    fn prepare_backup_target_creates_dirs_and_rejects_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let nested_dir = StrictPath::from(tmp.path().join("nested/backup"));
+        assert_eq!(Ok(()), prepare_backup_target(&nested_dir));
+        assert!(nested_dir.is_dir());
+        assert_eq!(Ok(()), prepare_backup_target(&nested_dir));
+
+        let regular_file = StrictPath::from(tmp.path().join("regular.txt"));
+        std::fs::write(regular_file.as_std_path_buf().unwrap(), "data").unwrap();
+        assert_eq!(
+            Err(Error::CannotPrepareBackupTarget {
+                path: regular_file.clone(),
+            }),
+            prepare_backup_target(&regular_file)
+        );
+
+        let child_of_file = regular_file.joined("child");
+        assert_eq!(
+            Err(Error::CannotPrepareBackupTarget {
+                path: child_of_file.clone(),
+            }),
+            prepare_backup_target(&child_of_file)
+        );
+    }
+
+    #[test]
+    fn compare_games_by_name_size_and_status() {
+        use std::cmp::Ordering;
+
+        use crate::scan::layout::{Backup, FullBackup};
+
+        let mut config = Config::default();
+        config.disable_game_for_backup("disabled-new");
+        config.disable_game_for_backup("disabled-unknown");
+        config.disable_game_for_restore("disabled-restore-new");
+
+        let empty = ScanInfo::default();
+
+        // SortKey::Name: case-insensitive, then case-sensitive tie-break, using display titles.
+        assert_eq!(
+            Ordering::Less,
+            compare_games(SortKey::Name, &config, "alpha", &empty, None, "Beta", &empty, None)
+        );
+        assert_eq!(
+            Ordering::Greater,
+            compare_games(SortKey::Name, &config, "Bravo", &empty, None, "alpha", &empty, None)
+        );
+        assert_eq!(
+            Ordering::Less,
+            compare_games(SortKey::Name, &config, "Alpha", &empty, None, "alpha", &empty, None)
+        );
+        assert_eq!(
+            Ordering::Equal,
+            compare_games(SortKey::Name, &config, "alpha", &empty, None, "alpha", &empty, None)
+        );
+
+        // SortKey::Size: accounts for BackupInfo failures and discarded backups, then tie-breaks by game_name.
+        let f1 = StrictPath::new("/f1");
+        let f2 = StrictPath::new("/f2");
+        let f3 = StrictPath::new("/f3");
+        let size_b = ScanInfo {
+            game_name: s("game-b"),
+            found_files: hash_map! {
+                f1.clone(): ScannedFile::with_change(60, "h1", ScanChange::New),
+                f2: ScannedFile::with_change(40, "h2", ScanChange::New),
+            },
+            ..Default::default()
+        };
+        let size_a = ScanInfo {
+            game_name: s("game-a"),
+            found_files: hash_map! {
+                f3: ScannedFile::with_change(70, "h3", ScanChange::New),
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            Ordering::Greater,
+            compare_games(SortKey::Size, &config, "x", &size_b, None, "y", &size_a, None)
+        );
+
+        let fail_60 = BackupInfo {
+            failed_files: hash_map! { f1: BackupError::Test },
+            ..Default::default()
+        };
+        assert_eq!(
+            Ordering::Less,
+            compare_games(SortKey::Size, &config, "x", &size_b, Some(&fail_60), "y", &size_a, None)
+        );
+
+        let equal_size_b = ScanInfo {
+            game_name: s("game-b"),
+            found_files: hash_map! {
+                StrictPath::new("/eq"): ScannedFile::with_change(70, "h4", ScanChange::New),
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            Ordering::Greater,
+            compare_games(SortKey::Size, &config, "a", &equal_size_b, None, "z", &size_a, None)
+        );
+
+        let discarded = BackupInfo {
+            discarded: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            Ordering::Less,
+            compare_games(
+                SortKey::Size,
+                &config,
+                "x",
+                &size_b,
+                Some(&discarded),
+                "y",
+                &size_a,
+                None
+            )
+        );
+
+        // SortKey::Status: disabled games demote to Same, while Unknown stays Unknown.
+        let enabled_new = ScanInfo {
+            game_name: s("enabled-new"),
+            found_files: hash_map! {
+                "a".into(): ScannedFile::with_change(1, "h1", ScanChange::New),
+            },
+            ..Default::default()
+        };
+        let enabled_diff = ScanInfo {
+            game_name: s("enabled-diff"),
+            found_files: hash_map! {
+                "a".into(): ScannedFile::with_change(1, "h1", ScanChange::Different),
+            },
+            ..Default::default()
+        };
+        let enabled_same = ScanInfo {
+            game_name: s("enabled-same"),
+            found_files: hash_map! {
+                "a".into(): ScannedFile::with_change(1, "h1", ScanChange::Same),
+            },
+            ..Default::default()
+        };
+        let disabled_new = ScanInfo {
+            game_name: s("disabled-new"),
+            found_files: hash_map! {
+                "a".into(): ScannedFile::with_change(1, "h1", ScanChange::New),
+            },
+            ..Default::default()
+        };
+        let disabled_unknown = ScanInfo {
+            game_name: s("disabled-unknown"),
+            ..Default::default()
+        };
+        let disabled_restore_new = ScanInfo {
+            game_name: s("disabled-restore-new"),
+            found_files: hash_map! {
+                "a".into(): ScannedFile::with_change(1, "h1", ScanChange::New),
+            },
+            backup: Some(Backup::Full(FullBackup::default())),
+            ..Default::default()
+        };
+        let enabled_restore_diff = ScanInfo {
+            game_name: s("enabled-restore-diff"),
+            found_files: hash_map! {
+                "a".into(): ScannedFile::with_change(1, "h1", ScanChange::Different),
+            },
+            backup: Some(Backup::Full(FullBackup::default())),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            Ordering::Less,
+            compare_games(
+                SortKey::Status,
+                &config,
+                "x",
+                &enabled_new,
+                None,
+                "y",
+                &enabled_diff,
+                None
+            )
+        );
+        // disabled-new (demoted to Same) sorts after enabled-diff (Different).
+        assert_eq!(
+            Ordering::Greater,
+            compare_games(
+                SortKey::Status,
+                &config,
+                "x",
+                &disabled_new,
+                None,
+                "y",
+                &enabled_diff,
+                None
+            )
+        );
+        // disabled-new (demoted to Same) ties with enabled-same (Same) and breaks by game_name.
+        assert_eq!(
+            Ordering::Less,
+            compare_games(
+                SortKey::Status,
+                &config,
+                "z",
+                &disabled_new,
+                None,
+                "a",
+                &enabled_same,
+                None
+            )
+        );
+        // disabled-unknown remains Unknown and sorts after enabled-same (Same).
+        assert_eq!(
+            Ordering::Greater,
+            compare_games(
+                SortKey::Status,
+                &config,
+                "a",
+                &disabled_unknown,
+                None,
+                "z",
+                &enabled_same,
+                None
+            )
+        );
+        // Restore-mode disabled game demotes to Same based on restore ignored_games.
+        assert_eq!(
+            Ordering::Greater,
+            compare_games(
+                SortKey::Status,
+                &config,
+                "x",
+                &disabled_restore_new,
+                None,
+                "y",
+                &enabled_restore_diff,
+                None
+            )
         );
     }
 }

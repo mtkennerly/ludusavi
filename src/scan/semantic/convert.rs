@@ -386,6 +386,8 @@ fn strip_known_folder_alias(lower: &str, original: &str, alias: &str) -> Option<
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+
     use super::*;
 
     fn make_known_folders() -> KnownFolders {
@@ -608,5 +610,126 @@ mod tests {
         let result = wine_physical_to_semantic(&physical, &prefix, Some("steamuser")).unwrap();
         assert_eq!(result.base, semantic::Base::WinDocuments);
         assert_eq!(result.tail, "Game/save.dat");
+    }
+
+    #[test]
+    fn windows_heuristic_user_path_fallback() {
+        let empty_kf = KnownFolders::default();
+
+        for (raw, expected_base, expected_tail) in [
+            (
+                "C:/Users/Bob/Saved Games/Game/save.dat",
+                semantic::Base::WinSavedGames,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Users/Bob/My Documents/Game/save.dat",
+                semantic::Base::WinDocuments,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Users/Bob/Documents/Game/save.dat",
+                semantic::Base::WinDocuments,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Users/Bob/AppData/LocalLow/Game/save.dat",
+                semantic::Base::WinLocalAppDataLow,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Users/Bob/AppData/Local/Low/Game/save.dat",
+                semantic::Base::WinLocalAppDataLow,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Users/Bob/Local Settings/Application Data/Low/Game/save.dat",
+                semantic::Base::WinLocalAppDataLow,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Users/Bob/AppData/Local/Game/save.dat",
+                semantic::Base::WinLocalAppData,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Users/Bob/Local Settings/Application Data/Game/save.dat",
+                semantic::Base::WinLocalAppData,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Users/Bob/AppData/Roaming/Game/save.dat",
+                semantic::Base::WinAppData,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Users/Bob/Application Data/Game/save.dat",
+                semantic::Base::WinAppData,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Users/Bob/CustomFolder/save.dat",
+                semantic::Base::WinHome,
+                "CustomFolder/save.dat",
+            ),
+        ] {
+            let result = windows_physical_to_semantic(&StrictPath::new(raw), &empty_kf).unwrap();
+            assert_eq!(expected_base, result.base, "path: {raw}");
+            assert_eq!(expected_tail, result.tail, "path: {raw}");
+        }
+    }
+
+    #[test]
+    fn wine_windir() {
+        let prefix = StrictPath::new("/home/deck/Prefixes/Game");
+        let physical = StrictPath::new("/home/deck/Prefixes/Game/drive_c/Windows/System32/config.dat");
+        let result = wine_physical_to_semantic(&physical, &prefix, None).unwrap();
+        assert_eq!(semantic::Base::WinDir, result.base);
+        assert_eq!("System32/config.dat", result.tail);
+    }
+
+    #[test]
+    fn wine_drive_c_other() {
+        let prefix = StrictPath::new("/home/deck/Prefixes/Game");
+        let physical = StrictPath::new("/home/deck/Prefixes/Game/drive_c/Games/MyGame/save.dat");
+        let result = wine_physical_to_semantic(&physical, &prefix, Some("steamuser")).unwrap();
+        assert_eq!(semantic::Base::WinDrive('c'), result.base);
+        assert_eq!("Games/MyGame/save.dat", result.tail);
+    }
+
+    #[test]
+    fn wine_user_other_falls_back_to_win_home() {
+        let prefix = StrictPath::new("/home/deck/Prefixes/Game");
+        let physical = StrictPath::new("/home/deck/Prefixes/Game/drive_c/users/steamuser/MyGame/save.dat");
+        let result = wine_physical_to_semantic(&physical, &prefix, Some("steamuser")).unwrap();
+        assert_eq!(semantic::Base::WinHome, result.base);
+        assert_eq!("MyGame/save.dat", result.tail);
+    }
+
+    #[test]
+    fn wine_exact_known_folders_with_no_tail_return_none() {
+        let prefix = StrictPath::new("/home/deck/Prefixes/Game");
+
+        for raw in [
+            "/home/deck/Prefixes/Game/drive_c/users/Public",
+            "/home/deck/Prefixes/Game/drive_c/ProgramData",
+            "/home/deck/Prefixes/Game/drive_c/Windows",
+            "/home/deck/Prefixes/Game/drive_c/users/steamuser",
+            "/home/deck/Prefixes/Game/drive_c",
+            "/home/deck/Prefixes/Game/drive_d",
+        ] {
+            assert_eq!(
+                None,
+                wine_physical_to_semantic(&StrictPath::new(raw), &prefix, Some("steamuser")),
+                "path: {raw}"
+            );
+        }
+
+        // Exact user known-folder alias has no tail and does not match the alias itself.
+        assert_eq!(None, strip_known_folder_alias("documents", "Documents", "documents"));
+        assert_eq!(
+            None,
+            strip_known_folder_alias("appdata/roaming", "AppData/Roaming", "appdata/roaming")
+        );
     }
 }

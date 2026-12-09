@@ -591,4 +591,190 @@ mod tests {
         assert_eq!(ht.undo(), "b");
         assert_eq!(ht.undo(), "b");
     }
+
+    #[test]
+    fn text_history_constructors_reset_and_apply() {
+        let mut raw = TextHistory::raw("alpha");
+        assert_eq!(raw.current(), "alpha");
+        raw.push("beta");
+        raw.apply(Shortcut::Undo);
+        assert_eq!(raw.current(), "alpha");
+        raw.apply(Shortcut::Redo);
+        assert_eq!(raw.current(), "beta");
+
+        raw.initialize("reset".to_string());
+        assert_eq!(raw.current(), "reset");
+        assert_eq!(raw.undo(), "reset");
+        assert_eq!(raw.redo(), "reset");
+
+        raw.push("changed");
+        raw.clear();
+        assert_eq!(raw.current(), "");
+        assert_eq!(raw.undo(), "");
+        assert_eq!(raw.redo(), "");
+
+        let path = StrictPath::new("/tmp/saves".to_string());
+        let from_path = TextHistory::path(&path);
+        assert_eq!(from_path.current(), "/tmp/saves");
+    }
+
+    #[test]
+    fn shortcut_applies_to_all_field_types() {
+        let mut strict = StrictPath::new("first".to_string());
+        let mut history = TextHistory::raw("first");
+        history.push("second");
+        strict.reset("second".to_string());
+
+        Shortcut::from(crate::gui::undoable::Action::Undo).apply_to_strict_path_field(&mut strict, &mut history);
+        assert_eq!(strict.raw(), "first");
+        Shortcut::from(crate::gui::undoable::Action::Redo).apply_to_strict_path_field(&mut strict, &mut history);
+        assert_eq!(strict.raw(), "second");
+
+        // Option<StrictPath>: empty string clears to None, non-empty creates or resets Some.
+        let mut opt_history = TextHistory::raw("");
+        opt_history.push("db1.sqlite");
+        opt_history.push("db2.sqlite");
+        let mut opt_path = Some(StrictPath::new("db2.sqlite".to_string()));
+
+        Shortcut::Undo.apply_to_option_strict_path_field(&mut opt_path, &mut opt_history);
+        assert_eq!(opt_path.as_ref().map(|p| p.raw()), Some("db1.sqlite"));
+
+        Shortcut::Undo.apply_to_option_strict_path_field(&mut opt_path, &mut opt_history);
+        assert!(opt_path.is_none());
+
+        Shortcut::Redo.apply_to_option_strict_path_field(&mut opt_path, &mut opt_history);
+        assert_eq!(opt_path.as_ref().map(|p| p.raw()), Some("db1.sqlite"));
+
+        Shortcut::Redo.apply_to_option_strict_path_field(&mut opt_path, &mut opt_history);
+        assert_eq!(opt_path.as_ref().map(|p| p.raw()), Some("db2.sqlite"));
+
+        // RegistryItem field.
+        let mut reg = RegistryItem::new("HKCU/B".to_string());
+        let mut reg_history = TextHistory::raw("HKCU/A");
+        reg_history.push("HKCU/B");
+        Shortcut::Undo.apply_to_registry_path_field(&mut reg, &mut reg_history);
+        assert_eq!(reg.raw(), "HKCU/A");
+        Shortcut::Redo.apply_to_registry_path_field(&mut reg, &mut reg_history);
+        assert_eq!(reg.raw(), "HKCU/B");
+
+        // String field.
+        let mut text = "two".to_string();
+        let mut str_history = TextHistory::raw("one");
+        str_history.push("two");
+        Shortcut::Undo.apply_to_string_field(&mut text, &mut str_history);
+        assert_eq!(text, "one");
+        Shortcut::Redo.apply_to_string_field(&mut text, &mut str_history);
+        assert_eq!(text, "two");
+    }
+
+    #[test]
+    fn text_histories_new_add_custom_game_and_clear_modal_fields() {
+        use crate::resource::{
+            config::{RedirectConfig, RedirectKind, Root, SecondaryManifestConfig, root},
+            manifest::Store,
+        };
+
+        let mut config = Config::default();
+        config.backup.path = StrictPath::new("/backup".to_string());
+        config.restore.path = StrictPath::new("/restore".to_string());
+        config.apps.rclone.path = StrictPath::new("/usr/bin/rclone".to_string());
+        config.apps.rclone.arguments = "--transfers 2".to_string();
+        config.cloud.path = "cloud-dir".to_string();
+        config.cloud.remote = Some(Remote::Custom {
+            id: "my-remote".to_string(),
+        });
+        config.roots = vec![
+            Root::new("/steam", Store::Steam),
+            Root::Lutris(root::Lutris {
+                path: StrictPath::new("/lutris".to_string()),
+                database: Some(StrictPath::new("/lutris/pga.db".to_string())),
+            }),
+        ];
+        config.manifest.secondary = vec![SecondaryManifestConfig::Remote {
+            url: "https://example.com/manifest.yaml".to_string(),
+            enable: true,
+            integration: config::Integration::Extend,
+        }];
+        config.redirects = vec![RedirectConfig {
+            kind: RedirectKind::Bidirectional,
+            source: StrictPath::new("/src".to_string()),
+            target: StrictPath::new("/dst".to_string()),
+        }];
+        config.backup.filter.ignored_paths = vec![StrictPath::new("/ignored".to_string())];
+        config.backup.filter.ignored_registry = vec![RegistryItem::new("HKCU/Ignored".to_string())];
+        config.custom_games = vec![CustomGame {
+            name: "Custom 1".to_string(),
+            alias: Some("Target 1".to_string()),
+            files: vec!["/save1".to_string()],
+            registry: vec!["HKCU/Game".to_string()],
+            install_dir: vec!["GameDir".to_string()],
+            wine_prefix: vec!["/pfx".to_string()],
+            executables: vec!["/bin/game".to_string()],
+            ..Default::default()
+        }];
+
+        let mut histories = TextHistories::new(&config);
+        assert_eq!(histories.backup_target.current(), "/backup");
+        assert_eq!(histories.restore_source.current(), "/restore");
+        assert_eq!(histories.rclone_executable.current(), "/usr/bin/rclone");
+        assert_eq!(histories.rclone_arguments.current(), "--transfers 2");
+        assert_eq!(histories.cloud_path.current(), "cloud-dir");
+        assert_eq!(histories.cloud_remote_id.current(), "my-remote");
+        assert_eq!(histories.roots.len(), 2);
+        assert_eq!(histories.roots[0].path.current(), "/steam");
+        assert_eq!(histories.roots[0].lutris_database.current(), "");
+        assert_eq!(histories.roots[1].path.current(), "/lutris");
+        assert_eq!(histories.roots[1].lutris_database.current(), "/lutris/pga.db");
+        assert_eq!(histories.secondary_manifests.len(), 1);
+        assert_eq!(
+            histories.secondary_manifests[0].current(),
+            "https://example.com/manifest.yaml"
+        );
+        assert_eq!(histories.redirects.len(), 1);
+        assert_eq!(histories.redirects[0].source.current(), "/src");
+        assert_eq!(histories.redirects[0].target.current(), "/dst");
+        assert_eq!(histories.backup_filter_ignored_paths[0].current(), "/ignored");
+        assert_eq!(histories.backup_filter_ignored_registry[0].current(), "HKCU/Ignored");
+
+        assert_eq!(histories.custom_games.len(), 1);
+        assert_eq!(histories.custom_games[0].name.current(), "Custom 1");
+        assert_eq!(histories.custom_games[0].alias.current(), "Target 1");
+        assert_eq!(histories.custom_games[0].files[0].current(), "/save1");
+        assert_eq!(histories.custom_games[0].registry[0].current(), "HKCU/Game");
+        assert_eq!(histories.custom_games[0].install_dir[0].current(), "GameDir");
+        assert_eq!(histories.custom_games[0].wine_prefix[0].current(), "/pfx");
+        assert_eq!(histories.custom_games[0].executables[0].current(), "/bin/game");
+
+        // add_custom_game with alias: None defaults alias history to "".
+        histories.add_custom_game(&CustomGame {
+            name: "Custom 2".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(histories.custom_games.len(), 2);
+        assert_eq!(histories.custom_games[1].name.current(), "Custom 2");
+        assert_eq!(histories.custom_games[1].alias.current(), "");
+
+        // clear_modal_fields clears all modal inputs and resets their histories.
+        histories.modal.url.push("https://dav.example");
+        histories.modal.host.push("example.com");
+        histories.modal.port.push("21");
+        histories.modal.username.push("alice");
+        histories.modal.password.push("secret");
+        histories.clear_modal_fields();
+        assert_eq!(histories.modal.url.current(), "");
+        assert_eq!(histories.modal.host.current(), "");
+        assert_eq!(histories.modal.port.current(), "");
+        assert_eq!(histories.modal.username.current(), "");
+        assert_eq!(histories.modal.password.current(), "");
+        assert_eq!(histories.modal.url.undo(), "");
+    }
+
+    #[test]
+    fn path_appears_valid_rejects_url_schemes() {
+        assert!(path_appears_valid(""));
+        assert!(path_appears_valid("/home/user/saves"));
+        assert!(path_appears_valid("C:/Users/Alice/Games"));
+        assert!(!path_appears_valid("https://example.com/file"));
+        assert!(!path_appears_valid("file:///tmp/save"));
+    }
 }
