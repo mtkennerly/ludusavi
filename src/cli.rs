@@ -119,6 +119,14 @@ pub fn evaluate_games(
     requested: Vec<String>,
     title_finder: &TitleFinder,
 ) -> Result<Vec<String>, Vec<String>> {
+    evaluate_games_with(default, requested, |name, _| title_finder.find_one_by_name(name))
+}
+
+fn evaluate_games_with(
+    default: BTreeSet<String>,
+    requested: Vec<String>,
+    resolve: impl Fn(&str, &BTreeSet<String>) -> Option<String>,
+) -> Result<Vec<String>, Vec<String>> {
     if requested.is_empty() {
         return Ok(default.into_iter().collect());
     }
@@ -127,7 +135,7 @@ pub fn evaluate_games(
     let mut invalid = BTreeSet::new();
 
     for game in requested {
-        match title_finder.find_one_by_name(&game) {
+        match resolve(&game, &default) {
             Some(found) => {
                 valid.insert(found);
             }
@@ -818,8 +826,14 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
             reporter.suppress_overall();
             let layout = BackupLayout::new(path.clone());
             let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-            let games = match evaluate_games(layout.restorable_game_set(), parse_games(games), &title_finder) {
+            let aliases = manifest.aliases();
+            let selected = evaluate_games_with(layout.restorable_game_set(), parse_games(games), |name, discovered| {
+                discovered
+                    .get(name)
+                    .or_else(|| discovered.get(aliases.get(name)?))
+                    .cloned()
+            });
+            let games = match selected {
                 Ok(games) => games,
                 Err(games) => {
                     reporter.trip_unknown_games(games.clone());

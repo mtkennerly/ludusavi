@@ -101,6 +101,73 @@ fn reports_invalid_backups_and_respects_game_selection() {
     assert_eq!(before, snapshot(source.path()));
 }
 
+fn alias_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+    let config = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    fs::write(
+        config.path().join("manifest.yaml"),
+        "Former Name:\n  alias: Current Name\nCurrent Name: {}\n",
+    )
+    .unwrap();
+    (config, source)
+}
+
+fn validate_aliases(config: &Path, source: &Path, names: &[&str]) -> [Output; 2] {
+    let mut command = validate(config);
+    command.args(["--api", "--path"]).arg(source);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", names.join("\n")).unwrap();
+    let stdin = child.wait_with_output().unwrap();
+    let args = command.args(names).stdin(Stdio::null()).output().unwrap();
+    [args, stdin]
+}
+
+#[test]
+fn prefers_discovered_backup_names_over_manifest_aliases() {
+    let (config, source) = alias_fixture();
+    fs::write(backup(source.path(), "Current Name"), b"save").unwrap();
+    backup(source.path(), "Former Name");
+
+    for output in validate_aliases(config.path(), source.path(), &["Former Name", "Current Name"]) {
+        assert_eq!(Some(1), output.status.code(), "{output:?}");
+        assert_report(
+            output,
+            false,
+            json!({
+                "errors": {"someGamesFailed": true},
+                "games": {"Former Name": {"valid": false}, "Current Name": {"valid": true}}
+            }),
+        );
+    }
+}
+
+#[test]
+fn falls_back_to_an_alias_only_for_a_discovered_target() {
+    let (config, source) = alias_fixture();
+
+    for output in validate_aliases(config.path(), source.path(), &["Former Name"]) {
+        assert_report(
+            output,
+            false,
+            json!({"errors": {"unknownGames": ["Former Name"]}, "games": {}}),
+        );
+    }
+
+    fs::write(backup(source.path(), "Current Name"), b"save").unwrap();
+    for output in validate_aliases(config.path(), source.path(), &["Former Name"]) {
+        assert_report(output, true, json!({"games": {"Current Name": {"valid": true}}}));
+    }
+
+    let output = validate(config.path())
+        .arg("--path")
+        .arg(source.path())
+        .args(["Former Name", "Current Name"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!("Current Name", String::from_utf8(output.stdout).unwrap().trim());
+}
+
 #[test]
 fn empty_source_and_unloadable_mappings_have_no_discovered_games() {
     let config = tempfile::tempdir().unwrap();
