@@ -6,7 +6,7 @@ use crate::{
     resource::{
         ResourceFile, SaveableResourceFile,
         cache::{self, Cache},
-        config::{Config, CustomGame, ManifestConfig},
+        config::{Config, CustomGame, Integration, ManifestConfig},
     },
     scan::layout::escape_folder_name,
 };
@@ -178,10 +178,11 @@ pub enum Tag {
     Other,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Secondary {
     pub id: String,
     pub path: StrictPath,
+    pub integration: Integration,
     pub data: Manifest,
 }
 
@@ -754,8 +755,6 @@ impl Manifest {
     }
 
     pub fn add_custom_game(&mut self, custom: CustomGame) {
-        use crate::resource::config::Integration;
-
         if let Some(stored) = self.0.get_mut(&custom.name) {
             match custom.integration {
                 Integration::Override => {
@@ -840,6 +839,7 @@ impl Manifest {
                 self.incorporate_secondary_manifest(Secondary {
                     id: path.render(),
                     path,
+                    integration: Integration::Extend,
                     data: secondary,
                 });
             }
@@ -862,8 +862,10 @@ impl Manifest {
 
             game.normalize_relative_paths();
 
-            if let Some(standard) = self.0.get_mut(&name) {
-                log::debug!("overriding game from secondary manifest: {name}");
+            if secondary.integration == Integration::Extend
+                && let Some(standard) = self.0.get_mut(&name)
+            {
+                log::debug!("extending game from secondary manifest: {name}");
 
                 standard.files.extend(game.files);
                 standard.launch.extend(game.launch);
@@ -895,7 +897,11 @@ impl Manifest {
 
                 standard.sources.insert(Source::Secondary(secondary.id.clone()));
             } else {
-                log::debug!("adding game from secondary manifest: {name}");
+                if self.0.contains_key(&name) {
+                    log::debug!("overriding game from secondary manifest: {name}");
+                } else {
+                    log::debug!("adding game from secondary manifest: {name}");
+                }
 
                 if let Some(folder) = secondary.path.parent().and_then(|x| x.leaf()) {
                     game.install_dir.insert(folder, GameInstallDirEntry {});
@@ -1537,5 +1543,378 @@ game:
             },
             manifest.0["game"].launch,
         );
+    }
+
+    #[test]
+    fn can_incorporate_secondary_manifest_as_extend() {
+        let mut manifest = Manifest::load_from_string(
+            r#"
+            game:
+              files:
+                <home>/primary.dat: {}
+              installDir:
+                PrimaryDir: {}
+              launch:
+                <base>/primary.exe: []
+              registry:
+                HKEY_CURRENT_USER\Software\Primary: {}
+              steam:
+                id: 123
+              gog:
+                id: 456
+              id:
+                flatpak: com.example.Primary
+                gogExtra: [1]
+                steamExtra: [2]
+              cloud:
+                steam: true
+              notes:
+                - message: primary note
+            "#,
+        )
+        .unwrap();
+        manifest.0.get_mut("game").unwrap().sources.insert(Source::Primary);
+
+        let secondary_data = Manifest::load_from_string(
+            r#"
+            game:
+              files:
+                <home>/secondary.dat: {}
+              installDir:
+                SecondaryDir: {}
+              launch:
+                <base>/secondary.exe: []
+              registry:
+                HKEY_CURRENT_USER\Software\Secondary: {}
+              steam:
+                id: 999
+              gog:
+                id: 888
+              id:
+                flatpak: com.example.Secondary
+                gogExtra: [3]
+                steamExtra: [4]
+              notes:
+                - message: secondary note
+            new-game:
+              files:
+                <home>/new.dat: {}
+            "#,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let secondary_path = folder.join("extra.yaml");
+        std::fs::write(&secondary_path, "").unwrap();
+
+        manifest.incorporate_secondary_manifest(Secondary {
+            id: "secondary-1".to_string(),
+            path: StrictPath::from(secondary_path),
+            integration: Integration::Extend,
+            data: secondary_data,
+        });
+
+        assert_eq!(
+            Game {
+                files: btree_map! {
+                    "<home>/primary.dat".to_string(): GameFileEntry::default(),
+                    "<home>/secondary.dat".to_string(): GameFileEntry::default(),
+                },
+                install_dir: btree_map! {
+                    "PrimaryDir".to_string(): GameInstallDirEntry::default(),
+                    "SecondaryDir".to_string(): GameInstallDirEntry::default(),
+                    "folder".to_string(): GameInstallDirEntry::default(),
+                },
+                launch: btree_map! {
+                    "<base>/primary.exe".to_string(): vec![],
+                    "<base>/secondary.exe".to_string(): vec![],
+                },
+                registry: btree_map! {
+                    r"HKEY_CURRENT_USER\Software\Primary".to_string(): GameRegistryEntry::default(),
+                    r"HKEY_CURRENT_USER\Software\Secondary".to_string(): GameRegistryEntry::default(),
+                },
+                steam: SteamMetadata { id: Some(123) },
+                gog: GogMetadata { id: Some(456) },
+                id: IdMetadata {
+                    flatpak: Some("com.example.Primary".to_string()),
+                    gog_extra: BTreeSet::from([1, 3]),
+                    lutris: None,
+                    steam_extra: BTreeSet::from([2, 4]),
+                },
+                cloud: CloudMetadata {
+                    steam: true,
+                    ..Default::default()
+                },
+                notes: vec![
+                    Note {
+                        message: "primary note".to_string(),
+                        source: None,
+                    },
+                    Note {
+                        message: "secondary note".to_string(),
+                        source: Some("secondary-1".to_string()),
+                    },
+                ],
+                sources: BTreeSet::from([Source::Primary, Source::Secondary("secondary-1".to_string())]),
+                ..Default::default()
+            },
+            manifest.0["game"],
+        );
+
+        assert_eq!(
+            Game {
+                files: btree_map! {
+                    "<home>/new.dat".to_string(): GameFileEntry::default(),
+                },
+                install_dir: btree_map! {
+                    "folder".to_string(): GameInstallDirEntry::default(),
+                },
+                sources: BTreeSet::from([Source::Secondary("secondary-1".to_string())]),
+                ..Default::default()
+            },
+            manifest.0["new-game"],
+        );
+    }
+
+    #[test]
+    fn can_incorporate_secondary_manifest_as_override() {
+        let mut manifest = Manifest::load_from_string(
+            r#"
+            game:
+              alias: OldAlias
+              files:
+                <home>/primary.dat: {}
+              installDir:
+                PrimaryDir: {}
+              launch:
+                <base>/primary.exe: []
+              registry:
+                HKEY_CURRENT_USER\Software\Primary: {}
+              steam:
+                id: 123
+              gog:
+                id: 456
+              id:
+                flatpak: com.example.Primary
+                lutris: primary-slug
+                gogExtra: [1]
+                steamExtra: [2]
+              cloud:
+                steam: true
+              notes:
+                - message: primary note
+            untouched:
+              files:
+                <home>/untouched.dat: {}
+            "#,
+        )
+        .unwrap();
+        for game in manifest.0.values_mut() {
+            game.sources.insert(Source::Primary);
+        }
+
+        let secondary_data = Manifest::load_from_string(
+            r#"
+            game:
+              files:
+                <home>/override.dat: {}
+              notes:
+                - message: override note
+            new-game:
+              files:
+                <home>/new.dat: {}
+            "#,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let secondary_path = folder.join("override.yaml");
+        std::fs::write(&secondary_path, "").unwrap();
+
+        manifest.incorporate_secondary_manifest(Secondary {
+            id: "secondary-override".to_string(),
+            path: StrictPath::from(secondary_path),
+            integration: Integration::Override,
+            data: secondary_data,
+        });
+
+        assert_eq!(
+            Game {
+                files: btree_map! {
+                    "<home>/override.dat".to_string(): GameFileEntry::default(),
+                },
+                install_dir: btree_map! {
+                    "folder".to_string(): GameInstallDirEntry::default(),
+                },
+                notes: vec![Note {
+                    message: "override note".to_string(),
+                    source: Some("secondary-override".to_string()),
+                }],
+                sources: BTreeSet::from([Source::Secondary("secondary-override".to_string())]),
+                ..Default::default()
+            },
+            manifest.0["game"],
+        );
+
+        assert_eq!(
+            Game {
+                files: btree_map! {
+                    "<home>/untouched.dat".to_string(): GameFileEntry::default(),
+                },
+                sources: BTreeSet::from([Source::Primary]),
+                ..Default::default()
+            },
+            manifest.0["untouched"],
+        );
+
+        assert_eq!(
+            Game {
+                files: btree_map! {
+                    "<home>/new.dat".to_string(): GameFileEntry::default(),
+                },
+                install_dir: btree_map! {
+                    "folder".to_string(): GameInstallDirEntry::default(),
+                },
+                sources: BTreeSet::from([Source::Secondary("secondary-override".to_string())]),
+                ..Default::default()
+            },
+            manifest.0["new-game"],
+        );
+    }
+
+    #[test]
+    fn can_incorporate_multiple_secondary_manifests_with_mixed_integration() {
+        let primary = || {
+            let mut m = Manifest::load_from_string(
+                r#"
+                game:
+                  files:
+                    <home>/primary.dat: {}
+                "#,
+            )
+            .unwrap();
+            m.0.get_mut("game").unwrap().sources.insert(Source::Primary);
+            m
+        };
+        let sec1 = Manifest::load_from_string(
+            r#"
+            game:
+              files:
+                <home>/sec1.dat: {}
+            "#,
+        )
+        .unwrap();
+        let sec2 = Manifest::load_from_string(
+            r#"
+            game:
+              files:
+                <home>/sec2.dat: {}
+            "#,
+        )
+        .unwrap();
+
+        // Override followed by Extend: sec1 replaces primary, then sec2 extends sec1.
+        let mut m1 = primary();
+        m1.incorporate_secondary_manifest(Secondary {
+            id: "sec1".to_string(),
+            path: StrictPath::default(),
+            integration: Integration::Override,
+            data: sec1.clone(),
+        });
+        m1.incorporate_secondary_manifest(Secondary {
+            id: "sec2".to_string(),
+            path: StrictPath::default(),
+            integration: Integration::Extend,
+            data: sec2.clone(),
+        });
+        assert_eq!(
+            btree_map! {
+                "<home>/sec1.dat".to_string(): GameFileEntry::default(),
+                "<home>/sec2.dat".to_string(): GameFileEntry::default(),
+            },
+            m1.0["game"].files,
+        );
+        assert_eq!(
+            BTreeSet::from([
+                Source::Secondary("sec1".to_string()),
+                Source::Secondary("sec2".to_string()),
+            ]),
+            m1.0["game"].sources,
+        );
+
+        // Extend followed by Override: sec1 extends primary, then sec2 replaces both.
+        let mut m2 = primary();
+        m2.incorporate_secondary_manifest(Secondary {
+            id: "sec1".to_string(),
+            path: StrictPath::default(),
+            integration: Integration::Extend,
+            data: sec1,
+        });
+        m2.incorporate_secondary_manifest(Secondary {
+            id: "sec2".to_string(),
+            path: StrictPath::default(),
+            integration: Integration::Override,
+            data: sec2,
+        });
+        assert_eq!(
+            btree_map! {
+                "<home>/sec2.dat".to_string(): GameFileEntry::default(),
+            },
+            m2.0["game"].files,
+        );
+        assert_eq!(
+            BTreeSet::from([Source::Secondary("sec2".to_string())]),
+            m2.0["game"].sources,
+        );
+    }
+
+    #[test]
+    fn can_load_secondary_manifest_from_config_with_override_integration() {
+        use crate::resource::config::SecondaryManifestConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("override.yaml");
+        std::fs::write(
+            &path,
+            r#"
+game:
+  files:
+    <home>/override.dat: {}
+"#,
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.manifest.secondary = vec![SecondaryManifestConfig::Local {
+            path: StrictPath::from(path),
+            enable: true,
+            integration: Integration::Override,
+        }];
+
+        let mut manifest = Manifest::load_from_string(
+            r#"
+            game:
+              files:
+                <home>/primary.dat: {}
+              steam:
+                id: 123
+            "#,
+        )
+        .unwrap();
+        manifest.0.get_mut("game").unwrap().sources.insert(Source::Primary);
+
+        manifest.load_secondary_manifests(&config);
+
+        assert_eq!(
+            btree_map! {
+                "<home>/override.dat".to_string(): GameFileEntry::default(),
+            },
+            manifest.0["game"].files,
+        );
+        assert_eq!(SteamMetadata::default(), manifest.0["game"].steam);
     }
 }

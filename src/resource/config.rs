@@ -39,6 +39,7 @@ pub enum Event {
     RootStore(usize, Store),
     RedirectKind(usize, RedirectKind),
     SecondaryManifestKind(usize, SecondaryManifestConfigKind),
+    SecondaryManifestIntegration(usize, Integration),
     CustomGameKind(usize, CustomGameKind),
     CustomGameIntegration(usize, Integration),
     Redirect(EditAction, Option<RedirectEditActionField>),
@@ -120,6 +121,7 @@ impl Event {
             | Self::RootLutrisDatabase(_, _)
             | Self::SecondaryManifest(_)
             | Self::SecondaryManifestKind(_, _)
+            | Self::SecondaryManifestIntegration(_, _)
             | Self::SecondaryManifestEnabled { .. }
             | Self::PrimaryManifestEnabled { .. }
             | Self::CustomGame(_)
@@ -242,7 +244,7 @@ impl ManifestConfig {
             .iter()
             .filter_map(|x| match x {
                 SecondaryManifestConfig::Local { .. } => None,
-                SecondaryManifestConfig::Remote { url, enable } => (*enable || force).then_some(url.as_str()),
+                SecondaryManifestConfig::Remote { url, enable, .. } => (*enable || force).then_some(url.as_str()),
             })
             .collect()
     }
@@ -251,7 +253,11 @@ impl ManifestConfig {
         self.secondary
             .iter()
             .filter_map(|x| match x {
-                SecondaryManifestConfig::Local { path, enable } => {
+                SecondaryManifestConfig::Local {
+                    path,
+                    enable,
+                    integration,
+                } => {
                     if !enable {
                         return None;
                     }
@@ -263,10 +269,15 @@ impl ManifestConfig {
                     Some(manifest::Secondary {
                         id: path.render(),
                         path: path.clone(),
+                        integration: *integration,
                         data: manifest.ok()?,
                     })
                 }
-                SecondaryManifestConfig::Remote { url, enable } => {
+                SecondaryManifestConfig::Remote {
+                    url,
+                    enable,
+                    integration,
+                } => {
                     if !enable {
                         return None;
                     }
@@ -279,6 +290,7 @@ impl ManifestConfig {
                     Some(manifest::Secondary {
                         id: url.to_string(),
                         path: path.clone(),
+                        integration: *integration,
                         data: manifest.ok()?,
                     })
                 }
@@ -314,11 +326,15 @@ pub enum SecondaryManifestConfig {
         path: StrictPath,
         #[serde(default = "crate::serialization::default_true")]
         enable: bool,
+        #[serde(default = "Integration::extend")]
+        integration: Integration,
     },
     Remote {
         url: String,
         #[serde(default = "crate::serialization::default_true")]
         enable: bool,
+        #[serde(default = "Integration::extend")]
+        integration: Integration,
     },
 }
 
@@ -351,6 +367,13 @@ impl SecondaryManifestConfig {
         }
     }
 
+    pub fn integration(&self) -> Integration {
+        match self {
+            Self::Local { integration, .. } => *integration,
+            Self::Remote { integration, .. } => *integration,
+        }
+    }
+
     pub fn set(&mut self, value: String) {
         match self {
             Self::Local { path, .. } => *path = StrictPath::new(value),
@@ -365,6 +388,13 @@ impl SecondaryManifestConfig {
         }
     }
 
+    pub fn set_integration(&mut self, value: Integration) {
+        match self {
+            Self::Local { integration, .. } => *integration = value,
+            Self::Remote { integration, .. } => *integration = value,
+        }
+    }
+
     pub fn kind(&self) -> SecondaryManifestConfigKind {
         match self {
             Self::Local { .. } => SecondaryManifestConfigKind::Local,
@@ -374,16 +404,32 @@ impl SecondaryManifestConfig {
 
     pub fn convert(&mut self, kind: SecondaryManifestConfigKind) {
         match (&self, kind) {
-            (Self::Local { path, enable }, SecondaryManifestConfigKind::Remote) => {
+            (
+                Self::Local {
+                    path,
+                    enable,
+                    integration,
+                },
+                SecondaryManifestConfigKind::Remote,
+            ) => {
                 *self = Self::Remote {
                     url: path.raw().into(),
                     enable: *enable,
+                    integration: *integration,
                 };
             }
-            (Self::Remote { url, enable }, SecondaryManifestConfigKind::Local) => {
+            (
+                Self::Remote {
+                    url,
+                    enable,
+                    integration,
+                },
+                SecondaryManifestConfigKind::Local,
+            ) => {
                 *self = Self::Local {
                     path: StrictPath::new(url.clone()),
                     enable: *enable,
+                    integration: *integration,
                 };
             }
             _ => {}
@@ -396,6 +442,7 @@ impl Default for SecondaryManifestConfig {
         Self::Remote {
             url: "".to_string(),
             enable: true,
+            integration: Integration::Extend,
         }
     }
 }
@@ -1471,6 +1518,10 @@ pub enum Integration {
 
 impl Integration {
     pub const ALL: &'static [Self] = &[Self::Override, Self::Extend];
+
+    pub const fn extend() -> Self {
+        Self::Extend
+    }
 }
 
 impl ToString for Integration {
@@ -2394,6 +2445,7 @@ mod tests {
                     secondary: vec![SecondaryManifestConfig::Remote {
                         url: s("example.com/2"),
                         enable: true,
+                        integration: Integration::Extend,
                     }]
                 },
                 language: Language::English,
@@ -3187,5 +3239,83 @@ customGames:
         let serialized = serde_yaml::to_string(&config).unwrap();
         let deserialized: Config = serde_yaml::from_str(&serialized).unwrap();
         assert!(deserialized.scan.redirect_wine);
+    }
+
+    #[test]
+    fn secondary_manifest_integration_defaults_to_extend_and_round_trips() {
+        let config = Config::load_from_string(
+            r#"
+            manifest:
+              secondary:
+                - url: https://example.com/default.yaml
+                - path: /tmp/default.yaml
+                - url: https://example.com/override.yaml
+                  integration: override
+                - path: /tmp/extend.yaml
+                  enable: false
+                  integration: extend
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec![
+                SecondaryManifestConfig::Remote {
+                    url: s("https://example.com/default.yaml"),
+                    enable: true,
+                    integration: Integration::Extend,
+                },
+                SecondaryManifestConfig::Local {
+                    path: StrictPath::new(s("/tmp/default.yaml")),
+                    enable: true,
+                    integration: Integration::Extend,
+                },
+                SecondaryManifestConfig::Remote {
+                    url: s("https://example.com/override.yaml"),
+                    enable: true,
+                    integration: Integration::Override,
+                },
+                SecondaryManifestConfig::Local {
+                    path: StrictPath::new(s("/tmp/extend.yaml")),
+                    enable: false,
+                    integration: Integration::Extend,
+                },
+            ],
+            config.manifest.secondary,
+        );
+
+        let serialized = serde_yaml::to_string(&config).unwrap();
+        let deserialized: Config = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(config.manifest.secondary, deserialized.manifest.secondary);
+    }
+
+    #[test]
+    fn secondary_manifest_convert_preserves_integration() {
+        let mut entry = SecondaryManifestConfig::Remote {
+            url: s("https://example.com/manifest.yaml"),
+            enable: false,
+            integration: Integration::Override,
+        };
+
+        entry.convert(SecondaryManifestConfigKind::Local);
+        assert_eq!(
+            SecondaryManifestConfig::Local {
+                path: StrictPath::new(s("https://example.com/manifest.yaml")),
+                enable: false,
+                integration: Integration::Override,
+            },
+            entry,
+        );
+
+        entry.set_integration(Integration::Extend);
+        entry.convert(SecondaryManifestConfigKind::Remote);
+        assert_eq!(
+            SecondaryManifestConfig::Remote {
+                url: s("https://example.com/manifest.yaml"),
+                enable: false,
+                integration: Integration::Extend,
+            },
+            entry,
+        );
     }
 }

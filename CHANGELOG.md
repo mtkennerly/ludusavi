@@ -39,6 +39,9 @@
   * GUI: Number inputs can be edited directly as text, instead of just using the plus/minus buttons.
   * GUI: Next to a custom game save path, there is a button to quickly insert manifest placeholders.
     ([Contributed by a1156883061](https://github.com/mtkennerly/ludusavi/pull/641))
+  * You can now choose whether a secondary manifest will extend or override
+    entries from earlier manifests with the same game name.
+    Previously, it would always extend earlier manifest entries.
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.
     ([Contributed by ChrisJr404](https://github.com/mtkennerly/ludusavi/pull/645))
 * Fixed:

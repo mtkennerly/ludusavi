@@ -2175,6 +2175,9 @@ impl App {
                     config::Event::SecondaryManifestKind(index, kind) => {
                         self.config.manifest.secondary[index].convert(kind);
                     }
+                    config::Event::SecondaryManifestIntegration(index, integration) => {
+                        self.config.manifest.secondary[index].set_integration(integration);
+                    }
                     config::Event::CustomGameKind(index, kind) => {
                         self.config.custom_games[index].convert(kind);
                         match kind {

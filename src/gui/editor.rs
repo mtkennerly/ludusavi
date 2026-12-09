@@ -202,6 +202,14 @@ pub fn manifest<'a>(
                         .class(style::PickList::Primary)
                         .width(75),
                     )
+                    .push(
+                        pick_list(
+                            Integration::ALL,
+                            Some(config.manifest.secondary[i].integration()),
+                            Message::config(move |v| config::Event::SecondaryManifestIntegration(i, v)),
+                        )
+                        .class(style::PickList::Primary),
+                    )
                     .push(histories.input(UndoSubject::SecondaryManifest(i)))
                     .push(get_checked(config.manifest.secondary[i].url(), cache))
                     .push(get_updated(config.manifest.secondary[i].url(), cache))
