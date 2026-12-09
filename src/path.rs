@@ -2151,7 +2151,10 @@ mod tests {
                 "expected short staging filename, got {name} ({} bytes)",
                 name.len()
             );
-            assert_eq!(temp_pb.parent(), target.as_std_path_buf().unwrap().parent());
+            assert_eq!(
+                temp.parent().unwrap().interpret().unwrap(),
+                target.parent().unwrap().interpret().unwrap(),
+            );
             assert!(temp.exists());
 
             drop(staged);

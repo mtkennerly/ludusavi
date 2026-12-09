@@ -416,7 +416,7 @@ mod platform {
                             log::info!("System tray icon initialized");
                             InitResult::Ready
                         } else {
-                            let _ = handle.shutdown();
+                            handle.shutdown().await;
                             InitResult::Unavailable
                         }
                     }
@@ -448,7 +448,7 @@ mod platform {
             if let Ok(mut guard) = self.shared.lock() {
                 guard.generation = guard.generation.wrapping_add(1);
                 if let Some(active) = guard.active.take() {
-                    let _ = active.handle.shutdown();
+                    drop(active.handle.shutdown());
                 }
             }
         }
