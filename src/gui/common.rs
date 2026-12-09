@@ -304,10 +304,9 @@ impl Message {
                     EditAction::Change(i, crate::path::render_pathbuf(&path)),
                     Some(RedirectEditActionField::Target),
                 ),
-                BrowseSubject::CustomGameFile(i, j) => config::Event::CustomGameFile(
-                    i,
-                    EditAction::Change(j, globetter::Pattern::escape(&crate::path::render_pathbuf(&path))),
-                ),
+                BrowseSubject::CustomGameFile(i, j) => {
+                    return Self::picked_custom_game_path(i, j, &crate::path::render_pathbuf(&path));
+                }
                 BrowseSubject::BackupFilterIgnoredPath(i) => {
                     config::Event::BackupFilterIgnoredPath(EditAction::Change(i, crate::path::render_pathbuf(&path)))
                 }
@@ -315,6 +314,10 @@ impl Message {
             .into(),
             None => Message::Ignore,
         }
+    }
+
+    pub fn picked_custom_game_path(game: usize, row: usize, path: &str) -> Self {
+        config::Event::CustomGameFile(game, EditAction::Change(row, globetter::Pattern::escape(path))).into()
     }
 
     pub fn browsed_file(subject: BrowseFileSubject, choice: Option<std::path::PathBuf>) -> Self {
@@ -764,6 +767,7 @@ pub enum BrowseFileSubject {
     RootLutrisDatabase(usize),
     SecondaryManifest(usize),
     CustomGameExecutable(usize, usize),
+    CustomGameFile(usize, usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

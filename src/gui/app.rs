@@ -1598,6 +1598,18 @@ impl App {
         Task::none()
     }
 
+    fn custom_game_path_to_open(path: &str) -> StrictPath {
+        // Shift-click needs the literal picker path. Never expand a manually entered glob.
+        static ESCAPE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"\[(.)\]").unwrap());
+        let literal = ESCAPE.replace_all(path, "$1");
+        if globetter::Pattern::escape(&literal) == path {
+            StrictPath::new(literal)
+        } else {
+            StrictPath::new(path)
+        }
+    }
+
     fn make_custom_game(name: String, manifest: &LoadedManifest) -> CustomGame {
         if let Some(standard) = manifest.extended.0.get(&name) {
             CustomGame {
@@ -2931,6 +2943,9 @@ impl App {
             }),
             Message::SelectedFile(subject, path) => {
                 match subject {
+                    BrowseFileSubject::CustomGameFile(i, j) => {
+                        return self.update(Message::picked_custom_game_path(i, j, path.raw()));
+                    }
                     BrowseFileSubject::RcloneExecutable => {
                         self.text_histories.rclone_executable.push(path.raw());
                         self.config.apps.rclone.path = path;
@@ -3043,7 +3058,7 @@ impl App {
                     BrowseSubject::RedirectSource(i) => self.config.redirects[i].source.clone(),
                     BrowseSubject::RedirectTarget(i) => self.config.redirects[i].target.clone(),
                     BrowseSubject::CustomGameFile(i, j) => {
-                        StrictPath::new(self.config.custom_games[i].files[j].clone())
+                        Self::custom_game_path_to_open(&self.config.custom_games[i].files[j])
                     }
                     BrowseSubject::BackupFilterIgnoredPath(i) => self.config.backup.filter.ignored_paths[i].clone(),
                 };
@@ -3055,6 +3070,9 @@ impl App {
             }
             Message::OpenFileSubject(subject) => {
                 let path = match subject {
+                    BrowseFileSubject::CustomGameFile(i, j) => {
+                        return self.update(Message::OpenDirSubject(BrowseSubject::CustomGameFile(i, j)));
+                    }
                     BrowseFileSubject::RcloneExecutable => self.config.apps.rclone.path.clone(),
                     BrowseFileSubject::RootLutrisDatabase(i) => {
                         let Root::Lutris(root) = &self.config.roots[i] else {
@@ -4464,6 +4482,51 @@ mod tests {
         assert_eq!(names(&app), vec!["Alpha", "Zelda"]);
         assert_eq!(history_names(&app), vec!["Alpha", "Zelda"]);
         assert_eq!(history_files(&app), vec!["a.sav", "z.sav"]);
+    }
+
+    #[test]
+    fn opening_custom_game_paths_only_decodes_literal_picker_escapes() {
+        for path in [r"C:\Games\[Demo]\save [1].ini", "/saves/[slot]/a*?.ini", "/saves/[[]"] {
+            let escaped = globetter::Pattern::escape(path);
+            assert_eq!(path, App::custom_game_path_to_open(&escaped).raw());
+        }
+        for pattern in ["saves/[ab].ini", "saves/[1].ini", "saves/[[]slot[]]/*.ini"] {
+            assert_eq!(pattern, App::custom_game_path_to_open(pattern).raw());
+        }
+    }
+
+    #[test]
+    fn picking_a_custom_game_file_preserves_literal_names_and_undoes_to_the_typed_glob() {
+        use crate::gui::undoable::Action;
+
+        let mut app = App::default();
+        for event in [
+            config::Event::CustomGame(EditAction::Add),
+            config::Event::CustomGame(EditAction::Add),
+            config::Event::CustomGameFile(1, EditAction::Add),
+            config::Event::CustomGameFile(1, EditAction::Add),
+            config::Event::CustomGameFile(1, EditAction::Add),
+            config::Event::CustomGameFile(1, EditAction::Change(2, "saves/*.ini".into())),
+        ] {
+            let _ = app.update(Message::Config { event });
+        }
+        app.pending_save.clear();
+
+        let subject = BrowseFileSubject::CustomGameFile(1, 2);
+        let _ = app.update(Message::browsed_file(subject.clone(), None));
+        assert_eq!("saves/*.ini", app.config.custom_games[1].files[2]);
+        assert!(!app.pending_save.contains_key(&SaveKind::Config));
+
+        let path = "saves/client [1].ini";
+        let _ = app.update(Message::browsed_file(subject, Some(path.into())));
+        let selected = &app.config.custom_games[1].files[2];
+        assert_eq!("saves/client [[]1[]].ini", selected);
+        assert_eq!(path, App::custom_game_path_to_open(selected).raw());
+        assert_eq!(selected, &app.text_histories.custom_games[1].files[2].current());
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+
+        let _ = app.update(Message::UndoRedo(Action::Undo, UndoSubject::CustomGameFile(1, 2)));
+        assert_eq!("saves/*.ini", app.config.custom_games[1].files[2]);
     }
 
     #[test]

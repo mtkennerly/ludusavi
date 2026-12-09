@@ -2,14 +2,13 @@
 You can create your own game save definitions on the `custom games` screen.
 If the game name exactly matches a known game, then your custom entry will override it.
 
-For file paths, you can click the browse button to quickly select a folder.
-The path can be a file too, but the browse button only lets you choose
-folders at this time. You can just type in the file name afterwards.
-You can also use [globs](https://en.wikipedia.org/wiki/Glob_(programming))
+For each path, click **File** to select an individual file or the folder icon to select a folder.
+Both pickers automatically escape special glob characters in the selected path.
+You can also type a path using [globs](https://en.wikipedia.org/wiki/Glob_(programming))
 (e.g., `C:/example/*.txt` selects all TXT files in that folder)
 and the placeholders defined in the
 [Ludusavi Manifest format](https://github.com/mtkennerly/ludusavi-manifest).
-If you have a folder name that contains a special glob character,
+If you type a file or folder name that contains a special glob character,
 you can escape it by wrapping it in brackets (e.g., `[` becomes `[[]`).
 
 Installed names should be a bare folder name or relative path only (no absolute paths),

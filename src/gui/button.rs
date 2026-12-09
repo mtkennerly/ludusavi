@@ -145,6 +145,16 @@ pub fn choose_file<'a>(subject: BrowseFileSubject, modifiers: &keyboard::Modifie
     }
 }
 
+pub fn choose_custom_game_file<'a>(game: usize, row: usize, modifiers: &keyboard::Modifiers) -> Element<'a> {
+    let subject = BrowseFileSubject::CustomGameFile(game, row);
+    let (label, action) = if modifiers.shift() {
+        (Icon::OpenInNew.text(), Message::OpenFileSubject(subject))
+    } else {
+        (text(TRANSLATOR.file_label()), Message::BrowseFile(subject))
+    };
+    template(label.width(70), Some(action), None)
+}
+
 pub fn filter<'a>(open: bool) -> Element<'a> {
     template(
         Icon::Filter.text(),
