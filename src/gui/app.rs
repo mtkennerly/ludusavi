@@ -19,7 +19,7 @@ use crate::{
         notification::Notification,
         screen,
         shortcuts::{RootHistory, Shortcut, TextHistories, TextHistory},
-        style,
+        single_instance, style,
         widget::{
             Column, Container, Element, IcedParentExt, Progress, Row, Stack, id, operation::container_scroll_offset,
         },
@@ -184,6 +184,7 @@ impl App {
     fn go_idle(&mut self) {
         if self.exiting {
             self.save();
+            single_instance::cleanup();
             std::process::exit(0);
         }
 
@@ -1634,6 +1635,41 @@ impl App {
         self.switch_screen(Screen::CustomGames)
     }
 
+    fn open_custom_game(&mut self, custom_game: String) -> Task<Message> {
+        self.screen = Screen::CustomGames;
+
+        if let Some(entry) = self
+            .config
+            .custom_games
+            .iter_mut()
+            .find(|entry| entry.name == custom_game)
+        {
+            entry.expanded = true;
+            if !self.custom_games_screen.filter.qualifies(entry) {
+                self.custom_games_screen.filter.reset();
+                self.text_histories.custom_games_search_game_name.push("");
+            }
+        } else {
+            let game = Self::make_custom_game(custom_game.clone(), &self.manifest);
+            if !self.custom_games_screen.filter.qualifies(&game) {
+                self.custom_games_screen.filter.reset();
+                self.text_histories.custom_games_search_game_name.push("");
+            }
+            self.text_histories.add_custom_game(&game);
+            self.config.custom_games.push(game);
+            self.invalidate_watch_index();
+            self.save_config();
+        }
+
+        container_scroll_offset(custom_game.into()).map(move |offset| match offset {
+            Some(position) => Message::Scroll {
+                subject: ScrollSubject::CustomGames,
+                position,
+            },
+            None => Message::Ignore,
+        })
+    }
+
     fn update_manifest(
         config: config::ManifestConfig,
         cache: cache::Manifests,
@@ -1737,9 +1773,7 @@ impl App {
             iced::window::oldest().and_then(iced::window::gain_focus),
         ];
 
-        let mut screen = Screen::default();
         let mut modals: Vec<Modal> = vec![];
-        let mut pending_save = HashMap::new();
 
         let mut config = match Config::load() {
             Ok(x) => x,
@@ -1770,28 +1804,6 @@ impl App {
             LoadedManifest::default()
         };
 
-        if let Some(custom_game) = flags.custom_game.as_ref() {
-            screen = Screen::CustomGames;
-
-            if let Some(entry) = config.custom_games.iter_mut().find(|entry| &entry.name == custom_game) {
-                entry.expanded = true;
-            } else {
-                let game = Self::make_custom_game(custom_game.clone(), &manifest);
-                config.custom_games.push(game);
-                pending_save.insert(SaveKind::Config, Instant::now());
-            }
-
-            commands.push(
-                container_scroll_offset(custom_game.clone().into()).map(move |offset| match offset {
-                    Some(position) => Message::Scroll {
-                        subject: ScrollSubject::CustomGames,
-                        position,
-                    },
-                    None => Message::Ignore,
-                }),
-            );
-        }
-
         if !errors.is_empty() {
             modals.push(Modal::Errors { errors });
         } else {
@@ -1809,8 +1821,6 @@ impl App {
         }
 
         let text_histories = TextHistories::new(&config);
-
-        log::debug!("Config on startup: {config:?}");
 
         if flags.update_manifest {
             commands.push(Self::update_manifest(
@@ -1830,25 +1840,29 @@ impl App {
         }
 
         let watch = WatchState::new(&config.backup.automatic);
+        let custom_game = flags.custom_game.clone();
 
-        (
-            Self {
-                backup_screen: screen::Backup::new(&config, &cache),
-                restore_screen: screen::Restore::new(&config, &cache),
-                config,
-                manifest,
-                cache,
-                modals,
-                updating_manifest: flags.update_manifest,
-                text_histories,
-                flags,
-                screen,
-                pending_save,
-                watch,
-                ..Self::default()
-            },
-            Task::batch(commands),
-        )
+        let mut app = Self {
+            backup_screen: screen::Backup::new(&config, &cache),
+            restore_screen: screen::Restore::new(&config, &cache),
+            config,
+            manifest,
+            cache,
+            modals,
+            updating_manifest: flags.update_manifest,
+            text_histories,
+            flags,
+            watch,
+            ..Self::default()
+        };
+
+        if let Some(custom_game) = custom_game {
+            commands.push(app.open_custom_game(custom_game));
+        }
+
+        log::debug!("Config on startup: {:?}", app.config);
+
+        (app, Task::batch(commands))
     }
 
     pub fn title(&self) -> String {
@@ -1862,10 +1876,24 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Ignore => Task::none(),
+            Message::Activate(activation) => {
+                log::info!("Activated by another Ludusavi instance: {activation:?}");
+                let mut tasks = vec![
+                    iced::window::oldest()
+                        .and_then(|id| Task::batch([iced::window::minimize(id, false), iced::window::gain_focus(id)])),
+                ];
+
+                if let Some(custom_game) = activation.custom_game {
+                    tasks.push(self.open_custom_game(custom_game));
+                }
+
+                Task::batch(tasks)
+            }
             Message::CloseModal => self.close_modal(),
             Message::Exit { user } => {
                 if self.operation.idle() || (user && self.exiting) {
                     self.save();
+                    single_instance::cleanup();
                     std::process::exit(0)
                 } else {
                     self.exiting = true;
@@ -3430,6 +3458,7 @@ impl App {
                 _ => None,
             }),
             rclone_monitor::run().map(Message::RcloneMonitor),
+            single_instance::subscription().map(Message::Activate),
         ];
 
         if self.timed_notification.is_some() {

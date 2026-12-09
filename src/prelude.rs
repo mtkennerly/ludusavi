@@ -219,7 +219,6 @@ pub fn filter_map_walkdir(context: &str, e: Result<walkdir::DirEntry, walkdir::E
     e.ok()
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(unused))]
 pub fn sha1(content: String) -> String {
     use sha1::Digest;
     let mut hasher = sha1::Sha1::new();

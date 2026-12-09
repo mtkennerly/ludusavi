@@ -73,6 +73,9 @@
     This mainly applied to episodic games.
   * GUI: Creating a new backup for a game now invalidates its cached entry on the Restore screen.
 * Changed:
+  * GUI: Launching Ludusavi while it is already open (for the same config directory)
+    now focuses the existing window instead of opening a second one,
+    including the `ludusavi gui` command.
   * When several backed up files would be restored to the same path, such as because of redirects,
     Ludusavi now restores only one of them and skips the others.
     This also applies when `scan.redirectWine` is off.

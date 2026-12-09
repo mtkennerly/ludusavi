@@ -1,0 +1,483 @@
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
+use iced::{Subscription, futures::stream};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{prelude::StrictPath, resource::manifest::Os};
+
+const MAX_MESSAGE_BYTES: u64 = 64 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Activation {
+    pub custom_game: Option<String>,
+}
+
+pub enum Acquire {
+    Primary(Instance),
+    HandedOff,
+}
+
+pub struct Instance {
+    receiver: Option<mpsc::UnboundedReceiver<Activation>>,
+    shutdown: Option<oneshot::Sender<()>>,
+    #[cfg(unix)]
+    socket_path: Option<std::path::PathBuf>,
+}
+
+impl Instance {
+    fn disabled() -> Self {
+        Self {
+            receiver: None,
+            shutdown: None,
+            #[cfg(unix)]
+            socket_path: None,
+        }
+    }
+
+    pub fn take_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<Activation>> {
+        self.receiver.take()
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        #[cfg(unix)]
+        if let Some(path) = self.socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+static INSTANCE: OnceLock<Mutex<Option<Instance>>> = OnceLock::new();
+
+fn global_instance() -> &'static Mutex<Option<Instance>> {
+    INSTANCE.get_or_init(|| Mutex::new(None))
+}
+
+/// Claim single-instance ownership for the GUI, or forward `activation` to an
+/// already-running GUI instance for the same config directory.
+///
+/// Returns `true` if this process should proceed with launching the GUI,
+/// or `false` if the request was handed off to an existing instance.
+pub fn acquire(activation: &Activation) -> bool {
+    match acquire_for(&crate::prelude::app_dir(), activation) {
+        Acquire::Primary(instance) => {
+            if let Ok(mut guard) = global_instance().lock() {
+                *guard = Some(instance);
+            }
+            true
+        }
+        Acquire::HandedOff => false,
+    }
+}
+
+/// Release single-instance resources explicitly before `std::process::exit`.
+pub fn cleanup() {
+    if let Ok(mut guard) = global_instance().lock() {
+        *guard = None;
+    }
+}
+
+pub fn subscription() -> Subscription<Activation> {
+    fn listen() -> impl iced::futures::Stream<Item = Activation> {
+        let receiver = global_instance()
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.as_mut().and_then(Instance::take_receiver));
+
+        stream::unfold(receiver, |mut rx| async move {
+            let item = rx.as_mut()?.recv().await?;
+            Some((item, rx))
+        })
+    }
+
+    Subscription::run(listen)
+}
+
+fn instance_id(app_dir: &StrictPath) -> String {
+    let canonical = app_dir.interpret().unwrap_or_else(|_| app_dir.render());
+    let normalized = if Os::HOST.is_case_sensitive() {
+        canonical
+    } else {
+        canonical.to_ascii_lowercase()
+    };
+    let digest = crate::prelude::sha1(normalized);
+    // Truncate to 16 hex chars (64 bits) so Unix socket paths under macOS's
+    // `/var/folders/.../T/` temp dir stay well within the 104-byte `sun_path` limit.
+    digest.chars().take(16).collect()
+}
+
+fn encode_activation(activation: &Activation) -> Option<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(activation).ok()?;
+    bytes.push(b'\n');
+    Some(bytes)
+}
+
+fn decode_activation(bytes: &[u8]) -> Option<Activation> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let line = text.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    serde_json::from_str(line).ok()
+}
+
+pub fn acquire_for(app_dir: &StrictPath, activation: &Activation) -> Acquire {
+    let Some(payload) = encode_activation(activation) else {
+        log::warn!("Unable to serialize single-instance activation payload");
+        return Acquire::Primary(Instance::disabled());
+    };
+
+    match platform::try_send(app_dir, &payload) {
+        Ok(true) => {
+            log::info!("Handed off GUI launch to existing Ludusavi instance");
+            return Acquire::HandedOff;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            log::debug!("Single-instance probe failed: {e}");
+        }
+    }
+
+    match platform::start_server(app_dir) {
+        Ok(instance) => Acquire::Primary(instance),
+        Err(err) => {
+            // Another instance may have won the startup race; retry sending once.
+            if matches!(platform::try_send(app_dir, &payload), Ok(true)) {
+                log::info!("Handed off GUI launch to existing Ludusavi instance after race");
+                return Acquire::HandedOff;
+            }
+            log::warn!("Unable to start single-instance listener (continuing anyway): {err}");
+            Acquire::Primary(Instance::disabled())
+        }
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::{io::Write, time::Duration};
+
+    use tokio::{
+        io::AsyncReadExt,
+        net::windows::named_pipe::ServerOptions,
+        sync::{mpsc, oneshot},
+    };
+
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
+
+    use super::{Activation, IO_TIMEOUT, Instance, MAX_MESSAGE_BYTES, decode_activation, instance_id};
+    use crate::prelude::StrictPath;
+
+    fn pipe_name(app_dir: &StrictPath) -> String {
+        format!(r"\\.\pipe\ludusavi-gui-{}", instance_id(app_dir))
+    }
+
+    pub fn try_send(app_dir: &StrictPath, payload: &[u8]) -> std::io::Result<bool> {
+        let name = pipe_name(app_dir);
+
+        for attempt in 0..10 {
+            match std::fs::OpenOptions::new().write(true).open(&name) {
+                Ok(mut pipe) => {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                            windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                        );
+                    }
+                    pipe.write_all(payload)?;
+                    pipe.flush()?;
+                    return Ok(true);
+                }
+                Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.0 as i32) => return Ok(false),
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && attempt < 9 => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok(false)
+    }
+
+    pub fn start_server(app_dir: &StrictPath) -> std::io::Result<Instance> {
+        let name = pipe_name(app_dir);
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+
+        std::thread::Builder::new()
+            .name("single-instance".to_string())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                runtime.block_on(async move {
+                    let mut server = match ServerOptions::new().first_pipe_instance(true).create(&name) {
+                        Ok(server) => {
+                            let _ = ready_tx.send(Ok(()));
+                            server
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+
+                    loop {
+                        let connected = tokio::select! {
+                            _ = &mut shutdown_rx => break,
+                            res = server.connect() => res,
+                        };
+
+                        if let Err(e) = connected {
+                            log::debug!("Single-instance pipe connect failed: {e}");
+                            break;
+                        }
+
+                        let connected_pipe = server;
+                        server = match ServerOptions::new().create(&name) {
+                            Ok(next) => next,
+                            Err(e) => {
+                                log::warn!("Unable to recreate single-instance pipe: {e}");
+                                let _ = handle_client(connected_pipe, &event_tx).await;
+                                break;
+                            }
+                        };
+
+                        handle_client(connected_pipe, &event_tx).await;
+                    }
+                });
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Instance {
+                receiver: Some(event_rx),
+                shutdown: Some(shutdown_tx),
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(std::io::Error::other("single-instance thread terminated unexpectedly")),
+        }
+    }
+
+    async fn handle_client(
+        pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+        tx: &mpsc::UnboundedSender<Activation>,
+    ) {
+        let mut buf = Vec::new();
+        let mut limited = pipe.take(MAX_MESSAGE_BYTES);
+        match tokio::time::timeout(IO_TIMEOUT, limited.read_to_end(&mut buf)).await {
+            Ok(Ok(_)) => {
+                if let Some(activation) = decode_activation(&buf) {
+                    let _ = tx.send(activation);
+                }
+            }
+            Ok(Err(e)) => log::debug!("Single-instance pipe read error: {e}"),
+            Err(_) => log::debug!("Single-instance pipe read timed out"),
+        }
+    }
+}
+
+#[cfg(unix)]
+mod platform {
+    use std::{
+        io::{ErrorKind, Write},
+        os::unix::net::UnixStream,
+        path::PathBuf,
+    };
+
+    use tokio::{
+        io::AsyncReadExt,
+        net::UnixListener,
+        sync::{mpsc, oneshot},
+    };
+
+    use super::{Activation, IO_TIMEOUT, Instance, MAX_MESSAGE_BYTES, decode_activation, instance_id};
+    use crate::prelude::StrictPath;
+
+    fn socket_path(app_dir: &StrictPath) -> PathBuf {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        base.join(format!("ludusavi-gui-{}.sock", instance_id(app_dir)))
+    }
+
+    pub fn try_send(app_dir: &StrictPath, payload: &[u8]) -> std::io::Result<bool> {
+        let path = socket_path(app_dir);
+
+        match UnixStream::connect(&path) {
+            Ok(mut stream) => {
+                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                stream.write_all(payload)?;
+                stream.flush()?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                // Stale socket left behind after a crash.
+                let _ = std::fs::remove_file(&path);
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn start_server(app_dir: &StrictPath) -> std::io::Result<Instance> {
+        let path = socket_path(app_dir);
+        let thread_path = path.clone();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+
+        std::thread::Builder::new()
+            .name("single-instance".to_string())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                runtime.block_on(async move {
+                    let listener = match UnixListener::bind(&thread_path) {
+                        Ok(listener) => {
+                            let _ = ready_tx.send(Ok(()));
+                            listener
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = &mut shutdown_rx => break,
+                            res = listener.accept() => res,
+                        };
+
+                        match accepted {
+                            Ok((stream, _)) => {
+                                handle_client(stream, &event_tx).await;
+                            }
+                            Err(e) => {
+                                log::debug!("Single-instance socket accept failed: {e}");
+                            }
+                        }
+                    }
+                });
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Instance {
+                receiver: Some(event_rx),
+                shutdown: Some(shutdown_tx),
+                socket_path: Some(path),
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(std::io::Error::other("single-instance thread terminated unexpectedly")),
+        }
+    }
+
+    async fn handle_client(stream: tokio::net::UnixStream, tx: &mpsc::UnboundedSender<Activation>) {
+        let mut buf = Vec::new();
+        let mut limited = stream.take(MAX_MESSAGE_BYTES);
+        match tokio::time::timeout(IO_TIMEOUT, limited.read_to_end(&mut buf)).await {
+            Ok(Ok(_)) => {
+                if let Some(activation) = decode_activation(&buf) {
+                    let _ = tx.send(activation);
+                }
+            }
+            Ok(Err(e)) => log::debug!("Single-instance socket read error: {e}"),
+            Err(_) => log::debug!("Single-instance socket read timed out"),
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod platform {
+    use super::Instance;
+    use crate::prelude::StrictPath;
+
+    pub fn try_send(_app_dir: &StrictPath, _payload: &[u8]) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    pub fn start_server(_app_dir: &StrictPath) -> std::io::Result<Instance> {
+        Ok(Instance::disabled())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_instance_hands_off_activation_to_primary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = StrictPath::from(tmp.path());
+
+        let mut primary = match acquire_for(&dir, &Activation::default()) {
+            Acquire::Primary(instance) => instance,
+            Acquire::HandedOff => panic!("expected first instance to be primary"),
+        };
+        let mut rx = primary.take_receiver().unwrap();
+
+        let second_activation = Activation {
+            custom_game: Some("My Custom Game".to_string()),
+        };
+        assert!(matches!(acquire_for(&dir, &second_activation), Acquire::HandedOff));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let received = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), rx.recv()).await })
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, second_activation);
+
+        // A third launch (without custom_game) also hands off cleanly.
+        assert!(matches!(acquire_for(&dir, &Activation::default()), Acquire::HandedOff));
+        let received2 = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), rx.recv()).await })
+            .unwrap()
+            .unwrap();
+        assert_eq!(received2, Activation::default());
+
+        // Different config directories remain independent.
+        let other_tmp = tempfile::tempdir().unwrap();
+        let other_dir = StrictPath::from(other_tmp.path());
+        assert!(matches!(
+            acquire_for(&other_dir, &Activation::default()),
+            Acquire::Primary(_)
+        ));
+
+        // Dropping primary frees the endpoint for a future instance.
+        drop(primary);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(matches!(acquire_for(&dir, &Activation::default()), Acquire::Primary(_)));
+    }
+}

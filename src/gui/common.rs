@@ -157,6 +157,7 @@ impl WatchStatus {
 #[derive(Debug, Clone)]
 pub enum Message {
     Ignore,
+    Activate(crate::gui::single_instance::Activation),
     Exit {
         user: bool,
     },

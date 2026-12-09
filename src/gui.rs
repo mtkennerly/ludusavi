@@ -14,6 +14,7 @@ mod popup_menu;
 mod screen;
 mod search;
 mod shortcuts;
+mod single_instance;
 mod style;
 mod undoable;
 mod widget;
@@ -24,6 +25,13 @@ use self::app::App;
 pub use self::common::Flags;
 
 pub fn run(flags: Flags) {
+    let activation = single_instance::Activation {
+        custom_game: flags.custom_game.clone(),
+    };
+    if !single_instance::acquire(&activation) {
+        return;
+    }
+
     let app = iced::application(move || App::new(flags.clone()), App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
@@ -65,4 +73,6 @@ pub fn run(flags: Flags) {
             .set_buttons(rfd::MessageButtons::Ok)
             .show();
     }
+
+    single_instance::cleanup();
 }
