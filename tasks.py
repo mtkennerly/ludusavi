@@ -104,6 +104,7 @@ def docs_cli(ctx):
         "--help",
         "backup --help",
         "restore --help",
+        "validate --help",
         "complete --help",
         "backups --help",
         "find --help",

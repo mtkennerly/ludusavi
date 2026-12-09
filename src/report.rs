@@ -180,6 +180,8 @@ pub enum ApiGame {
         backup_path: String,
         backups: Vec<ApiBackup>,
     },
+    /// Used by the `validate` command.
+    Validated { valid: bool },
     /// Used by the `find` command.
     Found {
         /// How well the title matches the query.
@@ -604,6 +606,22 @@ impl Reporter {
                         backups,
                     },
                 );
+            }
+        }
+    }
+
+    pub fn add_validation(&mut self, name: &str, valid: bool) {
+        if !valid {
+            self.trip_some_games_failed();
+        }
+        match self {
+            Self::Standard { parts, .. } => parts.push(if valid {
+                name.to_owned()
+            } else {
+                format!("{name} {}", TRANSLATOR.label_failed())
+            }),
+            Self::Json { output } => {
+                output.games.insert(name.to_owned(), ApiGame::Validated { valid });
             }
         }
     }

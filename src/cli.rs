@@ -808,6 +808,33 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
                 reporter.print(&restore_dir);
             }
         },
+        Subcommand::Validate { path, api, games } => {
+            let path = path.unwrap_or_else(|| config.restore.path.clone());
+            if !path.is_dir() {
+                return Err(Error::RestorationSourceInvalid { path });
+            }
+
+            let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
+            reporter.suppress_overall();
+            let layout = BackupLayout::new(path.clone());
+            let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
+            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+            let games = match evaluate_games(layout.restorable_game_set(), parse_games(games), &title_finder) {
+                Ok(games) => games,
+                Err(games) => {
+                    reporter.trip_unknown_games(games.clone());
+                    reporter.print_failure();
+                    return Err(Error::CliUnrecognizedGames { games });
+                }
+            };
+
+            for name in games {
+                let valid = layout.validate_game(&name, BackupId::Latest);
+                reporter.add_validation(&name, valid);
+                failed |= !valid;
+            }
+            reporter.print(&path);
+        }
         Subcommand::Find {
             api,
             multiple,
