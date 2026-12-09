@@ -136,8 +136,6 @@ impl Ludusavi {
             prepare_backup_target(&backup_dir)?;
         }
 
-        let retention = self.config.backup.retention;
-
         let games_specified = !games.is_empty();
         let games = evaluate_games(self.manifest.primary_titles(), games, &self.title_finder)?;
 
@@ -257,7 +255,7 @@ impl Ludusavi {
                     &scan_info,
                     &chrono::Utc::now(),
                     &self.config.backup.format,
-                    retention,
+                    self.config.backup.retention_for(name),
                     self.config.backup.only_constructive,
                 )
             };
@@ -786,6 +784,52 @@ mod tests {
             },
             err,
         );
+    }
+
+    #[test]
+    fn back_up_applies_each_primary_games_retention_in_one_operation() {
+        use crate::scan::layout::Backup;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let alpha = root.joined("alpha.sav");
+        let beta = root.joined("beta.sav");
+        let manifest = make_manifest(vec![
+            ("Alpha", game_with_file(&alpha)),
+            ("Beta", game_with_file(&beta)),
+            (
+                "Alias",
+                Game {
+                    alias: Some(s("Alpha")),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let mut config = make_config(root.joined("backups"));
+        config.backup.retention = Retention::new(1, 1);
+        config
+            .backup
+            .retention_overrides
+            .entry(s("Alpha"))
+            .or_default()
+            .differential = Some(0);
+        let mut api = Ludusavi::new(config, manifest);
+
+        for data in [b"v1", b"v2"] {
+            write_file(&alpha, data);
+            write_file(&beta, data);
+            api.back_up(parameters::BackUp {
+                games: vec![s("Alias"), s("Beta")],
+                finality: Finality::Final,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let a = api.layout.game_layout("Alpha").get_backups();
+        let b = api.layout.game_layout("Beta").get_backups();
+        assert!(matches!(a.as_slice(), [Backup::Full(_)]));
+        assert!(matches!(b.as_slice(), [Backup::Full(_), Backup::Differential(_)]));
     }
 
     #[test]

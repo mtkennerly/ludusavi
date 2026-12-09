@@ -15,12 +15,12 @@ use crate::{
         icon::Icon,
         shortcuts::TextHistories,
         style,
-        widget::{Column, Container, Element, IcedParentExt, Row, Space, pick_list, text},
+        widget::{Column, Container, Element, IcedParentExt, Row, Space, checkbox, number_input, pick_list, text},
     },
     lang::TRANSLATOR,
     prelude::{Error, Finality, SyncDirection},
     resource::{
-        config::{Config, Root},
+        config::{Config, RetentionOverride, Root},
         manifest,
     },
 };
@@ -44,6 +44,8 @@ pub enum ModalInputKind {
 
 #[derive(Debug, Clone)]
 pub enum ModalField {
+    FullRetention(Option<u8>),
+    DifferentialRetention(Option<u8>),
     Url(String),
     Host(String),
     Port(String),
@@ -131,6 +133,7 @@ pub enum Kind {
     ConfigureFtpRemote,
     ConfigureSmbRemote,
     ConfigureWebDavRemote,
+    GameRetention,
     GameNotes,
     ActiveScanGames,
 }
@@ -173,11 +176,44 @@ pub enum Modal {
     ConfigureWebDavRemote {
         provider: WebDavProvider,
     },
+    GameRetention {
+        game: String,
+        limits: RetentionOverride,
+    },
     GameNotes {
         game: String,
         notes: Vec<manifest::Note>,
     },
     ActiveScanGames,
+}
+
+fn retention_row(
+    label: String,
+    global: u8,
+    limit: Option<u8>,
+    minimum: u8,
+    change: fn(Option<u8>) -> ModalField,
+) -> Row<'static> {
+    Row::new()
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .push(text(label).width(180))
+        .push(
+            checkbox(TRANSLATOR.use_global_limit(global), limit.is_none(), move |inherit| {
+                Message::EditedModalField(change((!inherit).then_some(global.max(minimum))))
+            })
+            .class(style::Checkbox)
+            .width(180),
+        )
+        .push(
+            Container::new(limit.map(|value| {
+                number_input(value.into(), String::new(), i32::from(minimum)..=255, move |x| {
+                    Message::EditedModalField(change(Some(x as u8)))
+                })
+            }))
+            .width(145)
+            .height(30),
+        )
 }
 
 impl Modal {
@@ -197,6 +233,7 @@ impl Modal {
             Modal::ConfigureFtpRemote => Kind::ConfigureFtpRemote,
             Modal::ConfigureSmbRemote => Kind::ConfigureSmbRemote,
             Modal::ConfigureWebDavRemote { .. } => Kind::ConfigureWebDavRemote,
+            Modal::GameRetention { .. } => Kind::GameRetention,
             Modal::GameNotes { .. } => Kind::GameNotes,
             Modal::ActiveScanGames => Kind::ActiveScanGames,
         }
@@ -211,6 +248,7 @@ impl Modal {
             | Modal::ConfirmCloudSync { .. }
             | Modal::ConfigureFtpRemote
             | Modal::ConfigureSmbRemote
+            | Modal::GameRetention { .. }
             | Modal::ConfigureWebDavRemote { .. } => true,
             Modal::Error { .. }
             | Modal::Errors { .. }
@@ -240,6 +278,7 @@ impl Modal {
             Modal::ConfigureFtpRemote => false,
             Modal::ConfigureSmbRemote => false,
             Modal::ConfigureWebDavRemote { .. } => false,
+            Modal::GameRetention { .. } => false,
             Modal::GameNotes { .. } => false,
             Modal::ActiveScanGames => false,
         }
@@ -258,6 +297,7 @@ impl Modal {
             | Self::ConfirmAddMissingRoots(..)
             | Self::ConfigureFtpRemote { .. }
             | Self::ConfigureSmbRemote { .. }
+            | Self::GameRetention { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::AppUpdate { .. } => ModalVariant::Confirm,
             Self::BackupValidation { games } => {
@@ -316,6 +356,9 @@ impl Modal {
             Self::ConfigureFtpRemote { .. } => RemoteChoice::Ftp.to_string(),
             Self::ConfigureSmbRemote { .. } => RemoteChoice::Smb.to_string(),
             Self::ConfigureWebDavRemote { .. } => RemoteChoice::WebDav.to_string(),
+            Self::GameRetention { game, .. } => {
+                format!("{} — {}", TRANSLATOR.backup_retention(), config.display_name(game))
+            }
             Self::GameNotes { game, .. } => game.clone(),
             Self::ActiveScanGames => "".to_string(),
         }
@@ -329,6 +372,7 @@ impl Modal {
             | Self::BackupValidation { .. }
             | Self::GameNotes { .. }
             | Self::ActiveScanGames => Some(Message::CloseModal),
+            Self::GameRetention { .. } => Some(Message::ApplyGameRetention),
             Self::Exiting => None,
             Self::ConfirmBackup { games } => Some(Message::Backup(BackupPhase::Start {
                 preview: false,
@@ -452,6 +496,7 @@ impl Modal {
             | Self::AppUpdate { .. }
             | Self::ConfigureFtpRemote { .. }
             | Self::ConfigureSmbRemote { .. }
+            | Self::GameRetention { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
             | Self::ActiveScanGames => vec![],
@@ -539,6 +584,24 @@ impl Modal {
                         provider,
                         WebDavProvider::ALL,
                         ModalField::WebDavProvider,
+                    ));
+            }
+            Self::GameRetention { limits, .. } => {
+                let global = config.backup.retention;
+                col = col
+                    .push(retention_row(
+                        TRANSLATOR.full_retention(),
+                        global.full,
+                        limits.full.map(|x| x.get()),
+                        1,
+                        ModalField::FullRetention,
+                    ))
+                    .push(retention_row(
+                        TRANSLATOR.differential_retention(),
+                        global.differential,
+                        limits.differential,
+                        0,
+                        ModalField::DifferentialRetention,
                     ));
             }
             Self::GameNotes { notes, .. } => {
@@ -644,6 +707,7 @@ impl Modal {
             | Self::UpdatingManifest
             | Self::ConfigureFtpRemote { .. }
             | Self::ConfigureSmbRemote { .. }
+            | Self::GameRetention { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
             | Self::ActiveScanGames => (),
@@ -683,6 +747,7 @@ impl Modal {
             | Self::UpdatingManifest
             | Self::ConfigureFtpRemote { .. }
             | Self::ConfigureSmbRemote { .. }
+            | Self::GameRetention { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
             | Self::ActiveScanGames => (),
@@ -706,6 +771,7 @@ impl Modal {
             | Self::UpdatingManifest
             | Self::ConfigureFtpRemote { .. }
             | Self::ConfigureSmbRemote { .. }
+            | Self::GameRetention { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
             | Self::ActiveScanGames => (),
@@ -727,6 +793,7 @@ impl Modal {
             | Self::UpdatingManifest
             | Self::ConfigureFtpRemote { .. }
             | Self::ConfigureSmbRemote { .. }
+            | Self::GameRetention { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
             | Self::ActiveScanGames => false,
@@ -748,6 +815,7 @@ impl Modal {
             | Self::UpdatingManifest
             | Self::ConfigureFtpRemote { .. }
             | Self::ConfigureSmbRemote { .. }
+            | Self::GameRetention { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
             | Self::ActiveScanGames => 2,

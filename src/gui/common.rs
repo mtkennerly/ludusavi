@@ -277,6 +277,7 @@ pub enum Message {
     RcloneMonitor(rclone_monitor::Event),
     FinalizeRemote(Remote),
     EditedModalField(ModalField),
+    ApplyGameRetention,
     ModalChangePage(usize),
     ShowCustomGame {
         name: String,
@@ -891,6 +892,7 @@ impl From<Screen> for ScrollSubject {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameAction {
+    Retention,
     Customize,
     PreviewBackup,
     Backup { confirm: bool },
@@ -919,6 +921,7 @@ impl GameAction {
                 ScanKind::Backup => {
                     options.push(Self::PreviewBackup);
                     options.push(Self::Backup { confirm: true });
+                    options.push(Self::Retention);
                 }
                 ScanKind::Restore => {
                     options.push(Self::PreviewRestore);
@@ -960,6 +963,7 @@ impl GameAction {
                 }
             }
             GameAction::PreviewBackup | GameAction::PreviewRestore => Icon::Refresh,
+            GameAction::Retention => Icon::Settings,
             GameAction::Customize => Icon::Edit,
             GameAction::Wiki => Icon::Language,
             GameAction::Comment => Icon::Comment,
@@ -988,6 +992,7 @@ impl ToString for GameAction {
                     TRANSLATOR.restore_button_no_confirmation()
                 }
             }
+            Self::Retention => TRANSLATOR.backup_retention(),
             Self::Customize => TRANSLATOR.customize_button(),
             Self::Wiki => TRANSLATOR.pcgamingwiki(),
             Self::Comment => TRANSLATOR.comment_button(),
@@ -1281,10 +1286,15 @@ mod tests {
             vec![
                 GameAction::PreviewBackup,
                 GameAction::Backup { confirm: true },
+                GameAction::Retention,
                 GameAction::Customize,
                 GameAction::MakeAlias,
                 GameAction::Wiki,
             ]
+        );
+
+        assert!(
+            GameAction::options(ScanKind::Backup, false, true, true, false, false).contains(&GameAction::Retention)
         );
 
         // Backup ignores has_backups and locked; operating hides Preview/Backup; customized hides Customize; invented hides Wiki.

@@ -2,7 +2,7 @@ pub mod root;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    num::NonZeroUsize,
+    num::{NonZeroU8, NonZeroUsize},
     sync::{Arc, Mutex},
 };
 
@@ -1239,6 +1239,19 @@ impl ZstdCompression {
     pub const RANGE: std::ops::RangeInclusive<i32> = -7..=22;
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RetentionOverride {
+    /// Full backups to keep. Omit to inherit the global limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 255))]
+    pub full: Option<NonZeroU8>,
+    /// Differential backups per full backup. Omit to inherit, or set to zero to disable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 255))]
+    pub differential: Option<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BackupConfig {
@@ -1251,6 +1264,9 @@ pub struct BackupConfig {
     pub toggled_registry: ToggledRegistry,
     pub sort: Sort,
     pub retention: Retention,
+    /// Per-game limits keyed by the primary game name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub retention_overrides: BTreeMap<String, RetentionOverride>,
     pub format: BackupFormats,
     /// Don't create a new backup if there are only removed saves and no new/edited ones.
     pub only_constructive: bool,
@@ -1543,6 +1559,16 @@ impl Default for ManifestConfig {
     }
 }
 
+impl BackupConfig {
+    pub fn retention_for(&self, game: &str) -> Retention {
+        let Some(limits) = self.retention_overrides.get(game) else {
+            return self.retention;
+        };
+        self.retention
+            .with_limits(limits.full.map(NonZeroU8::get), limits.differential)
+    }
+}
+
 impl Default for BackupConfig {
     fn default() -> Self {
         Self {
@@ -1553,6 +1579,7 @@ impl Default for BackupConfig {
             toggled_registry: Default::default(),
             sort: Default::default(),
             retention: Retention::default(),
+            retention_overrides: BTreeMap::new(),
             format: Default::default(),
             only_constructive: Default::default(),
             automatic: Default::default(),
@@ -2288,6 +2315,43 @@ mod tests {
     use crate::testing::s;
 
     #[test]
+    fn retention_overrides_round_trip_and_inherit_each_limit_independently() {
+        let mut config = Config::load_from_string(
+            r#"
+            backup:
+              retention: { full: 2, differential: 3 }
+              retentionOverrides:
+                Alpha: { full: 2 }
+                Beta: { differential: 0 }
+                Gamma: { full: 255, differential: 255 }
+            "#,
+        )
+        .unwrap();
+        let saved = serde_yaml::to_string(&config).unwrap();
+        config = Config::load_from_string(&saved).unwrap();
+        assert_eq!(None, config.backup.retention_overrides["Alpha"].differential);
+        assert_eq!(None, config.backup.retention_overrides["Beta"].full);
+
+        config.backup.retention = Retention::new(4, 5);
+        let backup = &config.backup;
+        assert_eq!(Retention::new(4, 5), backup.retention_for("Unconfigured"));
+        assert_eq!(Retention::new(2, 5), backup.retention_for("Alpha"));
+        assert_eq!(Retention::new(4, 0), backup.retention_for("Beta"));
+        let gamma = backup.retention_for("Gamma");
+        assert_eq!(Retention::new(255, 255), gamma);
+        assert_eq!(Retention::new(1, 255), gamma.with_limits(Some(1), None));
+        assert_eq!(Retention::new(255, 0), gamma.with_limits(None, Some(0)));
+    }
+
+    #[test]
+    fn invalid_retention_overrides_are_rejected() {
+        for limit in ["full: 0", "full: 256", "differential: -1", "differential: 256"] {
+            let yaml = format!("backup:\n  retentionOverrides:\n    Game:\n      {limit}");
+            assert!(Config::load_from_string(&yaml).is_err(), "{limit}");
+        }
+    }
+
+    #[test]
     fn can_parse_minimal_config() {
         let config = Config::load_from_string(
             r#"
@@ -2329,6 +2393,7 @@ mod tests {
                     toggled_registry: Default::default(),
                     sort: Default::default(),
                     retention: Retention::default(),
+                    retention_overrides: BTreeMap::new(),
                     format: Default::default(),
                     only_constructive: false,
                     automatic: Default::default(),
@@ -2470,6 +2535,7 @@ mod tests {
                     toggled_registry: Default::default(),
                     sort: Default::default(),
                     retention: Retention::default(),
+                    retention_overrides: BTreeMap::new(),
                     format: Default::default(),
                     only_constructive: true,
                     automatic: AutomaticBackup {
@@ -2708,6 +2774,7 @@ customGames:
                     toggled_registry: Default::default(),
                     sort: Default::default(),
                     retention: Retention::default(),
+                    retention_overrides: BTreeMap::new(),
                     format: Default::default(),
                     only_constructive: false,
                     automatic: Default::default(),

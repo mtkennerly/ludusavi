@@ -549,12 +549,10 @@ impl App {
                 ));
                 let steam_shortcuts = std::sync::Arc::new(steam);
                 let games_specified = self.operation.games_specified();
-                let retention = config
-                    .backup
-                    .retention
-                    .with_force_new_full(self.operation.should_force_new_full_backups());
+                let force_new_full = self.operation.should_force_new_full_backups();
 
                 for key in subjects {
+                    let retention = config.backup.retention_for(&key).with_force_new_full(force_new_full);
                     let game = manifest.0[&key].clone();
                     let config = config.clone();
                     let roots = roots.clone();
@@ -3287,6 +3285,16 @@ impl App {
                         })
                     }
                 }
+                GameAction::Retention => self.show_modal(Modal::GameRetention {
+                    limits: self
+                        .config
+                        .backup
+                        .retention_overrides
+                        .get(&game)
+                        .copied()
+                        .unwrap_or_default(),
+                    game,
+                }),
                 GameAction::Customize => self.customize_game(game),
                 GameAction::Wiki => Self::open_wiki(game),
                 GameAction::Comment => self.toggle_backup_comment_editor(game),
@@ -3485,8 +3493,30 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ApplyGameRetention => {
+                if let Some(Modal::GameRetention { game, limits }) = self.modals.last() {
+                    if *limits == config::RetentionOverride::default() {
+                        self.config.backup.retention_overrides.remove(game);
+                    } else {
+                        self.config.backup.retention_overrides.insert(game.clone(), *limits);
+                    }
+                    self.save_config();
+                    return self.close_modal();
+                }
+                Task::none()
+            }
             Message::EditedModalField(field) => {
                 match field {
+                    ModalField::FullRetention(value) => {
+                        if let Some(Modal::GameRetention { limits, .. }) = self.modals.last_mut() {
+                            limits.full = value.and_then(std::num::NonZeroU8::new);
+                        }
+                    }
+                    ModalField::DifferentialRetention(value) => {
+                        if let Some(Modal::GameRetention { limits, .. }) = self.modals.last_mut() {
+                            limits.differential = value;
+                        }
+                    }
                     ModalField::Url(new) => {
                         self.text_histories.modal.url.push(&new);
                     }
@@ -3723,6 +3753,47 @@ mod tests {
         gui::game_list::GameListEntry,
         scan::{Duplication, ScanChange, ScanInfo, ScannedFile},
     };
+
+    #[test]
+    fn game_retention_changes_are_staged_until_confirmed_and_reset_independently() {
+        let mut app = App::default();
+        let open = Message::GameAction {
+            action: GameAction::Retention,
+            game: "Game".into(),
+        };
+        let full = |x| Message::EditedModalField(ModalField::FullRetention(x));
+        let diff = |x| Message::EditedModalField(ModalField::DifferentialRetention(x));
+        let _ = app.update(open.clone());
+        let _ = app.update(full(Some(3)));
+        let _ = app.update(Message::CloseModal);
+        assert!(app.config.backup.retention_overrides.is_empty());
+        assert!(!app.pending_save.contains_key(&SaveKind::Config));
+
+        let _ = app.update(open.clone());
+        let _ = app.update(full(Some(1)));
+        let _ = app.update(diff(Some(0)));
+        let confirm = app.modals.last().unwrap().message(&app.text_histories).unwrap();
+        let _ = app.update(confirm);
+        assert!(app.modals.is_empty());
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+        app.config.backup.retention = config::Retention {
+            full: 4,
+            differential: 2,
+            force_new_full: false,
+        };
+        assert_eq!(config::Retention::default(), app.config.backup.retention_for("Game"));
+
+        let _ = app.update(open.clone());
+        let _ = app.update(full(None));
+        let _ = app.update(Message::ApplyGameRetention);
+        assert_eq!(4, app.config.backup.retention_for("Game").full);
+        assert_eq!(0, app.config.backup.retention_for("Game").differential);
+        let _ = app.update(open);
+        let _ = app.update(diff(None));
+        let _ = app.update(Message::ApplyGameRetention);
+        assert!(app.config.backup.retention_overrides.is_empty());
+        assert_eq!(app.config.backup.retention, app.config.backup.retention_for("Game"));
+    }
 
     #[test]
     fn clearing_duplicates_filter_restores_visible_games_after_disabling_all_matches() {

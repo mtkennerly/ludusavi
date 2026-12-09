@@ -1,6 +1,35 @@
 # Backup retention
-In the "other" screen's backup section,
-you can configure how many backups to keep.
+On the "other" screen, set the global limits for full backups (1–255)
+and differential backups per full backup (0–255).
+Set the differential limit to 0 to make only full backups.
+
+To change the limits for one game, preview your backups and open the game's
+three-dot menu in backup mode. Choose **Backup retention** and uncheck
+**Use global** for each limit you want to override. Choose **Continue** to save.
+Check **Use global** again to follow the current and future global value.
+An override stays fixed even if it equals the global value.
+
+In `config.yaml`, use the primary game name, even if you display an alias.
+Omit a limit to inherit it. For example, the following keeps five full backups
+for one game and disables differentials for another:
+
+```yaml
+backup:
+  retentionOverrides:
+    Game A:
+      full: 5
+    Game B:
+      differential: 0
+```
+
+For `backup`, `wrap`, and `watch`, an explicit `--full-limit` or
+`--differential-limit` takes precedence over the corresponding game setting
+for that run. The other limit still follows the game's configuration.
+Changing settings alone does not remove backups. Limits are applied when
+a new backup succeeds.
+
+## How retention works
+
 A full backup contains all save data for a game,
 while a differential backup contains just the data that has changed since the last full backup.
 

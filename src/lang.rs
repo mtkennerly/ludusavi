@@ -1207,6 +1207,16 @@ impl Translator {
         translate("field-redirects")
     }
 
+    pub fn backup_retention(&self) -> String {
+        translate("backup-retention")
+    }
+
+    pub fn use_global_limit(&self, value: u8) -> String {
+        let mut args = FluentArgs::new();
+        args.set("value", value);
+        translate_args("use-global-limit", &args)
+    }
+
     pub fn full_retention(&self) -> String {
         translate("field-retention-full")
     }

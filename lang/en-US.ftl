@@ -101,6 +101,8 @@ field-redirect-target =
 field-roots = Roots:
 field-backup-excluded-items = Backup exclusions:
 field-redirects = Redirects:
+backup-retention = Backup retention
+use-global-limit = Use global ({$value})
 # This appears next to the number of full backups that you'd like to keep.
 # A full backup includes all save files for a game.
 field-retention-full = Full:
