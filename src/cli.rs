@@ -20,6 +20,7 @@ use crate::{
     cli::parse::{Cli, CompletionShell, ConfigSubcommand, ManifestSubcommand, Subcommand},
     cloud::{CloudChange, Rclone, Remote},
     lang::{Language, TRANSLATOR},
+    notification::DesktopNotification,
     prelude::{
         Error, Finality, StrictPath, SyncDirection, app_dir, get_threads_from_env, initialize_rayon, register_sigint,
         unregister_sigint,
@@ -149,7 +150,48 @@ pub fn parse() -> Result<Cli, clap::Error> {
     Cli::try_parse()
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct WatchBackupSummary {
+    backed_up_games: BTreeSet<String>,
+    failed_games: BTreeSet<String>,
+    cloud_sync_failed: bool,
+}
+
+fn watch_backup_notification(
+    requested_games: &[String],
+    summary: &WatchBackupSummary,
+    has_error: bool,
+) -> DesktopNotification {
+    let (title, games): (String, Vec<String>) =
+        if !summary.failed_games.is_empty() || summary.cloud_sync_failed || has_error {
+            let games = if summary.failed_games.is_empty() {
+                requested_games.to_vec()
+            } else {
+                summary.failed_games.iter().cloned().collect()
+            };
+            (TRANSLATOR.automatic_backup_failed_label(), games)
+        } else if !summary.backed_up_games.is_empty() {
+            (
+                TRANSLATOR.automatic_backup_completed_label(),
+                summary.backed_up_games.iter().cloned().collect(),
+            )
+        } else {
+            (TRANSLATOR.automatic_backup_unchanged_label(), requested_games.to_vec())
+        };
+
+    DesktopNotification::new(title, games.join(", "))
+}
+
 pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool) -> Result<(), Error> {
+    run_inner(sub, no_manifest_update, try_manifest_update, None)
+}
+
+fn run_inner(
+    sub: Subcommand,
+    no_manifest_update: bool,
+    try_manifest_update: bool,
+    mut watch_summary: Option<&mut WatchBackupSummary>,
+) -> Result<(), Error> {
     let mut config = Config::load()?;
     if let Some(threads) = get_threads_from_env().or(config.runtime.threads) {
         initialize_rayon(threads);
@@ -432,6 +474,9 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
                     );
                     if sync_result.is_err() {
                         reporter.trip_cloud_sync_failed();
+                        if let Some(summary) = watch_summary.as_deref_mut() {
+                            summary.cloud_sync_failed = true;
+                        }
                     }
                 }
             }
@@ -463,6 +508,15 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
             }
 
             for (name, scan_info, backup_info, decision) in &info {
+                if let Some(summary) = watch_summary.as_deref_mut()
+                    && let Some(backup_info) = backup_info.as_ref()
+                {
+                    if backup_info.successful() {
+                        summary.backed_up_games.insert(scan_info.game_name.clone());
+                    } else {
+                        summary.failed_games.insert(scan_info.game_name.clone());
+                    }
+                }
                 if !reporter.add_game(
                     name,
                     scan_info,
@@ -1313,6 +1367,8 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
             include_disabled,
             poll_interval,
             exit_delay,
+            notifications,
+            no_notifications,
             games,
         } => {
             if *crate::prelude::FLATPAK {
@@ -1379,6 +1435,8 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
             let exit_delay_duration = exit_delay
                 .map(Duration::from_secs)
                 .unwrap_or_else(|| config.backup.automatic.exit_delay_duration());
+            let show_notifications =
+                !preview && negatable_flag(notifications, no_notifications, config.backup.automatic.notifications);
 
             let mut monitor = watch::Monitor::new(exit_delay_duration);
             let mut scanner = watch::Scanner::new();
@@ -1417,7 +1475,8 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
 
                     if !games_to_back_up.is_empty() {
                         log::info!("Starting automatic backup: {}", games_to_back_up.join(", "));
-                        if let Err(err) = run(
+                        let mut summary = WatchBackupSummary::default();
+                        let has_error = match run_inner(
                             Subcommand::Backup {
                                 preview,
                                 path: path.clone(),
@@ -1441,9 +1500,17 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool)
                             },
                             true,
                             false,
+                            Some(&mut summary),
                         ) {
-                            log::error!("Automatic backup failed for [{}]: {err:?}", games_to_back_up.join(", "));
-                            show_error(&games_to_back_up, &err, false, true);
+                            Ok(()) => false,
+                            Err(err) => {
+                                log::error!("Automatic backup failed for [{}]: {err:?}", games_to_back_up.join(", "));
+                                show_error(&games_to_back_up, &err, false, true);
+                                true
+                            }
+                        };
+                        if show_notifications {
+                            watch_backup_notification(&games_to_back_up, &summary, has_error).send();
                         }
                         // `Subcommand::Backup` may run `sync_cloud`, which replaces and unregisters
                         // the process-wide SIGINT handler; re-register so Ctrl-C still exits cleanly.
@@ -1612,5 +1679,55 @@ fn sync_cloud(
             }
             None => (),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_watch_backup_notifications_by_outcome() {
+        let requested = vec!["Game A".to_string(), "Game B".to_string()];
+
+        let completed = WatchBackupSummary {
+            backed_up_games: BTreeSet::from(["Game B".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            watch_backup_notification(&requested, &completed, false),
+            DesktopNotification::new(TRANSLATOR.automatic_backup_completed_label(), "Game B")
+        );
+
+        let unchanged = WatchBackupSummary::default();
+        assert_eq!(
+            watch_backup_notification(&requested, &unchanged, false),
+            DesktopNotification::new(TRANSLATOR.automatic_backup_unchanged_label(), "Game A, Game B")
+        );
+
+        let failed_game = WatchBackupSummary {
+            backed_up_games: BTreeSet::from(["Game A".to_string()]),
+            failed_games: BTreeSet::from(["Game B".to_string()]),
+            cloud_sync_failed: false,
+        };
+        assert_eq!(
+            watch_backup_notification(&requested, &failed_game, true),
+            DesktopNotification::new(TRANSLATOR.automatic_backup_failed_label(), "Game B")
+        );
+
+        let failed_cloud = WatchBackupSummary {
+            backed_up_games: BTreeSet::from(["Game A".to_string()]),
+            failed_games: BTreeSet::new(),
+            cloud_sync_failed: true,
+        };
+        assert_eq!(
+            watch_backup_notification(&requested, &failed_cloud, false),
+            DesktopNotification::new(TRANSLATOR.automatic_backup_failed_label(), "Game A, Game B")
+        );
+
+        assert_eq!(
+            watch_backup_notification(&requested, &unchanged, true),
+            DesktopNotification::new(TRANSLATOR.automatic_backup_failed_label(), "Game A, Game B")
+        );
     }
 }

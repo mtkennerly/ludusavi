@@ -105,6 +105,7 @@ pub enum Event {
     AutomaticBackupEnabled(bool),
     AutomaticBackupPollInterval(u64),
     AutomaticBackupExitDelay(u64),
+    AutomaticBackupNotifications(bool),
 }
 
 impl Event {
@@ -169,7 +170,8 @@ impl Event {
             | Self::OnlyConstructiveBackups(_)
             | Self::AutomaticBackupEnabled(_)
             | Self::AutomaticBackupPollInterval(_)
-            | Self::AutomaticBackupExitDelay(_) => false,
+            | Self::AutomaticBackupExitDelay(_)
+            | Self::AutomaticBackupNotifications(_) => false,
         }
     }
 }
@@ -1218,6 +1220,8 @@ pub struct AutomaticBackup {
     pub poll_interval: u64,
     /// How long to wait after a game exits before backing it up, in seconds.
     pub exit_delay: u64,
+    /// Show desktop notifications when automatic backups finish.
+    pub notifications: bool,
 }
 
 impl Default for AutomaticBackup {
@@ -1226,6 +1230,7 @@ impl Default for AutomaticBackup {
             enabled: false,
             poll_interval: Self::DEFAULT_POLL_INTERVAL,
             exit_delay: Self::DEFAULT_EXIT_DELAY,
+            notifications: false,
         }
     }
 }
@@ -2332,6 +2337,7 @@ mod tests {
                 enabled: true
                 pollInterval: 5
                 exitDelay: 10
+                notifications: true
             restore:
               path: ~/restore
               ignoredGames:
@@ -2418,6 +2424,7 @@ mod tests {
                         enabled: true,
                         poll_interval: 5,
                         exit_delay: 10,
+                        notifications: true,
                     },
                 },
                 restore: RestoreConfig {
@@ -2553,6 +2560,7 @@ backup:
     enabled: false
     pollInterval: 2
     exitDelay: 4
+    notifications: false
 restore:
   path: ~/restore
   ignoredGames:

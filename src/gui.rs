@@ -25,10 +25,8 @@ use iced::Size;
 use self::app::App;
 pub use self::common::Flags;
 
-const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
-
 pub(crate) fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
-    let buffer = image::load_from_memory(APP_ICON_BYTES).ok()?.to_rgba8();
+    let buffer = image::load_from_memory(crate::APP_ICON_BYTES).ok()?.to_rgba8();
     let width = buffer.width();
     let height = buffer.height();
     Some((buffer.into_raw(), width, height))

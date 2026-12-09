@@ -1,8 +1,11 @@
 mod cli;
 mod gui;
+mod notification;
 
 #[cfg(test)]
 mod testing;
+
+pub(crate) const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
 
 use self::gui::Flags;
 use ludusavi::{

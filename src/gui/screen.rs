@@ -641,6 +641,17 @@ pub fn other<'a>(
                                             Message::config(|x| config::Event::AutomaticBackupExitDelay(x as u64)),
                                         ))
                                 })
+                                .push_if(config.backup.automatic.enabled, || {
+                                    Row::new()
+                                        .padding(padding::left(29))
+                                        .spacing(5)
+                                        .align_y(Alignment::Center)
+                                        .push(checkbox(
+                                            TRANSLATOR.automatic_backup_notifications(),
+                                            config.backup.automatic.notifications,
+                                            Message::config(config::Event::AutomaticBackupNotifications),
+                                        ))
+                                })
                                 .push_if(
                                     config.backup.automatic.enabled
                                         && !*crate::prelude::FLATPAK

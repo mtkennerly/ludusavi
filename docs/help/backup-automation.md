@@ -8,7 +8,8 @@ You can do this using any task automation app that can invoke Ludusavi's [comman
 Ludusavi can also watch for running games and automatically back them up shortly after they close:
 
 * GUI: `Other` -> `Backup` -> `Back up enabled games automatically when they close while Ludusavi is running`
-* CLI: Run `ludusavi watch`.
+  (you can also enable desktop notifications when automatic backups finish)
+* CLI: Run `ludusavi watch`
 
 Ludusavi detects games using a mix of manifest data, launcher metadata, Steam runtime state,
 as well as any manually defined executables from custom game entries.

@@ -24,7 +24,8 @@
     This incorporates known game executables from the manifest and from launcher metadata,
     plus you can specify executables manually as part of a custom game entry.
 
-    This is available in the GUI under `Other` -> `Backup` and in the CLI as `ludusavi watch`.
+    This is available in the GUI under `Other` -> `Backup` and in the CLI as `ludusavi watch`
+    (with an option for desktop notifications in both).
 
     It's still recommended to pair this with [scheduled backups](/docs/help/backup-automation.md),
     since not all games may be detected.

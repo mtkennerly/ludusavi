@@ -596,6 +596,17 @@ pub enum Subcommand {
         #[clap(long)]
         exit_delay: Option<u64>,
 
+        /// Show desktop notifications when automatic backups finish.
+        /// This has no effect on previews.
+        /// When not specified, this defers to the config file.
+        #[clap(long)]
+        notifications: bool,
+
+        /// Don't show desktop notifications when automatic backups finish.
+        /// When not specified, this defers to the config file.
+        #[clap(long, conflicts_with("notifications"))]
+        no_notifications: bool,
+
         /// Only watch these specific games.
         /// Alternatively supports stdin (one value per line).
         #[clap()]
@@ -1752,6 +1763,8 @@ mod tests {
                 include_disabled: false,
                 poll_interval: None,
                 exit_delay: None,
+                notifications: false,
+                no_notifications: false,
                 games: vec![],
             }),
         };
@@ -1770,6 +1783,7 @@ mod tests {
             "5",
             "--exit-delay",
             "10",
+            "--notifications",
             "--no-cloud-sync",
             "--include-disabled",
             "Game One",
@@ -1793,6 +1807,8 @@ mod tests {
                 include_disabled: true,
                 poll_interval: Some(5),
                 exit_delay: Some(10),
+                notifications: true,
+                no_notifications: false,
                 games: vec![s("Game One"), s("Game Two")],
             }),
         };
@@ -1802,5 +1818,19 @@ mod tests {
     #[test]
     fn rejects_cli_watch_with_zero_poll_interval() {
         assert!(Cli::try_parse_from(["ludusavi", "watch", "--poll-interval", "0"]).is_err());
+    }
+
+    #[test]
+    fn accepts_cli_watch_with_no_notifications_and_rejects_conflict() {
+        let parsed = Cli::parse_from(["ludusavi", "watch", "--no-notifications"]);
+        assert!(matches!(
+            parsed.sub,
+            Some(Subcommand::Watch {
+                notifications: false,
+                no_notifications: true,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["ludusavi", "watch", "--notifications", "--no-notifications"]).is_err());
     }
 }

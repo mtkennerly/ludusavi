@@ -1543,6 +1543,10 @@ impl Translator {
         translate("automatic-backup-flatpak-warning")
     }
 
+    pub fn automatic_backup_notifications(&self) -> String {
+        translate("automatic-backup-notifications")
+    }
+
     pub fn automatic_backup_poll_interval(&self) -> String {
         self.field(&translate("automatic-backup-poll-interval"))
     }
@@ -1561,16 +1565,28 @@ impl Translator {
         translate_args("backup-at-time", &args)
     }
 
+    pub fn automatic_backup_completed_label(&self) -> String {
+        translate("automatic-backup-completed")
+    }
+
+    pub fn automatic_backup_unchanged_label(&self) -> String {
+        translate("automatic-backup-unchanged")
+    }
+
+    pub fn automatic_backup_failed_label(&self) -> String {
+        translate("automatic-backup-failed")
+    }
+
     pub fn automatic_backup_completed(&self, games: &[String]) -> String {
-        format!("{}: {}", translate("automatic-backup-completed"), games.join(", "))
+        format!("{}: {}", self.automatic_backup_completed_label(), games.join(", "))
     }
 
     pub fn automatic_backup_no_changes(&self, games: &[String]) -> String {
-        format!("{}: {}", translate("automatic-backup-no-changes"), games.join(", "))
+        format!("{}: {}", self.automatic_backup_unchanged_label(), games.join(", "))
     }
 
     pub fn automatic_backup_failed(&self, games: &[String]) -> String {
-        format!("{}: {}", translate("automatic-backup-failed"), games.join(", "))
+        format!("{}: {}", self.automatic_backup_failed_label(), games.join(", "))
     }
 
     pub fn close_to_tray(&self) -> String {

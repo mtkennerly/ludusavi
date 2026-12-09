@@ -785,6 +785,7 @@ impl App {
                 let active_auto = self.watch.active_backup.take();
                 self.go_idle();
 
+                let mut desktop_notification_task = None;
                 if let Some(active_auto) = active_auto {
                     let has_errors = errors.as_ref().is_some_and(|e| !e.is_empty());
                     let outcome = if !active_auto.failed_games.is_empty() || has_errors {
@@ -815,6 +816,17 @@ impl App {
                             }
                         }
                     };
+                    if let Some(desktop_notification) = self.automatic_backup_desktop_notification(outcome, &games) {
+                        desktop_notification_task = Some(
+                            Task::future(async move {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    desktop_notification.send();
+                                })
+                                .await;
+                            })
+                            .discard(),
+                        );
+                    }
                     let notification = match outcome {
                         AutomaticBackupOutcome::New | AutomaticBackupOutcome::Updated => {
                             TRANSLATOR.automatic_backup_completed(&games)
@@ -830,13 +842,11 @@ impl App {
                     });
                 }
 
-                if let Some(errors) = errors
+                let next_task = if let Some(errors) = errors
                     && !errors.is_empty()
                 {
-                    return self.show_modal(Modal::Errors { errors });
-                }
-
-                if let Some(jump) = self.jump_to_game_after_scan.take()
+                    self.show_modal(Modal::Errors { errors })
+                } else if let Some(jump) = self.jump_to_game_after_scan.take()
                     && found_single
                 {
                     use crate::gui::widget::operation::container_scroll_offset;
@@ -848,18 +858,23 @@ impl App {
                         SCAN_KIND,
                     );
 
-                    return self
-                        .switch_screen(Screen::Backup)
+                    self.switch_screen(Screen::Backup)
                         .chain(container_scroll_offset(jump.into()).map(move |offset| match offset {
                             Some(position) => Message::Scroll {
                                 subject: ScrollSubject::Backup,
                                 position,
                             },
                             None => Message::Ignore,
-                        }));
-                }
+                        }))
+                } else {
+                    Task::none()
+                };
 
-                Task::none()
+                if let Some(notification_task) = desktop_notification_task {
+                    Task::batch([notification_task, next_task])
+                } else {
+                    next_task
+                }
             }
         }
     }
@@ -1315,6 +1330,24 @@ impl App {
 
     fn invalidate_watch_index(&mut self) {
         self.watch.invalidate_index();
+    }
+
+    fn automatic_backup_desktop_notification(
+        &self,
+        outcome: AutomaticBackupOutcome,
+        games: &[String],
+    ) -> Option<crate::notification::DesktopNotification> {
+        if !self.config.backup.automatic.notifications {
+            return None;
+        }
+        let summary = match outcome {
+            AutomaticBackupOutcome::New | AutomaticBackupOutcome::Updated => {
+                TRANSLATOR.automatic_backup_completed_label()
+            }
+            AutomaticBackupOutcome::Unchanged => TRANSLATOR.automatic_backup_unchanged_label(),
+            AutomaticBackupOutcome::Failed => TRANSLATOR.automatic_backup_failed_label(),
+        };
+        Some(crate::notification::DesktopNotification::new(summary, games.join(", ")))
     }
 
     fn invalidate_restore_entry(&mut self, game: &str) {
@@ -2579,6 +2612,9 @@ impl App {
                         self.config.backup.automatic.exit_delay = seconds;
                         self.watch
                             .set_exit_delay(self.config.backup.automatic.exit_delay_duration());
+                    }
+                    config::Event::AutomaticBackupNotifications(enabled) => {
+                        self.config.backup.automatic.notifications = enabled;
                     }
                 }
 
@@ -3955,6 +3991,52 @@ mod tests {
         let last = app.watch.status().last_backup.expect("failed outcome recorded");
         assert_eq!(last.games, vec![game]);
         assert_eq!(last.outcome, AutomaticBackupOutcome::Failed);
+    }
+
+    #[test]
+    fn automatic_backup_desktop_notification_respects_config_and_formats_outcomes() {
+        let mut app = App::default();
+        let games = vec!["Game A".to_string(), "Game B".to_string()];
+
+        assert!(!app.config.backup.automatic.notifications);
+        assert!(
+            app.automatic_backup_desktop_notification(AutomaticBackupOutcome::New, &games)
+                .is_none()
+        );
+
+        let _ = app.update(Message::Config {
+            event: config::Event::AutomaticBackupNotifications(true),
+        });
+        assert!(app.config.backup.automatic.notifications);
+
+        assert_eq!(
+            app.automatic_backup_desktop_notification(AutomaticBackupOutcome::New, &games),
+            Some(crate::notification::DesktopNotification::new(
+                TRANSLATOR.automatic_backup_completed_label(),
+                "Game A, Game B",
+            ))
+        );
+        assert_eq!(
+            app.automatic_backup_desktop_notification(AutomaticBackupOutcome::Updated, &games),
+            Some(crate::notification::DesktopNotification::new(
+                TRANSLATOR.automatic_backup_completed_label(),
+                "Game A, Game B",
+            ))
+        );
+        assert_eq!(
+            app.automatic_backup_desktop_notification(AutomaticBackupOutcome::Unchanged, &games),
+            Some(crate::notification::DesktopNotification::new(
+                TRANSLATOR.automatic_backup_unchanged_label(),
+                "Game A, Game B",
+            ))
+        );
+        assert_eq!(
+            app.automatic_backup_desktop_notification(AutomaticBackupOutcome::Failed, &games),
+            Some(crate::notification::DesktopNotification::new(
+                TRANSLATOR.automatic_backup_failed_label(),
+                "Game A, Game B",
+            ))
+        );
     }
 
     #[test]

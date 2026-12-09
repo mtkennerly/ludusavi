@@ -310,9 +310,10 @@ operation-will-only-include-listed-games = This will only process the games that
 automatic-backup-enabled = Back up enabled games automatically when they close while Ludusavi is running
 automatic-backup-exit-delay = Delay after exit (seconds)
 automatic-backup-flatpak-warning = Automatic backup cannot detect games outside the Flatpak sandbox.
+automatic-backup-notifications = Show desktop notifications when automatic backups finish
 automatic-backup-poll-interval = Check interval (seconds)
 automatic-backup-completed = Automatic backup completed
-automatic-backup-no-changes = Automatic backup found no changes
+automatic-backup-unchanged = Automatic backup found no changes
 automatic-backup-failed = Automatic backup failed
 # {$time} is a clock time, such as 14:30.
 backup-at-time = Backup at {$time}
