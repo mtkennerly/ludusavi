@@ -30,6 +30,7 @@ pub enum Event {
     Theme(Theme),
     Language(Language),
     CheckRelease(bool),
+    CloseToTray(bool),
     BackupTarget(String),
     RestoreSource(String),
     Root(EditAction),
@@ -131,6 +132,7 @@ impl Event {
             Self::Theme(_)
             | Self::Language(_)
             | Self::CheckRelease(_)
+            | Self::CloseToTray(_)
             | Self::BackupTarget(_)
             | Self::RestoreSource(_)
             | Self::RedirectKind(_, _)
@@ -198,6 +200,8 @@ pub struct Runtime {
     pub threads: Option<NonZeroUsize>,
     /// Control certificate and hostname validation when performing downloads.
     pub network_security: Security,
+    /// Keep running in the system tray when the window is closed.
+    pub close_to_tray: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -2491,6 +2495,7 @@ mod tests {
 runtime:
   threads: ~
   networkSecurity: safe
+  closeToTray: false
 release:
   check: true
 manifest:

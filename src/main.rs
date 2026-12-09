@@ -243,13 +243,15 @@ fn main() {
             let flags = Flags {
                 update_manifest: !args.no_manifest_update,
                 custom_game: None,
+                start_in_tray: false,
             };
             gui::run(flags);
         }
-        Some(cli::parse::Subcommand::Gui { custom_game }) => {
+        Some(cli::parse::Subcommand::Gui { custom_game, tray }) => {
             let flags = Flags {
                 update_manifest: !args.no_manifest_update,
                 custom_game,
+                start_in_tray: tray,
             };
             gui::run(flags);
         }
@@ -318,7 +320,10 @@ mod tests {
         assert!(should_detach_console(None, false));
         assert!(!should_detach_console(None, true));
 
-        let gui = Subcommand::Gui { custom_game: None };
+        let gui = Subcommand::Gui {
+            custom_game: None,
+            tray: false,
+        };
         assert!(should_detach_console(Some(&gui), false));
         assert!(!should_detach_console(Some(&gui), true));
 

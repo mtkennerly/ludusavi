@@ -635,6 +635,11 @@ pub enum Subcommand {
         /// or scroll to an existing entry.
         #[clap(long)]
         custom_game: Option<String>,
+
+        /// Start in the system tray without opening the window.
+        /// Falls back to opening the window if the system tray is unavailable.
+        #[clap(long)]
+        tray: bool,
     },
 }
 
@@ -1619,7 +1624,10 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
-                sub: Some(Subcommand::Gui { custom_game: None }),
+                sub: Some(Subcommand::Gui {
+                    custom_game: None,
+                    tray: false,
+                }),
             },
         );
     }
@@ -1627,7 +1635,7 @@ mod tests {
     #[test]
     fn accepts_cli_gui_with_all_arguments() {
         check_args(
-            &["ludusavi", "gui", "--custom-game", "foo"],
+            &["ludusavi", "gui", "--custom-game", "foo", "--tray"],
             Cli {
                 config: None,
                 no_manifest_update: false,
@@ -1635,6 +1643,7 @@ mod tests {
                 debug: false,
                 sub: Some(Subcommand::Gui {
                     custom_game: Some("foo".to_string()),
+                    tray: true,
                 }),
             },
         );

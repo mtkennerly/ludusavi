@@ -44,6 +44,7 @@ button-enable-all = Enable all
 button-disable-all = Disable all
 button-customize = Customize
 button-exit = Exit
+button-show = Show
 button-comment = Comment
 button-lock = Lock
 button-unlock = Unlock
@@ -315,3 +316,5 @@ automatic-backup-no-changes = Automatic backup found no changes
 automatic-backup-failed = Automatic backup failed
 # {$time} is a clock time, such as 14:30.
 backup-at-time = Backup at {$time}
+
+close-to-tray = Keep running in the system tray when closed

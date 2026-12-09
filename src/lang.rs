@@ -819,6 +819,10 @@ impl Translator {
         translate("button-exit")
     }
 
+    pub fn show_button(&self) -> String {
+        translate("button-show")
+    }
+
     pub fn get_rclone_button(&self) -> String {
         let mut args = FluentArgs::new();
         args.set(APP, "Rclone");
@@ -1567,6 +1571,10 @@ impl Translator {
 
     pub fn automatic_backup_failed(&self, games: &[String]) -> String {
         format!("{}: {}", translate("automatic-backup-failed"), games.join(", "))
+    }
+
+    pub fn close_to_tray(&self) -> String {
+        translate("close-to-tray")
     }
 }
 

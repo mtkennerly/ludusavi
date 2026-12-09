@@ -352,39 +352,56 @@ pub fn other<'a>(
                 .padding(padding::top(0).bottom(5).left(15).right(15))
                 .width(Length::Fill)
                 .push(
-                    Row::new()
-                        .align_y(iced::Alignment::Center)
-                        .spacing(20)
-                        .push(text(TRANSLATOR.field_language()))
-                        .push(
-                            pick_list(
-                                Language::ALL,
-                                Some(config.language),
-                                Message::config(config::Event::Language),
+                    Container::new(
+                        Column::new()
+                            .padding(5)
+                            .spacing(10)
+                            .push(
+                                Row::new()
+                                    .align_y(iced::Alignment::Center)
+                                    .spacing(20)
+                                    .push(text(TRANSLATOR.field_language()))
+                                    .push(
+                                        pick_list(
+                                            Language::ALL,
+                                            Some(config.language),
+                                            Message::config(config::Event::Language),
+                                        )
+                                        .class(style::PickList::Primary),
+                                    ),
                             )
-                            .class(style::PickList::Primary),
-                        ),
-                )
-                .push(
-                    Row::new()
-                        .align_y(iced::Alignment::Center)
-                        .spacing(20)
-                        .push(text(TRANSLATOR.field_theme()))
-                        .push(
-                            pick_list(Theme::ALL, Some(config.theme), Message::config(config::Event::Theme))
-                                .class(style::PickList::Primary),
-                        ),
-                )
-                .push(
-                    Row::new()
-                        .align_y(iced::Alignment::Center)
-                        .spacing(20)
-                        .push(checkbox(
-                            TRANSLATOR.new_version_check(),
-                            config.release.check,
-                            Message::config(config::Event::CheckRelease),
-                        ))
-                        .push(button::open_url_icon(RELEASE_URL.to_string())),
+                            .push(
+                                Row::new()
+                                    .align_y(iced::Alignment::Center)
+                                    .spacing(20)
+                                    .push(text(TRANSLATOR.field_theme()))
+                                    .push(
+                                        pick_list(
+                                            Theme::ALL,
+                                            Some(config.theme),
+                                            Message::config(config::Event::Theme),
+                                        )
+                                        .class(style::PickList::Primary),
+                                    ),
+                            )
+                            .push(
+                                Row::new()
+                                    .align_y(iced::Alignment::Center)
+                                    .spacing(20)
+                                    .push(checkbox(
+                                        TRANSLATOR.new_version_check(),
+                                        config.release.check,
+                                        Message::config(config::Event::CheckRelease),
+                                    ))
+                                    .push(button::open_url_icon(RELEASE_URL.to_string())),
+                            )
+                            .push(checkbox(
+                                TRANSLATOR.close_to_tray(),
+                                config.runtime.close_to_tray,
+                                Message::config(config::Event::CloseToTray),
+                            )),
+                    )
+                    .class(style::Container::GameListEntry),
                 )
                 .push(
                     Column::new().spacing(5).push(text(TRANSLATOR.scan_field())).push(

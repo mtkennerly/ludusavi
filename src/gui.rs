@@ -16,6 +16,7 @@ mod search;
 mod shortcuts;
 mod single_instance;
 mod style;
+mod tray;
 mod undoable;
 mod widget;
 
@@ -24,42 +25,51 @@ use iced::Size;
 use self::app::App;
 pub use self::common::Flags;
 
+const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
+
+pub(crate) fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let buffer = image::load_from_memory(APP_ICON_BYTES).ok()?.to_rgba8();
+    let width = buffer.width();
+    let height = buffer.height();
+    Some((buffer.into_raw(), width, height))
+}
+
+pub(crate) fn window_settings(size: Option<Size>) -> iced::window::Settings {
+    let mut settings = iced::window::Settings {
+        min_size: Some(Size::new(800.0, 600.0)),
+        exit_on_close_request: false,
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: crate::prelude::linux_app_id(),
+            ..Default::default()
+        },
+        icon: load_app_icon_rgba()
+            .and_then(|(rgba, width, height)| iced::window::icon::from_rgba(rgba, width, height).ok()),
+        ..Default::default()
+    };
+    if let Some(size) = size {
+        settings.size = size;
+    }
+    settings
+}
+
 pub fn run(flags: Flags) {
     let activation = single_instance::Activation {
         custom_game: flags.custom_game.clone(),
+        show_window: !flags.start_in_tray,
     };
     if !single_instance::acquire(&activation) {
         return;
     }
 
-    let app = iced::application(move || App::new(flags.clone()), App::update, App::view)
+    let app = iced::daemon(move || App::new(flags.clone()), App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
         .title(App::title)
         .executor::<app::Executor>()
         .settings(iced::Settings {
             default_font: font::TEXT,
-            ..Default::default()
-        })
-        .window(iced::window::Settings {
-            min_size: Some(Size::new(800.0, 600.0)),
-            exit_on_close_request: false,
-            #[cfg(target_os = "linux")]
-            platform_specific: iced::window::settings::PlatformSpecific {
-                application_id: std::env::var(crate::prelude::ENV_LINUX_APP_ID)
-                    .unwrap_or_else(|_| crate::prelude::LINUX_APP_ID.to_string()),
-                ..Default::default()
-            },
-            icon: match image::load_from_memory(include_bytes!("../assets/icon.png")) {
-                Ok(buffer) => {
-                    let buffer = buffer.to_rgba8();
-                    let width = buffer.width();
-                    let height = buffer.height();
-                    let dynamic_image = image::DynamicImage::ImageRgba8(buffer);
-                    iced::window::icon::from_rgba(dynamic_image.into_bytes(), width, height).ok()
-                }
-                Err(_) => None,
-            },
+            fonts: vec![font::TEXT_DATA.into(), font::ICONS_DATA.into()],
             ..Default::default()
         });
 

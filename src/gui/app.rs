@@ -19,7 +19,7 @@ use crate::{
         notification::Notification,
         screen,
         shortcuts::{RootHistory, Shortcut, TextHistories, TextHistory},
-        single_instance, style,
+        single_instance, style, tray,
         widget::{
             Column, Container, Element, IcedParentExt, Progress, Row, Stack, id, operation::container_scroll_offset,
         },
@@ -178,12 +178,16 @@ pub struct App {
     modifiers: keyboard::Modifiers,
     jump_to_game_after_scan: Option<String>,
     watch: WatchState,
+    window_id: Option<iced::window::Id>,
+    window_size: Option<iced::Size>,
+    tray: Option<tray::Tray>,
 }
 
 impl App {
     fn go_idle(&mut self) {
         if self.exiting {
             self.save();
+            self.tray = None;
             single_instance::cleanup();
             std::process::exit(0);
         }
@@ -1767,11 +1771,7 @@ impl App {
 
     pub fn new(flags: Flags) -> (Self, Task<Message>) {
         let mut errors = vec![];
-        let mut commands = vec![
-            iced::font::load(std::borrow::Cow::Borrowed(crate::gui::font::TEXT_DATA)).map(|_| Message::Ignore),
-            iced::font::load(std::borrow::Cow::Borrowed(crate::gui::font::ICONS_DATA)).map(|_| Message::Ignore),
-            iced::window::oldest().and_then(iced::window::gain_focus),
-        ];
+        let mut commands = vec![];
 
         let mut modals: Vec<Modal> = vec![];
 
@@ -1841,6 +1841,8 @@ impl App {
 
         let watch = WatchState::new(&config.backup.automatic);
         let custom_game = flags.custom_game.clone();
+        let start_in_tray = flags.start_in_tray;
+        let tray = (config.runtime.close_to_tray || start_in_tray).then(tray::Tray::default);
 
         let mut app = Self {
             backup_screen: screen::Backup::new(&config, &cache),
@@ -1853,11 +1855,23 @@ impl App {
             text_histories,
             flags,
             watch,
+            tray,
             ..Self::default()
         };
 
-        if let Some(custom_game) = custom_game {
-            commands.push(app.open_custom_game(custom_game));
+        if start_in_tray {
+            if let Some(custom_game) = custom_game {
+                commands.push(app.open_custom_game(custom_game));
+            }
+            commands.push(Task::done(Message::InitTray { startup: true }));
+        } else {
+            let after_open = custom_game
+                .map(|game| app.open_custom_game(game))
+                .unwrap_or_else(Task::none);
+            commands.push(app.open_or_focus_window(after_open));
+            if app.tray.is_some() {
+                commands.push(Task::done(Message::InitTray { startup: false }));
+            }
         }
 
         log::debug!("Config on startup: {:?}", app.config);
@@ -1865,11 +1879,46 @@ impl App {
         (app, Task::batch(commands))
     }
 
-    pub fn title(&self) -> String {
+    fn open_or_focus_window(&mut self, after_open: Task<Message>) -> Task<Message> {
+        if !self.config.runtime.close_to_tray {
+            self.tray = None;
+        }
+
+        if let Some(id) = self.window_id {
+            Task::batch([
+                iced::window::minimize(id, false),
+                iced::window::gain_focus(id),
+                after_open,
+            ])
+        } else {
+            let (id, open) = iced::window::open(crate::gui::window_settings(self.window_size));
+            self.window_id = Some(id);
+            let mut after = Some(after_open);
+            open.then(move |id| Task::batch([iced::window::gain_focus(id), after.take().unwrap_or_else(Task::none)]))
+        }
+    }
+
+    fn exit(&mut self, user: bool) -> Task<Message> {
+        if self.operation.idle() || (user && self.exiting) {
+            self.save();
+            self.tray = None;
+            single_instance::cleanup();
+            std::process::exit(0)
+        } else {
+            self.exiting = true;
+            let mut tasks = vec![self.show_modal(Modal::Exiting), self.cancel_operation()];
+            if self.window_id.is_none() {
+                tasks.push(self.open_or_focus_window(Task::none()));
+            }
+            Task::batch(tasks)
+        }
+    }
+
+    pub fn title(&self, _window: iced::window::Id) -> String {
         TRANSLATOR.window_title()
     }
 
-    pub fn theme(&self) -> crate::gui::style::Theme {
+    pub fn theme(&self, _window: iced::window::Id) -> crate::gui::style::Theme {
         crate::gui::style::Theme::from(self.config.theme)
     }
 
@@ -1878,28 +1927,72 @@ impl App {
             Message::Ignore => Task::none(),
             Message::Activate(activation) => {
                 log::info!("Activated by another Ludusavi instance: {activation:?}");
-                let mut tasks = vec![
-                    iced::window::oldest()
-                        .and_then(|id| Task::batch([iced::window::minimize(id, false), iced::window::gain_focus(id)])),
-                ];
-
-                if let Some(custom_game) = activation.custom_game {
-                    tasks.push(self.open_custom_game(custom_game));
+                if !activation.show_window {
+                    return match activation.custom_game {
+                        Some(custom_game) => self.open_custom_game(custom_game),
+                        None => Task::none(),
+                    };
                 }
 
-                Task::batch(tasks)
+                let reopening = self.window_id.is_none();
+                let after_open = match activation.custom_game {
+                    Some(custom_game) => self.open_custom_game(custom_game),
+                    None if reopening => self.refresh_scroll_position(),
+                    None => Task::none(),
+                };
+                self.open_or_focus_window(after_open)
             }
-            Message::CloseModal => self.close_modal(),
-            Message::Exit { user } => {
-                if self.operation.idle() || (user && self.exiting) {
-                    self.save();
-                    single_instance::cleanup();
-                    std::process::exit(0)
+            Message::CloseRequested => {
+                if self.config.runtime.close_to_tray && self.tray.as_ref().is_some_and(tray::Tray::is_active) {
+                    if let Some(id) = self.window_id.take() {
+                        log::debug!("Closing window to system tray");
+                        return iced::window::close(id);
+                    }
+                    Task::none()
                 } else {
-                    self.exiting = true;
-                    Task::batch([self.show_modal(Modal::Exiting), self.cancel_operation()])
+                    self.exit(true)
                 }
             }
+            Message::WindowResized(size) => {
+                self.window_size = Some(size);
+                Task::none()
+            }
+            Message::WindowClosed(id) => {
+                if self.window_id == Some(id) {
+                    self.window_id = None;
+                }
+                Task::none()
+            }
+            Message::InitTray { startup } => {
+                if let Some(tray) = &mut self.tray {
+                    tray.start(tray::Labels::current())
+                        .map(move |result| Message::TrayInitialized { startup, result })
+                } else if startup && self.window_id.is_none() {
+                    self.open_or_focus_window(Task::none())
+                } else {
+                    Task::none()
+                }
+            }
+            Message::TrayInitialized { startup, result } => {
+                if startup && result == tray::InitResult::Unavailable && self.window_id.is_none() {
+                    log::warn!("Starting with visible window because system tray is unavailable");
+                    return self.open_or_focus_window(Task::none());
+                }
+                Task::none()
+            }
+            Message::Tray(event) => match event {
+                tray::Event::Show => {
+                    let after_open = if self.window_id.is_none() {
+                        self.refresh_scroll_position()
+                    } else {
+                        Task::none()
+                    };
+                    self.open_or_focus_window(after_open)
+                }
+                tray::Event::Exit => self.exit(true),
+            },
+            Message::CloseModal => self.close_modal(),
+            Message::Exit { user } => self.exit(user),
             Message::Save => {
                 self.save();
                 Task::none()
@@ -1968,9 +2061,24 @@ impl App {
                     config::Event::Language(language) => {
                         TRANSLATOR.set_language(language);
                         self.config.language = language;
+                        if let Some(tray) = &mut self.tray {
+                            task = Some(tray.update_labels(tray::Labels::current()).discard());
+                        }
                     }
                     config::Event::CheckRelease(enabled) => {
                         self.config.release.check = enabled;
+                    }
+                    config::Event::CloseToTray(enabled) => {
+                        self.config.runtime.close_to_tray = enabled;
+                        if enabled {
+                            let tray = self.tray.get_or_insert_with(tray::Tray::default);
+                            task = Some(
+                                tray.start(tray::Labels::current())
+                                    .map(|result| Message::TrayInitialized { startup: false, result }),
+                            );
+                        } else {
+                            self.tray = None;
+                        }
                     }
                     config::Event::BackupTarget(text) => {
                         self.text_histories.backup_target.push(&text);
@@ -3452,13 +3560,16 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
-            iced::event::listen_with(|event, _status, _window| match event {
+            iced::event::listen_with(|event, _status, window| match event {
                 iced::Event::Keyboard(event) => Some(Message::KeyboardEvent(event)),
-                iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::Exit { user: true }),
+                iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::CloseRequested),
+                iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+                iced::Event::Window(iced::window::Event::Closed) => Some(Message::WindowClosed(window)),
                 _ => None,
             }),
             rclone_monitor::run().map(Message::RcloneMonitor),
             single_instance::subscription().map(Message::Activate),
+            tray::subscription().map(Message::Tray),
         ];
 
         if self.timed_notification.is_some() {
@@ -3500,7 +3611,7 @@ impl App {
         iced::Subscription::batch(subscriptions)
     }
 
-    pub fn view(&self) -> Element {
+    pub fn view(&self, _window: iced::window::Id) -> Element {
         let content = Column::new()
             .align_x(Alignment::Center)
             .push(
@@ -3844,5 +3955,71 @@ mod tests {
         let last = app.watch.status().last_backup.expect("failed outcome recorded");
         assert_eq!(last.games, vec![game]);
         assert_eq!(last.outcome, AutomaticBackupOutcome::Failed);
+    }
+
+    #[test]
+    fn tray_startup_fallback_and_window_lifecycle() {
+        let mut app = App {
+            tray: Some(tray::Tray::default()),
+            ..App::default()
+        };
+
+        // Starting in tray with an available tray leaves the window closed.
+        let _ = app.update(Message::TrayInitialized {
+            startup: true,
+            result: tray::InitResult::Ready,
+        });
+        assert!(app.window_id.is_none());
+
+        // A secondary `--tray` activation does not open the window (even with `--custom-game`).
+        let _ = app.update(Message::Activate(single_instance::Activation {
+            custom_game: Some("My Custom Game".to_string()),
+            show_window: false,
+        }));
+        assert!(app.window_id.is_none());
+        assert_eq!(app.screen, Screen::CustomGames);
+        assert!(app.config.custom_games.iter().any(|x| x.name == "My Custom Game"));
+
+        // If the tray is unavailable on `--tray` startup, fall back to opening the window
+        // and drop the temporary tray when `close_to_tray` is disabled.
+        let _ = app.update(Message::TrayInitialized {
+            startup: true,
+            result: tray::InitResult::Unavailable,
+        });
+        let id = app.window_id.expect("fallback window should open");
+        assert!(app.tray.is_none());
+
+        // Resizing remembers window dimensions; closing clears the active window id.
+        let size = iced::Size::new(1024.0, 768.0);
+        let _ = app.update(Message::WindowResized(size));
+        assert_eq!(app.window_size, Some(size));
+
+        let _ = app.update(Message::WindowClosed(id));
+        assert!(app.window_id.is_none());
+
+        // With `close_to_tray` enabled, reopening from tray keeps the tray active.
+        app.config.runtime.close_to_tray = true;
+        app.tray = Some(tray::Tray::default());
+        let _ = app.update(Message::Tray(tray::Event::Show));
+        let reopened = app.window_id.expect("tray Show should reopen window");
+        assert!(app.tray.is_some());
+        let _ = app.update(Message::WindowClosed(reopened));
+        assert!(app.window_id.is_none());
+
+        // With `close_to_tray` disabled, reopening from tray removes the temporary tray.
+        app.config.runtime.close_to_tray = false;
+        let _ = app.update(Message::Activate(single_instance::Activation::default()));
+        assert!(app.window_id.is_some());
+        assert!(app.tray.is_none());
+
+        // Disabling close-to-tray updates config, drops tray, and queues save.
+        app.config.runtime.close_to_tray = true;
+        app.tray = Some(tray::Tray::default());
+        let _ = app.update(Message::Config {
+            event: config::Event::CloseToTray(false),
+        });
+        assert!(!app.config.runtime.close_to_tray);
+        assert!(app.tray.is_none());
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
     }
 }

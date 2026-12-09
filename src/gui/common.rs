@@ -37,6 +37,7 @@ pub const ERROR_ICON: text_input::Icon<iced::Font> = text_input::Icon {
 pub struct Flags {
     pub update_manifest: bool,
     pub custom_game: Option<String>,
+    pub start_in_tray: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +159,17 @@ impl WatchStatus {
 pub enum Message {
     Ignore,
     Activate(crate::gui::single_instance::Activation),
+    CloseRequested,
+    WindowResized(iced::Size),
+    WindowClosed(iced::window::Id),
+    InitTray {
+        startup: bool,
+    },
+    TrayInitialized {
+        startup: bool,
+        result: crate::gui::tray::InitResult,
+    },
+    Tray(crate::gui::tray::Event),
     Exit {
         user: bool,
     },

@@ -23,8 +23,10 @@ app = [
     "dep:iced",
     "dep:image",
     "dep:indicatif",
+    "dep:ksni",
     "dep:rfd",
     "dep:signal-hook",
+    "dep:tray-icon",
 ]
 
 [dependencies]
@@ -74,6 +76,12 @@ walkdir = "2.5.0"
 which = "6.0.3"
 whoami = "1.5.2"
 zip = "9.0.0"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = { version = "0.24.1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3.8", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 known-folders = "1.2.0"

@@ -11,9 +11,20 @@ use crate::{prelude::StrictPath, resource::manifest::Os};
 const MAX_MESSAGE_BYTES: u64 = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Activation {
     pub custom_game: Option<String>,
+    pub show_window: bool,
+}
+
+impl Default for Activation {
+    fn default() -> Self {
+        Self {
+            custom_game: None,
+            show_window: true,
+        }
+    }
 }
 
 pub enum Acquire {
@@ -446,6 +457,7 @@ mod tests {
 
         let second_activation = Activation {
             custom_game: Some("My Custom Game".to_string()),
+            show_window: true,
         };
         assert!(matches!(acquire_for(&dir, &second_activation), Acquire::HandedOff));
 

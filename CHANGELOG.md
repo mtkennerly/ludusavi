@@ -33,6 +33,8 @@
   * The Mac download is now packaged as `Ludusavi.app` for more standard integration.
     To use the CLI, run `Ludusavi.app/Contents/MacOS/Ludusavi` (or symlink it into your `PATH`).
     ([Contributed by marcodallagatta](https://github.com/mtkennerly/ludusavi/pull/642))
+  * GUI: You can now make Ludusavi keep running in the system tray when closed (under `Other`),
+    or start directly in the system tray with `ludusavi gui --tray`.
   * GUI: Number inputs can be edited directly as text, instead of just using the plus/minus buttons.
   * GUI: Next to a custom game save path, there is a button to quickly insert manifest placeholders.
     ([Contributed by a1156883061](https://github.com/mtkennerly/ludusavi/pull/641))
