@@ -168,6 +168,8 @@ label-primary-manifest = Primary manifest
 label-integration = Integration
 # This is a folder name where a specific game is installed
 label-installed-name = Installed name
+# This refers to how many backups to keep for a game.
+label-retention = Retention
 label-running = Running
 label-pending = Pending
 

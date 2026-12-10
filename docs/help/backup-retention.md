@@ -30,3 +30,8 @@ then Ludusavi will keep the full backup and just delete the oldest differential 
 
 On the restore screen, you can use the three-dot menu next to a game to lock any of its backups.
 Locked backups do not count toward the retention limits and are retained indefinitely.
+
+<!--
+You can also override the retention limits for individual games
+via [custom game entries](/docs/help/custom-games.md).
+-->

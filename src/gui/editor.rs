@@ -12,7 +12,7 @@ use crate::{
         search::CustomGamesFilter,
         shortcuts::TextHistories,
         style,
-        widget::{Column, Container, IcedParentExt, Row, Tooltip, checkbox, pick_list, text},
+        widget::{Column, Container, IcedParentExt, Row, Tooltip, checkbox, number_input, pick_list, text},
     },
     lang::TRANSLATOR,
     resource::{
@@ -670,6 +670,52 @@ pub fn custom_games<'a>(
                                             Message::config2(config::Event::CustomGameExecutable),
                                             i,
                                         )),
+                                )
+                        })
+                        .push_if(config.custom_games[i].kind() == CustomGameKind::Game, || {
+                            Row::new()
+                                .spacing(10)
+                                .align_y(Alignment::Center)
+                                .push(
+                                    Column::new()
+                                        .width(left_side)
+                                        .push(text(TRANSLATOR.field(&TRANSLATOR.retention_label()))),
+                                )
+                                .push(
+                                    Row::new()
+                                        .spacing(20)
+                                        .height(30)
+                                        .align_y(Alignment::Center)
+                                        .push(
+                                            checkbox(
+                                                TRANSLATOR.custom_label(),
+                                                x.retention.is_some(),
+                                                Message::config(move |enabled| {
+                                                    config::Event::CustomGameRetentionEnabled { index: i, enabled }
+                                                }),
+                                            )
+                                            .class(style::Checkbox),
+                                        )
+                                        .push(x.retention.map(|retention| {
+                                            number_input(
+                                                retention.full.get() as i32,
+                                                TRANSLATOR.full_retention(),
+                                                1..=255,
+                                                Message::config(move |v| {
+                                                    config::Event::CustomGameFullRetention(i, v as u8)
+                                                }),
+                                            )
+                                        }))
+                                        .push(x.retention.map(|retention| {
+                                            number_input(
+                                                retention.differential as i32,
+                                                TRANSLATOR.differential_retention(),
+                                                0..=255,
+                                                Message::config(move |v| {
+                                                    config::Event::CustomGameDiffRetention(i, v as u8)
+                                                }),
+                                            )
+                                        })),
                                 )
                         });
                 }

@@ -53,6 +53,12 @@ pub enum Event {
     CustomGameInstallDir(usize, EditAction),
     CustomGameWinePrefix(usize, EditAction),
     CustomGameExecutable(usize, EditAction),
+    CustomGameRetentionEnabled {
+        index: usize,
+        enabled: bool,
+    },
+    CustomGameFullRetention(usize, u8),
+    CustomGameDiffRetention(usize, u8),
     ExcludeStoreScreenshots(bool),
     CloudFilter(CloudFilter),
     BackupFilterIgnoredPath(EditAction),
@@ -145,6 +151,9 @@ impl Event {
             | Self::CustomGaleAliasDisplay(_, _)
             | Self::CustomGameFile(_, _)
             | Self::CustomGameRegistry(_, _)
+            | Self::CustomGameRetentionEnabled { .. }
+            | Self::CustomGameFullRetention(_, _)
+            | Self::CustomGameDiffRetention(_, _)
             | Self::ExcludeStoreScreenshots(_)
             | Self::CloudFilter(_)
             | Self::BackupFilterIgnoredPath(_)
@@ -1435,6 +1444,10 @@ pub struct CustomGame {
     /// Executable paths (or `<base>/...` relative paths) used to detect when this game is running.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub executables: Vec<String>,
+    /// Custom backup retention limits for this game.
+    /// If not set, the global retention limits are used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention: Option<Retention>,
     #[serde(skip)]
     pub expanded: bool,
 }
@@ -1479,6 +1492,7 @@ impl CustomGame {
             install_dir,
             wine_prefix,
             executables,
+            retention,
             expanded: _,
         } = self;
 
@@ -1489,6 +1503,7 @@ impl CustomGame {
             && install_dir.is_empty()
             && wine_prefix.is_empty()
             && executables.is_empty()
+            && retention.is_none()
     }
 }
 
@@ -1957,6 +1972,26 @@ impl Config {
         self.is_custom_game_enabled(index)
             && self.custom_games[index].kind() == CustomGameKind::Game
             && !self.custom_games[index].name.trim().is_empty()
+    }
+
+    pub fn backup_retention_for_game(&self, name: &str) -> Retention {
+        let mut custom_retention = None;
+        for custom in &self.custom_games {
+            if custom.ignore || custom.kind() != CustomGameKind::Game || custom.name != name {
+                continue;
+            }
+            match custom.integration {
+                Integration::Override => {
+                    custom_retention = custom.retention;
+                }
+                Integration::Extend => {
+                    if custom.retention.is_some() {
+                        custom_retention = custom.retention;
+                    }
+                }
+            }
+        }
+        custom_retention.unwrap_or(self.backup.retention)
     }
 
     pub fn expanded_roots(&self) -> Vec<Root> {
@@ -2562,6 +2597,7 @@ mod tests {
                         install_dir: vec![],
                         wine_prefix: vec![],
                         executables: vec![],
+                        retention: None,
                         expanded: false,
                     },
                     CustomGame {
@@ -2579,6 +2615,7 @@ mod tests {
                         ],
                         wine_prefix: vec![s("Wine Prefix 1"), s("Wine Prefix 2"), s("Wine Prefix 2")],
                         executables: vec![s("Executable 1"), s("Executable 2")],
+                        retention: None,
                         expanded: false,
                     },
                 ],
@@ -2796,6 +2833,7 @@ customGames:
                         install_dir: vec![],
                         wine_prefix: vec![],
                         executables: vec![],
+                        retention: None,
                         expanded: false,
                     },
                     CustomGame {
@@ -2813,6 +2851,7 @@ customGames:
                         ],
                         wine_prefix: vec![s("Wine Prefix 1"), s("Wine Prefix 2"), s("Wine Prefix 2")],
                         executables: vec![s("Executable 1"), s("Executable 2")],
+                        retention: None,
                         expanded: false,
                     },
                     CustomGame {
@@ -2826,6 +2865,7 @@ customGames:
                         install_dir: vec![],
                         wine_prefix: vec![],
                         executables: vec![],
+                        retention: None,
                         expanded: false,
                     },
                 ],
@@ -4108,6 +4148,12 @@ customGames:
             Event::CustomGaleAliasDisplay(0, true),
             Event::CustomGameFile(0, EditAction::Add),
             Event::CustomGameRegistry(0, EditAction::Add),
+            Event::CustomGameRetentionEnabled {
+                index: 0,
+                enabled: true,
+            },
+            Event::CustomGameFullRetention(0, 3),
+            Event::CustomGameDiffRetention(0, 2),
             Event::CloudFilter(CloudFilter::default()),
             Event::AutomaticBackupEnabled(true),
             Event::AutomaticBackupPollInterval(5),
@@ -4138,5 +4184,110 @@ customGames:
             (s("E:/PF"), s("C:/Program Files")),
             Config::program_files_dirs(None, Some(r"E:/PF\/"), None),
         );
+    }
+
+    #[test]
+    fn custom_game_retention_serialization_and_resolution() {
+        let yaml = r#"
+backup:
+  retention:
+    full: 2
+    differential: 1
+customGames:
+  - name: Inherited
+  - name: Overridden
+    retention:
+      full: 5
+      differential: 3
+  - name: Ignored
+    ignore: true
+    retention:
+      full: 9
+      differential: 4
+  - name: Alias Game
+    alias: Inherited
+    retention:
+      full: 8
+      differential: 2
+"#;
+        let config = Config::load_from_string(yaml).unwrap();
+        assert_eq!(None, config.custom_games[0].retention);
+        assert_eq!(Some(Retention::new(5, 3)), config.custom_games[1].retention);
+
+        // `None` retention is omitted on serialization, `Some` is serialized.
+        let serialized = serde_yaml::to_string(&config).unwrap();
+        assert!(serialized.contains("full: 5"));
+        assert!(serialized.contains("differential: 3"));
+        assert!(!serialized.contains("retention: null"));
+
+        // `is_empty` treats a custom game with only retention as non-empty.
+        assert!(
+            !CustomGame {
+                retention: Some(Retention::new(2, 0)),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+
+        // Resolution:
+        assert_eq!(Retention::new(2, 1), config.backup_retention_for_game("Unknown"));
+        assert_eq!(Retention::new(2, 1), config.backup_retention_for_game("Inherited"));
+        assert_eq!(Retention::new(5, 3), config.backup_retention_for_game("Overridden"));
+        assert_eq!(Retention::new(2, 1), config.backup_retention_for_game("Ignored"));
+        assert_eq!(Retention::new(2, 1), config.backup_retention_for_game("Alias Game"));
+
+        // Multiple entries with the same name respect Override vs Extend:
+        let mut multi = Config::default();
+        multi.backup.retention = Retention::new(2, 1);
+        multi.custom_games = vec![
+            CustomGame {
+                name: s("ExtendPreserves"),
+                integration: Integration::Override,
+                retention: Some(Retention::new(4, 2)),
+                ..Default::default()
+            },
+            CustomGame {
+                name: s("ExtendPreserves"),
+                integration: Integration::Extend,
+                retention: None,
+                ..Default::default()
+            },
+            CustomGame {
+                name: s("ExtendReplaces"),
+                integration: Integration::Override,
+                retention: Some(Retention::new(4, 2)),
+                ..Default::default()
+            },
+            CustomGame {
+                name: s("ExtendReplaces"),
+                integration: Integration::Extend,
+                retention: Some(Retention::new(6, 0)),
+                ..Default::default()
+            },
+            CustomGame {
+                name: s("OverrideClears"),
+                integration: Integration::Override,
+                retention: Some(Retention::new(4, 2)),
+                ..Default::default()
+            },
+            CustomGame {
+                name: s("OverrideClears"),
+                integration: Integration::Override,
+                retention: None,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(Retention::new(4, 2), multi.backup_retention_for_game("ExtendPreserves"));
+        assert_eq!(Retention::new(6, 0), multi.backup_retention_for_game("ExtendReplaces"));
+        assert_eq!(Retention::new(2, 1), multi.backup_retention_for_game("OverrideClears"));
+
+        // Invalid `full: 0` in custom game retention is rejected.
+        let invalid = r#"
+customGames:
+  - name: Bad
+    retention:
+      full: 0
+"#;
+        assert!(Config::load_from_string(invalid).is_err());
     }
 }

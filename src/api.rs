@@ -136,8 +136,6 @@ impl Ludusavi {
             prepare_backup_target(&backup_dir)?;
         }
 
-        let retention = self.config.backup.retention;
-
         let games_specified = !games.is_empty();
         let games = evaluate_games(self.manifest.primary_titles(), games, &self.title_finder)?;
 
@@ -253,6 +251,7 @@ impl Ludusavi {
             {
                 None
             } else {
+                let retention = self.config.backup_retention_for_game(name);
                 self.layout.game_layout(name).back_up(
                     &scan_info,
                     &chrono::Utc::now(),
@@ -1206,5 +1205,52 @@ mod tests {
             .unwrap();
         assert!(out.games.contains_key("Removed From Manifest"));
         assert_eq!(b"backed-up-data", read_file(&save).as_slice());
+    }
+
+    #[test]
+    fn backup_uses_custom_game_retention_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let save_global = root.joined("saves/global/save.txt");
+        let save_custom = root.joined("saves/custom/save.txt");
+        let backup_dir = root.joined("backups");
+        write_file(&save_global, b"v1");
+        write_file(&save_custom, b"v1");
+
+        let manifest = make_manifest(vec![
+            ("Global Game", game_with_file(&save_global)),
+            ("Custom Game", game_with_file(&save_custom)),
+        ]);
+        let mut config = make_config(backup_dir);
+        config.backup.retention = Retention::new(1, 0);
+        config.custom_games.push(crate::resource::config::CustomGame {
+            name: s("Custom Game"),
+            integration: crate::resource::config::Integration::Extend,
+            retention: Some(Retention::new(2, 0)),
+            ..Default::default()
+        });
+
+        let mut api = Ludusavi::new(config, manifest);
+        api.back_up(parameters::BackUp {
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+
+        write_file(&save_global, b"v2");
+        write_file(&save_custom, b"v2");
+        api.back_up(parameters::BackUp {
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let listed = api.list_backups(parameters::ListBackups::default()).unwrap();
+        let count = |name: &str| match listed.games.get(name) {
+            Some(ApiGame::Stored { backups, .. }) => backups.len(),
+            other => panic!("expected stored backups for {name}, got {other:?}"),
+        };
+        assert_eq!(1, count("Global Game"));
+        assert_eq!(2, count("Custom Game"));
     }
 }

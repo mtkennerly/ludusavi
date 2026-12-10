@@ -1411,6 +1411,7 @@ game:
             install_dir: vec!["GameDir".to_string()],
             wine_prefix: vec!["/prefix/custom".to_string()],
             executables: vec!["<base>/game.exe".to_string()],
+            retention: None,
             expanded: false,
         };
 
@@ -1458,6 +1459,7 @@ game:
             install_dir: vec!["GameDir".to_string()],
             wine_prefix: vec!["/prefix/custom".to_string()],
             executables: vec!["<base>/custom.exe".to_string()],
+            retention: None,
             expanded: false,
         };
         let ignored = CustomGame {
@@ -1471,6 +1473,7 @@ game:
             install_dir: vec![],
             wine_prefix: vec!["/prefix/ignored".to_string()],
             executables: vec!["<base>/ignored.exe".to_string()],
+            retention: None,
             expanded: false,
         };
 
@@ -1974,6 +1977,7 @@ game:
             install_dir: vec![s("NewDir")],
             wine_prefix: vec![s("/prefix/custom")],
             executables: vec![s("<base>/old.exe"), s("<base>/new.exe")],
+            retention: None,
             expanded: false,
         });
 

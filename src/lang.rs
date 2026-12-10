@@ -1226,6 +1226,10 @@ impl Translator {
         translate("field-redirects")
     }
 
+    pub fn retention_label(&self) -> String {
+        translate("label-retention")
+    }
+
     pub fn full_retention(&self) -> String {
         translate("field-retention-full")
     }

@@ -294,8 +294,6 @@ fn run_inner(
                 prepare_backup_target(&backup_dir)?;
             }
 
-            let retention = config.backup.retention.with_limits(full_limit, differential_limit);
-
             let layout = BackupLayout::new(backup_dir.clone());
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
@@ -425,6 +423,9 @@ fn run_inner(
                 };
                 let backup_format =
                     || resolve_backup_format(&config.backup.format, format, compression, compression_level);
+                let retention = config
+                    .backup_retention_for_game(name)
+                    .with_limits(full_limit, differential_limit);
                 let backup_info = if preview || ignored {
                     None
                 } else if ask_downgrade

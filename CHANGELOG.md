@@ -34,6 +34,8 @@
   * You can now choose whether a secondary manifest will extend or override
     entries from earlier manifests with the same game name.
     Previously, it would always extend earlier manifest entries.
+  * Custom game entries can now override the backup retention limits for individual games.
+    ([Prototyped by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/679))
   * GUI: You can now make Ludusavi keep running in the system tray when closed (under `Other`),
     or start directly in the system tray with `ludusavi gui --tray`.
   * GUI: Number inputs can be edited directly as text, instead of just using the plus/minus buttons.

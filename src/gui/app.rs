@@ -643,10 +643,7 @@ impl App {
                 ));
                 let steam_shortcuts = std::sync::Arc::new(steam);
                 let games_specified = self.operation.games_specified();
-                let retention = config
-                    .backup
-                    .retention
-                    .with_force_new_full(self.operation.should_force_new_full_backups());
+                let force_new_full = self.operation.should_force_new_full_backups();
 
                 for key in subjects {
                     let game = manifest.0[&key].clone();
@@ -706,6 +703,9 @@ impl App {
                                 }
 
                                 let backup_info = if !preview {
+                                    let retention = config
+                                        .backup_retention_for_game(&key)
+                                        .with_force_new_full(force_new_full);
                                     layout.game_layout(&key).back_up(
                                         &scan_info,
                                         &chrono::Utc::now(),
@@ -1763,6 +1763,7 @@ impl App {
                 install_dir: standard.install_dir.keys().filter(|x| *x != &name).cloned().collect(),
                 wine_prefix: vec![],
                 executables: standard.launch.keys().cloned().collect(),
+                retention: None,
                 expanded: true,
             }
         } else {
@@ -1777,6 +1778,7 @@ impl App {
                 install_dir: vec![],
                 wine_prefix: vec![],
                 executables: vec![],
+                retention: None,
                 expanded: true,
             }
         }
@@ -1809,6 +1811,7 @@ impl App {
             install_dir: vec![],
             wine_prefix: vec![],
             executables: vec![],
+            retention: None,
             expanded: true,
         };
 
@@ -2706,6 +2709,25 @@ impl App {
                     }
                     config::Event::DiffRetention(value) => {
                         self.config.backup.retention.differential = value;
+                    }
+                    config::Event::CustomGameRetentionEnabled { index, enabled } => {
+                        self.config.custom_games[index].retention = if enabled {
+                            Some(self.config.backup.retention)
+                        } else {
+                            None
+                        };
+                    }
+                    config::Event::CustomGameFullRetention(index, value) => {
+                        if let Some(value) = NonZeroU8::new(value)
+                            && let Some(retention) = self.config.custom_games[index].retention.as_mut()
+                        {
+                            retention.full = value;
+                        }
+                    }
+                    config::Event::CustomGameDiffRetention(index, value) => {
+                        if let Some(retention) = self.config.custom_games[index].retention.as_mut() {
+                            retention.differential = value;
+                        }
                     }
                     config::Event::BackupFormat(format) => {
                         self.config.backup.format.chosen = format;
@@ -4866,6 +4888,7 @@ mod tests {
                 install_dir: vec!["ChronoAlt".to_string()],
                 wine_prefix: vec![],
                 executables: vec!["<base>/chrono.exe".to_string()],
+                retention: None,
                 expanded: true,
             },
         );
@@ -5912,5 +5935,71 @@ mod tests {
         });
         assert!(!app.finding_roots);
         assert_eq!(app.modals, vec![Modal::ConfirmAddMissingRoots(vec![cached])]);
+    }
+
+    #[test]
+    fn custom_game_retention_events_toggle_and_update_limits() {
+        let retention = |full, differential| config::Retention {
+            full: NonZeroU8::new(full).unwrap(),
+            differential,
+            ..Default::default()
+        };
+        let mut app = App {
+            config: Config {
+                backup: config::BackupConfig {
+                    retention: retention(3, 2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGame(EditAction::Add),
+        });
+        assert_eq!(None, app.config.custom_games[0].retention);
+
+        // Editing full/diff while disabled is a no-op.
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFullRetention(0, 7),
+        });
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameDiffRetention(0, 4),
+        });
+        assert_eq!(None, app.config.custom_games[0].retention);
+
+        // Enabling copies the current global retention as the initial value.
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameRetentionEnabled {
+                index: 0,
+                enabled: true,
+            },
+        });
+        assert_eq!(Some(retention(3, 2)), app.config.custom_games[0].retention);
+
+        // Updating full (non-zero) and differential modifies only the custom game's retention.
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFullRetention(0, 5),
+        });
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameDiffRetention(0, 1),
+        });
+        assert_eq!(Some(retention(5, 1)), app.config.custom_games[0].retention);
+        assert_eq!(retention(3, 2), app.config.backup.retention);
+
+        // Zero full retention is ignored.
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFullRetention(0, 0),
+        });
+        assert_eq!(Some(retention(5, 1)), app.config.custom_games[0].retention);
+
+        // Disabling clears back to None.
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameRetentionEnabled {
+                index: 0,
+                enabled: false,
+            },
+        });
+        assert_eq!(None, app.config.custom_games[0].retention);
     }
 }
