@@ -3031,7 +3031,7 @@ mod tests {
         fn can_generate_backup_name_when_single_full_has_locked_differential() {
             let mut layout = GameLayout::default();
             layout.mapping.backups.push_back(FullBackup {
-                name: s("backup-20000101T000000Z"),
+                name: SOLO.to_string(),
                 children: VecDeque::from([DifferentialBackup {
                     locked: true,
                     ..Default::default()
@@ -6960,6 +6960,7 @@ children: []
                     assert_eq!(historical, restore(&locked), "{context}");
 
                     // Unlocking allows the old chain to be pruned and in-place backups to resume.
+                    let previous_full = layout.mapping.backups[1].name.clone();
                     layout.set_backup_locked(&locked, false);
                     layout.save();
                     write_file(&a, b"a5");
@@ -6970,6 +6971,8 @@ children: []
                     assert_eq!(1, layout.mapping.backups.len(), "{context}");
                     assert!(!layout.mapping.has_backup(&child), "{context}");
                     assert!(!layout.path.joined(&child).exists(), "{context}");
+                    assert!(!layout.mapping.has_backup(&previous_full), "{context}");
+                    assert!(!layout.path.joined(&previous_full).exists(), "{context}");
                     if chosen == BackupFormat::Simple {
                         assert_eq!(SOLO, layout.mapping.backups[0].name, "{context}");
                     }

@@ -81,6 +81,9 @@
     would merge the backups into a single folder,
     despite having separate entries in the backup list.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/680))
+  * With the simple backup format and a full backup limit of 1,
+    a new full backup could overwrite or remove files needed by a locked differential backup.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/681))
   * GUI: The duplicates filter can now be cleared from the status row,
     even when all matching games are hidden or their conflicts are resolved.
     ([Contributed by Zhong-fan](https://github.com/mtkennerly/ludusavi/pull/655))
