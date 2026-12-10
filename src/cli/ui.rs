@@ -55,38 +55,41 @@ pub fn alert_with_error(games: &[String], gui: bool, force: bool, msg: &str, err
     )
 }
 
-fn dialog_text(message: &str) -> String {
-    let message = message.replace('\0', "\\0");
-    // rfd's GTK backend passes the description as a printf format string.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let message = message.replace('%', "%%");
-    message
-}
-
-fn chose_defaults(response: rfd::MessageDialogResult, defaults: &str) -> bool {
-    matches!(response, rfd::MessageDialogResult::Custom(choice) if choice == defaults)
-}
-
-pub fn confirm_reset_config(why: &str, gui: bool) -> bool {
-    let message = TRANSLATOR.confirm_reset_config(why);
-    let defaults = TRANSLATOR.use_default_settings_button();
+pub fn confirm_reset_config(gui: bool, msg: &str) -> Result<bool, Error> {
+    let defaults = TRANSLATOR.reset_all_settings_button();
     let exit = TRANSLATOR.exit_button();
-    if gui {
-        let response = rfd::MessageDialog::new()
-            .set_title(TRANSLATOR.app_name())
-            .set_description(dialog_text(&message))
-            .set_level(rfd::MessageLevel::Warning)
-            .set_buttons(rfd::MessageButtons::OkCancelCustom(defaults.clone(), exit))
-            .show();
-        return chose_defaults(response, &defaults);
-    }
 
-    // Select and Confirm ignore Ctrl-D in raw mode. Only an explicit yes may reset the file.
-    use dialoguer::console::{Key, Term};
-    let term = Term::stderr();
-    term.write_line(&format!("{message}\n\n[Y] {defaults}  [N] {exit}"))
-        .is_ok()
-        && matches!(term.read_key_raw(), Ok(Key::Char('y' | 'Y')))
+    if gui {
+        let choice = matches!(
+            rfd::MessageDialog::new()
+                .set_title(TRANSLATOR.app_name())
+                .set_description(msg)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(rfd::MessageButtons::OkCancelCustom(exit, defaults.clone()))
+                .show(),
+            rfd::MessageDialogResult::Custom(raw) if raw == defaults
+        );
+        log::debug!("User responded: {}", choice);
+        Ok(choice)
+    } else {
+        let options = [&exit, &defaults];
+        match dialoguer::Select::new()
+            .with_prompt(msg)
+            .items(&options)
+            .default(0)
+            .interact()
+        {
+            Ok(index) => {
+                let choice = index == 1;
+                log::debug!("User responded: {} -> {}", index, choice);
+                Ok(choice)
+            }
+            Err(err) => {
+                log::error!("Unable to request confirmation: {:?}", err);
+                Err(Error::CliUnableToRequestConfirmation)
+            }
+        }
+    }
 }
 
 pub fn alert(games: &[String], gui: bool, force: bool, msg: &str) -> Result<(), Error> {
@@ -94,7 +97,7 @@ pub fn alert(games: &[String], gui: bool, force: bool, msg: &str) -> Result<(), 
     if gui {
         rfd::MessageDialog::new()
             .set_title(title(games))
-            .set_description(dialog_text(msg))
+            .set_description(msg)
             .set_level(rfd::MessageLevel::Error)
             .set_buttons(rfd::MessageButtons::Ok)
             .show();
@@ -253,17 +256,6 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
-
-    #[test]
-    fn config_recovery_requires_the_explicit_defaults_button() {
-        use rfd::MessageDialogResult::*;
-
-        let defaults = TRANSLATOR.use_default_settings_button();
-        assert!(chose_defaults(Custom(defaults.clone()), &defaults));
-        for response in [Custom(TRANSLATOR.exit_button()), Cancel, No, Ok, Yes] {
-            assert!(!chose_defaults(response, &defaults));
-        }
-    }
 
     #[test]
     fn get_separator_matches_gui_mode() {

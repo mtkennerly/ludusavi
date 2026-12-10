@@ -44,7 +44,6 @@ button-enable-all = Enable all
 button-disable-all = Disable all
 button-customize = Customize
 button-exit = Exit
-button-use-default-settings = Use default settings
 button-show = Show
 button-comment = Comment
 button-lock = Lock
@@ -62,12 +61,6 @@ button-ignore = Ignore
 no-roots-are-configured = Add some roots to back up even more data.
 
 config-is-invalid = Error: The config file is invalid.
-confirm-reset-config =
-    Using defaults resets all settings, including the backup destination and retention limits.
-    Future backups will keep only one unlocked full backup per game by default.
-    Ludusavi will save the original as config.invalid.*.yaml beside the config file or its symlink target.
-    Choose Exit to keep the file unchanged and repair it yourself.
-config-reset = Default settings saved. The command was not run. Review your settings before trying again.
 manifest-is-invalid = Error: The manifest file is invalid.
 manifest-cannot-be-updated = Error: Unable to check for an update to the manifest file. Is your Internet connection down?
 cannot-prepare-backup-target = Error: Unable to prepare backup target (either creating or emptying the folder). If you have the folder open in your file browser, try closing it: {$path}

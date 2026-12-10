@@ -99,6 +99,9 @@
   * CLI: `--full-limit 0` would result in no backups being created or retained.
     0 is now rejected before the command runs.
     ([Contributed by rleeon](https://github.com/mtkennerly/ludusavi/pull/647))
+  * Editing the config file to set the full backup retention to 0 would result in all unlocked backups being pruned.
+    Now, the config file is treated as invalid in this case.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/684))
   * CLI: `wrap --gui` now detaches the console on Windows.
     ([Contributed by MeowLuckly](https://github.com/mtkennerly/ludusavi/pull/673))
   * CLI: `find --lutris-id` now includes the Lutris ID in the unrecognized games error when no match is found.
@@ -118,6 +121,9 @@
     instead of
     `https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml`.
     This is in an effort to reduce the growth rate of the `ludusavi-manifest` repository's history size.
+  * When the config file is invalid, the application now asks whether to initialize default settings or exit.
+    Previously, the GUI would automatically reset to default, and the CLI would automatically abort.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/684))
 
 ## v0.31.0 (2026-04-04)
 

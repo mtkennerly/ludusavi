@@ -835,8 +835,9 @@ impl Translator {
         translate("button-exit")
     }
 
-    pub fn use_default_settings_button(&self) -> String {
-        translate("button-use-default-settings")
+    /// Not translated because the configured language is unknown when the config is invalid.
+    pub fn reset_all_settings_button(&self) -> String {
+        "Reset all settings".to_string()
     }
 
     pub fn show_button(&self) -> String {
@@ -885,16 +886,18 @@ impl Translator {
         format!("{}\n{}", translate("config-is-invalid"), why)
     }
 
-    pub fn confirm_reset_config(&self, why: &str) -> String {
+    /// Not translated because the configured language is unknown when the config is invalid.
+    pub fn confirm_reset_config(&self, error: &Error) -> String {
         format!(
-            "{}\n\n{}",
-            self.config_is_invalid(why),
-            translate("confirm-reset-config")
+            "{}\n\nReset all settings to default? You will have to redo any customized configuration you had. The invalid file will be moved to {}.",
+            self.handle_error(error),
+            crate::resource::config::Config::INVALID_FILE,
         )
     }
 
+    /// Not translated because the configured language is unknown when the config is invalid.
     pub fn config_reset(&self) -> String {
-        translate("config-reset")
+        "Default settings have been saved. Please review the configuration before trying again.".to_string()
     }
 
     pub fn manifest_is_invalid(&self, why: &str, identifier: Option<&str>) -> String {

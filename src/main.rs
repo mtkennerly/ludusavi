@@ -242,45 +242,35 @@ fn maybe_detach_console(args: &Result<cli::parse::Cli, clap::Error>) -> Vec<&'st
     }
 }
 
-fn load_config(command: Option<&cli::parse::Subcommand>) -> Result<resource::config::Config, ()> {
-    use resource::{ResourceFile, config::Config};
-    use std::io::IsTerminal;
+/// Load the config, offering to reset it to defaults if it is invalid.
+/// Returns `Ok(Some((config, was_reset)))` on success, `Ok(None)` if the user chose to exit,
+/// or `Err(error)` if the config is invalid and we couldn't or shouldn't prompt.
+fn load_config(gui: bool, force: bool) -> Result<Option<(resource::config::Config, bool)>, prelude::Error> {
+    use resource::{ResourceFile, SaveableResourceFile, config::Config};
 
-    let gui = command.is_none_or(|sub| sub.gui());
-    if let Some(sub) = command
-        && !(sub.allows_config_prompt()
-            && std::io::stdin().is_terminal()
-            && std::io::stdout().is_terminal()
-            && std::io::stderr().is_terminal())
-    {
-        return Config::load().map_err(|error| cli::show_error(&[], &error, gui, sub.force()));
+    let error = match Config::load() {
+        Ok(config) => return Ok(Some((config, false))),
+        Err(e) => e,
+    };
+    if force {
+        return Err(error);
     }
 
-    let path = Config::path();
-    let mut reset = false;
-    let result = Config::load_with_recovery(&path, |why| {
-        reset = cli::ui::confirm_reset_config(why, gui);
-        reset
-    });
-    match result {
-        // Consent to reset the config does not authorize the pending command.
-        Ok(Some(_)) if reset && command.is_some() => {
-            let _ = cli::ui::alert(&[], gui, true, &TRANSLATOR.config_reset());
-            Err(())
-        }
-        Ok(Some(config)) => Ok(config),
-        Ok(None) => Err(()),
-        Err(error) => {
-            let error = prelude::Error::ConfigInvalid {
-                why: format!("{}\n{error}", path.render()),
-            };
-            cli::show_error(&[], &error, gui, false);
-            Err(())
-        }
+    let msg = TRANSLATOR.confirm_reset_config(&error);
+    match cli::ui::confirm_reset_config(gui, &msg) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(_) => return Err(error),
     }
+
+    Config::archive_invalid().map_err(|e| prelude::Error::ConfigInvalid { why: e.to_string() })?;
+    let config = Config::default().initialize();
+    config.save();
+    Ok(Some((config, true)))
 }
 
 fn main() {
+    let mut failed = false;
     let args = cli::parse();
     #[cfg(target_os = "windows")]
     let detach_errors = maybe_detach_console(&args);
@@ -328,22 +318,47 @@ fn main() {
     });
     let gui = sub.gui();
     let force = sub.force();
-    let result = match sub {
-        cli::parse::Subcommand::Gui { custom_game, tray } => gui::run(Flags {
-            update_manifest: !args.no_manifest_update,
-            custom_game,
-            start_in_tray: tray,
-        }),
-        sub => load_config(Some(&sub)).and_then(|config| {
-            cli::run(sub, args.no_manifest_update, args.try_manifest_update, config)
-                .map_err(|e| cli::show_error(&[], &e, gui, force))
-        }),
+
+    match sub {
+        cli::parse::Subcommand::Gui { custom_game, tray } => {
+            let flags = Flags {
+                update_manifest: !args.no_manifest_update,
+                custom_game,
+                start_in_tray: tray,
+            };
+
+            match load_config(true, false) {
+                Ok(Some((config, _))) => gui::run(flags, config),
+                Ok(None) => failed = true,
+                Err(e) => {
+                    failed = true;
+                    cli::show_error(&[], &e, true, false);
+                }
+            }
+        }
+        sub => match load_config(gui, force) {
+            Ok(Some((config, false))) => {
+                if let Err(e) = cli::run(sub, args.no_manifest_update, args.try_manifest_update, config) {
+                    failed = true;
+                    cli::show_error(&[], &e, gui, force);
+                }
+            }
+            Ok(Some((_, true))) => {
+                failed = true;
+                let _ = cli::ui::alert(&[], gui, true, &TRANSLATOR.config_reset());
+            }
+            Ok(None) => failed = true,
+            Err(e) => {
+                failed = true;
+                cli::show_error(&[], &e, gui, force);
+            }
+        },
     };
 
     flush_logger();
     debug_on_exit(debug);
 
-    if result.is_err() {
+    if failed {
         std::process::exit(1);
     }
 }

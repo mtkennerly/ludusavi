@@ -691,34 +691,6 @@ impl Subcommand {
         }
     }
 
-    pub fn allows_config_prompt(&self) -> bool {
-        // Watch suppresses prompts for automatic batches, but startup may be interactive.
-        if self.force() && !matches!(self, Self::Watch { .. }) {
-            return false;
-        }
-        match self {
-            Self::Backup { api, .. }
-            | Self::Restore { api, .. }
-            | Self::Backups { api, .. }
-            | Self::Validate { api, .. }
-            | Self::Find { api, .. }
-            | Self::Config {
-                sub: ConfigSubcommand::Show { api, .. },
-            }
-            | Self::Manifest {
-                sub: ManifestSubcommand::Show { api },
-            }
-            | Self::Cloud {
-                sub: CloudSubcommand::Upload { api, .. } | CloudSubcommand::Download { api, .. },
-            } => !api,
-            Self::Manifest {
-                sub: ManifestSubcommand::Update { force },
-            } => !force,
-            Self::Api { .. } | Self::Complete { .. } | Self::Schema { .. } => false,
-            _ => true,
-        }
-    }
-
     pub fn gui(&self) -> bool {
         match self {
             Self::Backup { gui, .. } => *gui,
@@ -1361,24 +1333,6 @@ mod tests {
             &["ludusavi", "restore", "--path", "tests/fake"],
             clap::error::ErrorKind::ValueValidation,
         );
-    }
-
-    #[test]
-    fn config_recovery_is_disabled_for_forced_and_machine_readable_commands() {
-        for (args, allowed) in [
-            (vec!["backup"], true),
-            (vec!["backup", "--force"], false),
-            (vec!["backup", "--api"], false),
-            (vec!["restore", "--force"], false),
-            (vec!["wrap", "--force", "--name", "game", "--", "game"], false),
-            (vec!["watch"], true),
-            (vec!["manifest", "update", "--force"], false),
-            (vec!["cloud", "upload", "--api"], false),
-            (vec!["api"], false),
-        ] {
-            let cli = Cli::try_parse_from(std::iter::once("ludusavi").chain(args.iter().copied())).unwrap();
-            assert_eq!(allowed, cli.sub.unwrap().allows_config_prompt(), "{args:?}");
-        }
     }
 
     #[test]

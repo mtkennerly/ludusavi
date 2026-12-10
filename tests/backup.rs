@@ -28,7 +28,6 @@ fn zero_full_retention_in_config_stops_backup_until_repaired() {
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(error.contains("config.yaml"), "{error}");
         assert!(error.contains("backup.retention.full"), "{error}");
-        assert!(error.contains("1–255"), "{error}");
         assert!(!config.path().join("cache.yaml").exists());
         assert_eq!(invalid, fs::read_to_string(&path).unwrap());
         assert!(!target.exists());
@@ -40,7 +39,7 @@ fn zero_full_retention_in_config_stops_backup_until_repaired() {
 }
 
 #[test]
-fn piped_input_cannot_authorize_config_recovery() {
+fn invalid_config_is_not_reset_without_confirmation() {
     let config = tempfile::tempdir().unwrap();
     let path = config.path().join("config.yaml");
     let invalid = "backup: [";

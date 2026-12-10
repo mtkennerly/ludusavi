@@ -1975,7 +1975,7 @@ impl App {
 
     pub fn new(flags: Flags, mut config: Config) -> (Self, Task<Message>) {
         let mut commands = vec![];
-        let mut modals = vec![];
+        let mut modals: Vec<Modal> = vec![];
 
         let cache = Cache::load().unwrap_or_default().migrate_config(&mut config);
         TRANSLATOR.set_language(config.language);
