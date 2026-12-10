@@ -1121,14 +1121,23 @@ impl GameLayout {
             SOLO.to_string()
         } else {
             let timestamp = Self::generate_file_friendly_timestamp(now);
-            let name = match *kind {
-                BackupKind::Full => format!("backup-{timestamp}"),
-                BackupKind::Differential => format!("backup-{timestamp}-diff"),
+            let suffix = match *kind {
+                BackupKind::Full => "",
+                BackupKind::Differential => "-diff",
             };
-            match format.chosen {
-                BackupFormat::Simple => name,
-                BackupFormat::Zip => format!("{name}.zip"),
+            let extension = match format.chosen {
+                BackupFormat::Simple => "",
+                BackupFormat::Zip => ".zip",
+            };
+
+            // A name identifies a backup even when it has no files of its own.
+            let mut name = format!("backup-{timestamp}{suffix}{extension}");
+            let mut index = 2;
+            while self.mapping.has_backup(&name) {
+                name = format!("backup-{timestamp}-{index}{suffix}{extension}");
+                index += 1;
             }
+            name
         }
     }
 
@@ -1837,6 +1846,19 @@ impl GameLayout {
                 None
             }
             Some(mut backup) => {
+                // An untracked container might belong to a backup whose mapping wasn't saved.
+                // Simply choosing another name would let cleanup delete it.
+                if backup.name() != SOLO {
+                    let path = self.path.joined(backup.name());
+                    if !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                        log::error!("[{}] cannot confirm backup path is unused: {:?}", scan.game_name, path);
+                        return Some(BackupInfo::total_failure(
+                            scan,
+                            BackupError::App(Error::CannotPrepareBackupTarget { path }),
+                        ));
+                    }
+                }
+
                 log::info!(
                     "[{}] creating a {:?} backup: {}",
                     scan.game_name,
@@ -3170,7 +3192,7 @@ mod tests {
             };
             assert_eq!(
                 DifferentialBackup {
-                    name: format!("backup-{}-diff", now_str()),
+                    name: format!("backup-{}-2-diff", now_str()),
                     when: now(),
                     os: Some(Os::HOST),
                     files: btree_map! {
@@ -5906,6 +5928,123 @@ children: []
             chrono::DateTime::parse_from_rfc3339(rfc3339)
                 .unwrap()
                 .with_timezone(&chrono::Utc)
+        }
+
+        #[test]
+        fn same_second_backups_restore_distinct_versions() {
+            let now = timestamp("2024-06-15T12:00:00Z");
+            for chosen in [BackupFormat::Simple, BackupFormat::Zip] {
+                // Either four full backups, or a full (version 0) followed by four differentials.
+                for (first, retention) in [(1, Retention::new(2, 0)), (0, Retention::new(1, 2))] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let root = StrictPath::from(tmp.path());
+                    let backups = root.joined("backups");
+                    let file = root.joined("save.txt");
+                    let formats = BackupFormats {
+                        chosen,
+                        ..Default::default()
+                    };
+                    let mut names = vec![];
+
+                    for version in first..=4 {
+                        let mut layout = BackupLayout::new(backups.clone()).game_layout("game");
+                        write_file(&file, &[version]);
+                        let change = if version == first {
+                            ScanChange::New
+                        } else {
+                            ScanChange::Different
+                        };
+                        let scan = ScanInfo {
+                            game_name: s("game"),
+                            found_files: hash_map! { file.clone(): scanned_file(&file, change) },
+                            ..Default::default()
+                        };
+                        assert!(
+                            layout
+                                .back_up(&scan, &now, &formats, retention, false)
+                                .unwrap()
+                                .successful()
+                        );
+
+                        let backup = layout.find_by_id_flattened(&BackupId::Latest).unwrap();
+                        if version == 1 {
+                            layout.set_backup_locked(&backup.id(), true);
+                            layout.save();
+                        }
+                        if version > 0 {
+                            names.push(backup.name().to_string());
+                        }
+                    }
+
+                    let mut layout = BackupLayout::new(backups.clone()).game_layout("game");
+                    // The first version is locked. Only the second should have been pruned.
+                    assert!(!layout.mapping.has_backup(&names[1]));
+                    assert!(!layout.path.joined(&names[1]).exists());
+                    for (id, version) in [
+                        (BackupId::Named(names[0].clone()), 1),
+                        (BackupId::Named(names[2].clone()), 3),
+                        (BackupId::Named(names[3].clone()), 4),
+                        (BackupId::Latest, 4),
+                    ] {
+                        assert!(layout.validate(id.clone()));
+                        file.remove().unwrap();
+                        let scan = layout.scan_for_restoration(
+                            "game",
+                            &id,
+                            &[],
+                            false,
+                            &Default::default(),
+                            &Default::default(),
+                            None,
+                        );
+                        assert!(layout.restore(&scan, &Default::default()).successful());
+                        assert_eq!(vec![version], read_bytes(&file));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn refuses_to_overwrite_an_unmapped_backup_path() {
+            for chosen in [BackupFormat::Simple, BackupFormat::Zip] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = StrictPath::from(tmp.path());
+                let file = root.joined("save.txt");
+                write_file(&file, b"save");
+                let mut layout = BackupLayout::new(root.joined("backups")).game_layout("game");
+                let formats = BackupFormats {
+                    chosen,
+                    ..Default::default()
+                };
+                let retention = Retention::new(2, 0);
+                let now = timestamp("2024-06-15T12:00:00Z");
+                let scan = ScanInfo {
+                    game_name: s("game"),
+                    found_files: hash_map! { file.clone(): scanned_file(&file, ScanChange::New) },
+                    ..Default::default()
+                };
+                assert!(
+                    layout
+                        .back_up(&scan, &now, &formats, retention, false)
+                        .unwrap()
+                        .successful()
+                );
+                let mapping = GameLayout::mapping_file(&layout.path);
+                let before = read_bytes(&mapping);
+                let occupied = match chosen {
+                    BackupFormat::Simple => layout.path.joined("backup-20240615T120000Z-2/drive-0/other"),
+                    BackupFormat::Zip => layout.path.joined("backup-20240615T120000Z-2.zip"),
+                };
+                write_file(&occupied, b"unmapped");
+                assert!(
+                    !layout
+                        .back_up(&scan, &now, &formats, retention, false)
+                        .unwrap()
+                        .successful()
+                );
+                assert_eq!(b"unmapped", read_bytes(&occupied).as_slice());
+                assert_eq!(before, read_bytes(&mapping));
+            }
         }
 
         #[test]
