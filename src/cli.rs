@@ -1,6 +1,6 @@
 mod api;
 pub mod parse;
-mod ui;
+pub(crate) mod ui;
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -225,8 +225,8 @@ fn watch_backup_notification(
     DesktopNotification::new(title, games.join(", "))
 }
 
-pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool) -> Result<(), Error> {
-    run_inner(sub, no_manifest_update, try_manifest_update, None)
+pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool, config: Config) -> Result<(), Error> {
+    run_inner(sub, no_manifest_update, try_manifest_update, None, Some(config))
 }
 
 fn run_inner(
@@ -234,8 +234,13 @@ fn run_inner(
     no_manifest_update: bool,
     try_manifest_update: bool,
     mut watch_summary: Option<&mut WatchBackupSummary>,
+    config: Option<Config>,
 ) -> Result<(), Error> {
-    let mut config = Config::load()?;
+    // Nested wrap and watch operations must reload the config without prompting.
+    let mut config = match config {
+        Some(config) => config,
+        None => Config::load()?,
+    };
     if let Some(threads) = get_threads_from_env().or(config.runtime.threads) {
         initialize_rayon(threads);
     }
@@ -1327,7 +1332,7 @@ fn run_inner(
                     break 'restore;
                 }
 
-                if let Err(err) = run(
+                if let Err(err) = run_inner(
                     Subcommand::Restore {
                         games: vec![game_name.clone()],
                         force: true,
@@ -1346,6 +1351,8 @@ fn run_inner(
                     },
                     no_manifest_update,
                     try_manifest_update,
+                    None,
+                    None,
                 ) {
                     log::error!("Wrap failed to restore game {:?} with: {:?}", wrap_game_info, err);
                     ui::alert_with_error(
@@ -1393,7 +1400,7 @@ fn run_inner(
                     break 'backup;
                 }
 
-                if let Err(err) = run(
+                if let Err(err) = run_inner(
                     Subcommand::Backup {
                         games: vec![game_name.clone()],
                         force: true,
@@ -1417,6 +1424,8 @@ fn run_inner(
                     },
                     no_manifest_update,
                     try_manifest_update,
+                    None,
+                    None,
                 ) {
                     log::error!("Wrap failed to back up with: {:#?}", err);
                     ui::alert_with_error(
@@ -1577,6 +1586,7 @@ fn run_inner(
                             true,
                             false,
                             Some(&mut summary),
+                            None,
                         ) {
                             Ok(()) => false,
                             Err(err) => {

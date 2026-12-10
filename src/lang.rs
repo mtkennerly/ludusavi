@@ -835,6 +835,10 @@ impl Translator {
         translate("button-exit")
     }
 
+    pub fn use_default_settings_button(&self) -> String {
+        translate("button-use-default-settings")
+    }
+
     pub fn show_button(&self) -> String {
         translate("button-show")
     }
@@ -879,6 +883,18 @@ impl Translator {
 
     pub fn config_is_invalid(&self, why: &str) -> String {
         format!("{}\n{}", translate("config-is-invalid"), why)
+    }
+
+    pub fn confirm_reset_config(&self, why: &str) -> String {
+        format!(
+            "{}\n\n{}",
+            self.config_is_invalid(why),
+            translate("confirm-reset-config")
+        )
+    }
+
+    pub fn config_reset(&self) -> String {
+        translate("config-reset")
     }
 
     pub fn manifest_is_invalid(&self, why: &str, identifier: Option<&str>) -> String {

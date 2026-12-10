@@ -242,8 +242,45 @@ fn maybe_detach_console(args: &Result<cli::parse::Cli, clap::Error>) -> Vec<&'st
     }
 }
 
+fn load_config(command: Option<&cli::parse::Subcommand>) -> Result<resource::config::Config, ()> {
+    use resource::{ResourceFile, config::Config};
+    use std::io::IsTerminal;
+
+    let gui = command.is_none_or(|sub| sub.gui());
+    if let Some(sub) = command
+        && !(sub.allows_config_prompt()
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && std::io::stderr().is_terminal())
+    {
+        return Config::load().map_err(|error| cli::show_error(&[], &error, gui, sub.force()));
+    }
+
+    let path = Config::path();
+    let mut reset = false;
+    let result = Config::load_with_recovery(&path, |why| {
+        reset = cli::ui::confirm_reset_config(why, gui);
+        reset
+    });
+    match result {
+        // Consent to reset the config does not authorize the pending command.
+        Ok(Some(_)) if reset && command.is_some() => {
+            let _ = cli::ui::alert(&[], gui, true, &TRANSLATOR.config_reset());
+            Err(())
+        }
+        Ok(Some(config)) => Ok(config),
+        Ok(None) => Err(()),
+        Err(error) => {
+            let error = prelude::Error::ConfigInvalid {
+                why: format!("{}\n{error}", path.render()),
+            };
+            cli::show_error(&[], &error, gui, false);
+            Err(())
+        }
+    }
+}
+
 fn main() {
-    let mut failed = false;
     let args = cli::parse();
     #[cfg(target_os = "windows")]
     let detach_errors = maybe_detach_console(&args);
@@ -285,38 +322,28 @@ fn main() {
         }
     };
 
-    match args.sub {
-        None => {
-            let flags = Flags {
-                update_manifest: !args.no_manifest_update,
-                custom_game: None,
-                start_in_tray: false,
-            };
-            gui::run(flags);
-        }
-        Some(cli::parse::Subcommand::Gui { custom_game, tray }) => {
-            let flags = Flags {
-                update_manifest: !args.no_manifest_update,
-                custom_game,
-                start_in_tray: tray,
-            };
-            gui::run(flags);
-        }
-        Some(sub) => {
-            let gui = sub.gui();
-            let force = sub.force();
-
-            if let Err(e) = cli::run(sub, args.no_manifest_update, args.try_manifest_update) {
-                failed = true;
-                cli::show_error(&[], &e, gui, force);
-            }
-        }
+    let sub = args.sub.unwrap_or(cli::parse::Subcommand::Gui {
+        custom_game: None,
+        tray: false,
+    });
+    let gui = sub.gui();
+    let force = sub.force();
+    let result = match sub {
+        cli::parse::Subcommand::Gui { custom_game, tray } => gui::run(Flags {
+            update_manifest: !args.no_manifest_update,
+            custom_game,
+            start_in_tray: tray,
+        }),
+        sub => load_config(Some(&sub)).and_then(|config| {
+            cli::run(sub, args.no_manifest_update, args.try_manifest_update, config)
+                .map_err(|e| cli::show_error(&[], &e, gui, force))
+        }),
     };
 
     flush_logger();
     debug_on_exit(debug);
 
-    if failed {
+    if result.is_err() {
         std::process::exit(1);
     }
 }

@@ -725,6 +725,14 @@ mod tests {
     }
 
     #[test]
+    fn load_rejects_zero_full_retention() {
+        crate::resource::with_temp_config_dir(|dir| {
+            write_file(&dir.joined("config.yaml"), b"backup:\n  retention: { full: 0 }\n");
+            assert!(matches!(Ludusavi::load(), Err(Error::ConfigInvalid { .. })));
+        });
+    }
+
+    #[test]
     fn back_up_preview_and_final_refresh_state() {
         let tmp = tempfile::tempdir().unwrap();
         let root = StrictPath::from(tmp.path());
@@ -919,11 +927,7 @@ mod tests {
 
         let manifest = make_manifest(vec![("Game 1", game_with_file(&save)), ("Game 2", Game::default())]);
         let mut config = make_config(backup_dir);
-        config.backup.retention = Retention {
-            full: 1,
-            differential: 1,
-            force_new_full: false,
-        };
+        config.backup.retention = Retention::new(1, 1);
         let mut api = Ludusavi::new(config, manifest);
 
         // Named backup requires exactly 1 game (rejects 0 and 2+).
@@ -1060,11 +1064,7 @@ mod tests {
             ),
         ]);
         let mut config = make_config(backup_dir);
-        config.backup.retention = Retention {
-            full: 1,
-            differential: 1,
-            force_new_full: false,
-        };
+        config.backup.retention = Retention::new(1, 1);
         let mut api = Ludusavi::new(config, manifest);
 
         // Errors before any backups exist:
