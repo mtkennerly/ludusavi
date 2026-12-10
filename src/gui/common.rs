@@ -34,10 +34,37 @@ pub const ERROR_ICON: text_input::Icon<iced::Font> = text_input::Icon {
 };
 
 #[derive(Clone, Debug, Default)]
+pub struct LoadedManifest {
+    pub primary: Manifest,
+    pub extended: Manifest,
+}
+
+impl LoadedManifest {
+    pub fn load(config: &config::Config) -> Result<Self, Error> {
+        let primary = Manifest::load()?;
+        let extended = if config.manifest.enable {
+            primary.clone().with_extensions(config)
+        } else {
+            Manifest::default().with_extensions(config)
+        };
+        Ok(Self { primary, extended })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Flags {
     pub update_manifest: bool,
     pub custom_game: Option<String>,
     pub start_in_tray: bool,
+}
+
+impl Flags {
+    pub fn to_activation(&self) -> crate::gui::single_instance::Activation {
+        crate::gui::single_instance::Activation {
+            custom_game: self.custom_game.clone(),
+            show_window: !self.start_in_tray,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +187,7 @@ pub enum Message {
     Ignore,
     Activate(crate::gui::single_instance::Activation),
     CloseRequested,
+    WindowOpened(iced::window::Id),
     WindowResized(iced::Size),
     WindowClosed(iced::window::Id),
     InitTray {
@@ -193,7 +221,14 @@ pub enum Message {
     UpdateManifest {
         force: bool,
     },
-    ManifestUpdated(Vec<Result<Option<ManifestUpdate>, Error>>),
+    ManifestUpdated {
+        updates: Vec<Result<Option<ManifestUpdate>, Error>>,
+        force: bool,
+    },
+    ManifestLoaded {
+        generation: u64,
+        result: Option<Result<Box<LoadedManifest>, Error>>,
+    },
     Backup(BackupPhase),
     Watch(WatchEvent),
     Restore(RestorePhase),

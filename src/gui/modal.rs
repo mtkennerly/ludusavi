@@ -120,6 +120,7 @@ pub enum Kind {
     Error,
     Errors,
     Exiting,
+    Loading,
     ConfirmBackup,
     ConfirmRestore,
     NoMissingRoots,
@@ -144,6 +145,7 @@ pub enum Modal {
         errors: Vec<Error>,
     },
     Exiting,
+    Loading,
     ConfirmBackup {
         games: Option<GameSelection>,
     },
@@ -186,6 +188,7 @@ impl Modal {
             Modal::Error { .. } => Kind::Error,
             Modal::Errors { .. } => Kind::Errors,
             Modal::Exiting => Kind::Exiting,
+            Modal::Loading => Kind::Loading,
             Modal::ConfirmBackup { .. } => Kind::ConfirmBackup,
             Modal::ConfirmRestore { .. } => Kind::ConfirmRestore,
             Modal::NoMissingRoots => Kind::NoMissingRoots,
@@ -205,6 +208,7 @@ impl Modal {
     pub fn blocks_automatic_backup(&self) -> bool {
         match self {
             Modal::Exiting
+            | Modal::Loading
             | Modal::ConfirmBackup { .. }
             | Modal::ConfirmRestore { .. }
             | Modal::UpdatingManifest
@@ -229,6 +233,7 @@ impl Modal {
             Modal::Error { .. } => true,
             Modal::Errors { .. } => true,
             Modal::Exiting => false,
+            Modal::Loading => false,
             Modal::ConfirmBackup { .. } => false,
             Modal::ConfirmRestore { .. } => false,
             Modal::NoMissingRoots => false,
@@ -247,7 +252,7 @@ impl Modal {
 
     pub fn variant(&self) -> ModalVariant {
         match self {
-            Self::Exiting | Self::UpdatingManifest => ModalVariant::Loading,
+            Self::Exiting | Self::Loading | Self::UpdatingManifest => ModalVariant::Loading,
             Self::Error { .. }
             | Self::Errors { .. }
             | Self::NoMissingRoots
@@ -282,6 +287,7 @@ impl Modal {
             Self::Error { variant } => TRANSLATOR.handle_error(variant),
             Self::Errors { errors } => errors.iter().map(|x| TRANSLATOR.handle_error(x)).join("\n\n"),
             Self::Exiting => TRANSLATOR.cancelling_button(),
+            Self::Loading => TRANSLATOR.loading(),
             Self::ConfirmBackup { .. } => {
                 TRANSLATOR.confirm_backup(&config.backup.path, config.backup.path.exists(), true)
             }
@@ -329,7 +335,7 @@ impl Modal {
             | Self::BackupValidation { .. }
             | Self::GameNotes { .. }
             | Self::ActiveScanGames => Some(Message::CloseModal),
-            Self::Exiting => None,
+            Self::Exiting | Self::Loading => None,
             Self::ConfirmBackup { games } => Some(Message::Backup(BackupPhase::Start {
                 preview: false,
                 repair: false,
@@ -444,6 +450,7 @@ impl Modal {
             Self::Error { .. }
             | Self::Errors { .. }
             | Self::Exiting
+            | Self::Loading
             | Self::ConfirmBackup { .. }
             | Self::ConfirmRestore { .. }
             | Self::NoMissingRoots
@@ -470,6 +477,7 @@ impl Modal {
             Self::Error { .. }
             | Self::Errors { .. }
             | Self::Exiting
+            | Self::Loading
             | Self::ConfirmBackup { .. }
             | Self::ConfirmRestore { .. }
             | Self::NoMissingRoots
@@ -635,6 +643,7 @@ impl Modal {
             Self::Error { .. }
             | Self::Errors { .. }
             | Self::Exiting
+            | Self::Loading
             | Self::ConfirmBackup { .. }
             | Self::ConfirmRestore { .. }
             | Self::NoMissingRoots
@@ -674,6 +683,7 @@ impl Modal {
             Self::Error { .. }
             | Self::Errors { .. }
             | Self::Exiting
+            | Self::Loading
             | Self::ConfirmBackup { .. }
             | Self::ConfirmRestore { .. }
             | Self::NoMissingRoots
@@ -697,6 +707,7 @@ impl Modal {
             Self::Error { .. }
             | Self::Errors { .. }
             | Self::Exiting
+            | Self::Loading
             | Self::ConfirmBackup { .. }
             | Self::ConfirmRestore { .. }
             | Self::NoMissingRoots
@@ -718,6 +729,7 @@ impl Modal {
             Self::Error { .. }
             | Self::Errors { .. }
             | Self::Exiting
+            | Self::Loading
             | Self::ConfirmBackup { .. }
             | Self::ConfirmRestore { .. }
             | Self::NoMissingRoots
@@ -739,6 +751,7 @@ impl Modal {
             Self::Error { .. }
             | Self::Errors { .. }
             | Self::Exiting
+            | Self::Loading
             | Self::ConfirmBackup { .. }
             | Self::ConfirmRestore { .. }
             | Self::NoMissingRoots
@@ -1082,6 +1095,7 @@ mod tests {
 
         // Loading modals produce no confirm message.
         assert!(Modal::Exiting.message(&histories).is_none());
+        assert!(Modal::Loading.message(&histories).is_none());
         assert!(Modal::UpdatingManifest.message(&histories).is_none());
 
         // Info modals close the modal.
@@ -1169,6 +1183,7 @@ mod tests {
         // blocks_automatic_backup
         for modal in [
             &Modal::Exiting,
+            &Modal::Loading,
             &confirm_backup,
             &confirm_restore,
             &Modal::UpdatingManifest,
@@ -1201,6 +1216,7 @@ mod tests {
         assert!(errors_modal.stackable());
         for modal in [
             &Modal::Exiting,
+            &Modal::Loading,
             &confirm_backup,
             &confirm_restore,
             &Modal::NoMissingRoots,
@@ -1220,6 +1236,7 @@ mod tests {
 
         // variant
         assert!(matches!(Modal::Exiting.variant(), ModalVariant::Loading));
+        assert!(matches!(Modal::Loading.variant(), ModalVariant::Loading));
         assert!(matches!(Modal::UpdatingManifest.variant(), ModalVariant::Loading));
 
         for modal in [

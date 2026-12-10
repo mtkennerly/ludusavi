@@ -52,10 +52,7 @@ pub(crate) fn window_settings(size: Option<Size>) -> iced::window::Settings {
 }
 
 pub fn run(flags: Flags) {
-    let activation = single_instance::Activation {
-        custom_game: flags.custom_game.clone(),
-        show_window: !flags.start_in_tray,
-    };
+    let activation = flags.to_activation();
     if !single_instance::acquire(&activation) {
         return;
     }

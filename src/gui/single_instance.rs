@@ -18,6 +18,17 @@ pub struct Activation {
     pub show_window: bool,
 }
 
+impl Activation {
+    pub fn has_actions(&self) -> bool {
+        let Self {
+            custom_game,
+            show_window: _,
+        } = self;
+
+        custom_game.is_some()
+    }
+}
+
 impl Default for Activation {
     fn default() -> Self {
         Self {

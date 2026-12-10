@@ -94,6 +94,7 @@
   * Duplicate save detection could disagree between individual items and the overall game status when 3 or more games shared a save and included both disabled and removed entries.
   * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
   * GUI: On Windows, a console window no longer briefly flashes when the application starts.
+  * GUI: The window now appears more quickly when the application starts.
   * GUI: The scan elapsed timer could display negative values when crossing UTC midnight.
   * CLI: `find --lutris-id` now includes the Lutris ID in the unrecognized games error when no match is found.
   * GUI: On Windows, RivaTuner Statistics Server (RTSS) no longer hooks into Ludusavi to show its overlay by default.
