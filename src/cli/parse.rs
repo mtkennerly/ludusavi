@@ -318,21 +318,6 @@ pub enum Subcommand {
         #[clap()]
         games: Vec<String>,
     },
-    /// Validate the latest backup for each game
-    Validate {
-        /// Directory in which to find backups.
-        /// When unset, this defaults to the restore path from the config file.
-        #[clap(long, value_parser = parse_existing_strict_path)]
-        path: Option<StrictPath>,
-
-        /// Print information to stdout in machine-readable JSON.
-        #[clap(long)]
-        api: bool,
-
-        /// Only validate these specific games.
-        /// Alternatively supports stdin (one value per line).
-        games: Vec<String>,
-    },
     /// Generate shell completion scripts
     Complete {
         #[clap(subcommand)]
@@ -354,6 +339,23 @@ pub enum Subcommand {
         api: bool,
 
         /// Only report these specific games.
+        /// Alternatively supports stdin (one value per line).
+        #[clap()]
+        games: Vec<String>,
+    },
+    /// Validate the latest backup for each game
+    Validate {
+        /// Directory in which to find backups.
+        /// When unset, this defaults to the restore path from the config file.
+        #[clap(long, value_parser = parse_strict_path)]
+        path: Option<StrictPath>,
+
+        /// Print information to stdout in machine-readable JSON.
+        /// This replaces the default, human-readable output.
+        #[clap(long)]
+        api: bool,
+
+        /// Only validate these specific games.
         /// Alternatively supports stdin (one value per line).
         #[clap()]
         games: Vec<String>,
@@ -1388,6 +1390,50 @@ mod tests {
     }
 
     #[test]
+    fn accepts_cli_validate_with_minimal_arguments() {
+        check_args(
+            &["ludusavi", "validate"],
+            Cli {
+                config: None,
+                no_manifest_update: false,
+                try_manifest_update: false,
+                debug: false,
+                sub: Some(Subcommand::Validate {
+                    path: None,
+                    api: false,
+                    games: vec![],
+                }),
+            },
+        );
+    }
+
+    #[test]
+    fn accepts_cli_validate_with_all_arguments() {
+        check_args(
+            &[
+                "ludusavi",
+                "validate",
+                "--path",
+                "tests/backup",
+                "--api",
+                "game1",
+                "game2",
+            ],
+            Cli {
+                config: None,
+                no_manifest_update: false,
+                try_manifest_update: false,
+                debug: false,
+                sub: Some(Subcommand::Validate {
+                    path: Some(StrictPath::relative(s("tests/backup"), Some(repo_raw()))),
+                    api: true,
+                    games: vec![s("game1"), s("game2")],
+                }),
+            },
+        );
+    }
+
+    #[test]
     fn accepts_cli_complete_for_bash() {
         check_args(
             &["ludusavi", "complete", "bash"],
@@ -2419,6 +2465,7 @@ mod tests {
             (&["ludusavi", "backup", "--force", "--gui"], true, true),
             (&["ludusavi", "restore"], false, false),
             (&["ludusavi", "restore", "--force", "--gui"], true, true),
+            (&["ludusavi", "validate"], false, false),
             (&["ludusavi", "complete", "bash"], false, false),
             (&["ludusavi", "backups"], false, false),
             (&["ludusavi", "find"], false, false),

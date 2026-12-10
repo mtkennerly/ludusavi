@@ -181,7 +181,10 @@ pub enum ApiGame {
         backups: Vec<ApiBackup>,
     },
     /// Used by the `validate` command.
-    Validated { valid: bool },
+    Validated {
+        /// Whether the backup is valid.
+        valid: bool,
+    },
     /// Used by the `find` command.
     Found {
         /// How well the title matches the query.
@@ -610,15 +613,15 @@ impl Reporter {
         }
     }
 
-    pub fn add_validation(&mut self, name: &str, valid: bool) {
+    pub fn add_validation(&mut self, name: &str, display_title: &str, valid: bool) {
         if !valid {
             self.trip_some_games_failed();
         }
         match self {
             Self::Standard { parts, .. } => parts.push(if valid {
-                name.to_owned()
+                display_title.to_owned()
             } else {
-                format!("{name} {}", TRANSLATOR.label_failed())
+                format!("{display_title} {}", TRANSLATOR.label_failed())
             }),
             Self::Json { output } => {
                 output.games.insert(name.to_owned(), ApiGame::Validated { valid });
@@ -1622,6 +1625,59 @@ Overall:
             "#
             .trim(),
             json.render(&StrictPath::new("/dev/null")),
+        );
+    }
+
+    #[test]
+    fn can_add_validation_in_standard_and_json_modes() {
+        let mut standard = Reporter::standard();
+        standard.suppress_overall();
+        standard.add_validation("Official 1", "Display 1", true);
+        standard.add_validation("Official 2", "Display 2", false);
+        assert_eq!(
+            "Display 1\nDisplay 2 [FAILED]",
+            standard.render(&StrictPath::new("/dev/null")),
+        );
+
+        let mut json_ok = Reporter::json();
+        json_ok.suppress_overall();
+        json_ok.add_validation("Official 1", "Display 1", true);
+        assert_eq!(
+            r#"
+{
+  "games": {
+    "Official 1": {
+      "valid": true
+    }
+  }
+}
+            "#
+            .trim(),
+            json_ok.render(&StrictPath::new("/dev/null")),
+        );
+
+        let mut json_failed = Reporter::json();
+        json_failed.suppress_overall();
+        json_failed.add_validation("Official 1", "Display 1", true);
+        json_failed.add_validation("Official 2", "Display 2", false);
+        assert_eq!(
+            r#"
+{
+  "errors": {
+    "someGamesFailed": true
+  },
+  "games": {
+    "Official 1": {
+      "valid": true
+    },
+    "Official 2": {
+      "valid": false
+    }
+  }
+}
+            "#
+            .trim(),
+            json_failed.render(&StrictPath::new("/dev/null")),
         );
     }
 

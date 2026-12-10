@@ -42,6 +42,8 @@
   * You can now choose whether a secondary manifest will extend or override
     entries from earlier manifests with the same game name.
     Previously, it would always extend earlier manifest entries.
+  * CLI: You can now validate backups from the command line with `ludusavi validate`.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/677))
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.
     ([Contributed by ChrisJr404](https://github.com/mtkennerly/ludusavi/pull/645))
 * Fixed:

@@ -6837,5 +6837,38 @@ backups:
                 );
             }
         }
+
+        #[test]
+        fn validate_game_fails_when_mapping_becomes_unreadable_after_discovery() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = StrictPath::from(tmp.path());
+            let game_dir = base.joined("Game");
+            let drive = if cfg!(windows) { "C:" } else { "" };
+            write_file(&game_dir.joined("drive/save.txt"), b"save");
+            write_file(
+                &GameLayout::mapping_file(&game_dir),
+                format!(
+                    r#"---
+name: Game
+drives:
+  drive: "{drive}"
+backups:
+  - name: "."
+    files:
+      "{drive}/save.txt":
+        hash: abc
+        size: 4
+"#
+                )
+                .as_bytes(),
+            );
+
+            let layout = BackupLayout::new(base);
+            assert_eq!(layout.restorable_games(), ["Game"]);
+            assert!(layout.validate_game("Game", BackupId::Latest));
+
+            write_file(&GameLayout::mapping_file(&game_dir), b"[");
+            assert!(!layout.validate_game("Game", BackupId::Latest));
+        }
     }
 }

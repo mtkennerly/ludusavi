@@ -83,6 +83,7 @@ fn reports_invalid_backups_and_respects_game_selection() {
         .arg("--api")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(b"Game 1\n").unwrap();
@@ -115,7 +116,12 @@ fn alias_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
 fn validate_aliases(config: &Path, source: &Path, names: &[&str]) -> [Output; 2] {
     let mut command = validate(config);
     command.args(["--api", "--path"]).arg(source);
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     writeln!(child.stdin.take().unwrap(), "{}", names.join("\n")).unwrap();
     let stdin = child.wait_with_output().unwrap();
     let args = command.args(names).stdin(Stdio::null()).output().unwrap();
@@ -192,13 +198,59 @@ fn empty_source_and_unloadable_mappings_have_no_discovered_games() {
 }
 
 #[test]
-fn mapping_that_becomes_unreadable_after_discovery_fails_validation() {
-    use ludusavi::scan::{BackupId, layout::BackupLayout};
+fn rejects_missing_or_non_directory_source_paths() {
+    let config = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let missing = scratch.path().join("does-not-exist");
+    let regular_file = scratch.path().join("not-a-dir.txt");
+    fs::write(&regular_file, b"file").unwrap();
 
+    for invalid in [&missing, &regular_file] {
+        let output = validate(config.path())
+            .args(["--api", "--path"])
+            .arg(invalid)
+            .output()
+            .unwrap();
+        assert_eq!(Some(1), output.status.code(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(!output.stderr.is_empty(), "{output:?}");
+    }
+
+    let settings = json!({"restore": {"path": missing}});
+    fs::write(
+        config.path().join("config.yaml"),
+        serde_yaml::to_string(&settings).unwrap(),
+    )
+    .unwrap();
+    let output = validate(config.path()).arg("--api").output().unwrap();
+    assert_eq!(Some(1), output.status.code(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(!output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn uses_preferred_display_name_in_standard_output_only() {
+    let config = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
-    fs::write(backup(source.path(), "Game"), b"save").unwrap();
-    let layout = BackupLayout::new(source.path().into());
-    assert_eq!(layout.restorable_games(), ["Game"]);
-    fs::write(source.path().join("Game/mapping.yaml"), "[").unwrap();
-    assert!(!layout.validate_game("Game", BackupId::Latest));
+    fs::write(backup(source.path(), "Official Game"), b"save").unwrap();
+    let settings = json!({
+        "restore": {"path": source.path()},
+        "customGames": [{
+            "name": "Preferred Alias",
+            "alias": "Official Game",
+            "preferAlias": true
+        }]
+    });
+    fs::write(
+        config.path().join("config.yaml"),
+        serde_yaml::to_string(&settings).unwrap(),
+    )
+    .unwrap();
+
+    let standard = validate(config.path()).output().unwrap();
+    assert!(standard.status.success(), "{standard:?}");
+    assert_eq!("Preferred Alias", String::from_utf8(standard.stdout).unwrap().trim());
+
+    let api = validate(config.path()).arg("--api").output().unwrap();
+    assert_report(api, true, json!({"games": {"Official Game": {"valid": true}}}));
 }

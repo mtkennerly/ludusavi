@@ -161,7 +161,7 @@ pub fn evaluate_games(
 fn evaluate_games_with(
     default: BTreeSet<String>,
     requested: Vec<String>,
-    resolve: impl Fn(&str, &BTreeSet<String>) -> Option<String>,
+    mut resolve: impl FnMut(&str, &BTreeSet<String>) -> Option<String>,
 ) -> Result<Vec<String>, Vec<String>> {
     if requested.is_empty() {
         return Ok(default.into_iter().collect());
@@ -900,14 +900,19 @@ fn run_inner(
 
             let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
             reporter.suppress_overall();
+
             let layout = BackupLayout::new(path.clone());
-            let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-            let aliases = manifest.aliases();
+            let mut aliases = None;
             let selected = evaluate_games_with(layout.restorable_game_set(), parse_games(games), |name, discovered| {
-                discovered
-                    .get(name)
-                    .or_else(|| discovered.get(aliases.get(name)?))
-                    .cloned()
+                if let Some(found) = discovered.get(name) {
+                    return Some(found.clone());
+                }
+                let aliases = aliases.get_or_insert_with(|| {
+                    load_manifest(&config, &mut cache, true, false)
+                        .unwrap_or_default()
+                        .aliases()
+                });
+                discovered.get(aliases.get(name)?).cloned()
             });
             let games = match selected {
                 Ok(games) => games,
@@ -918,9 +923,23 @@ fn run_inner(
                 }
             };
 
-            for name in games {
-                let valid = layout.validate_game(&name, BackupId::Latest);
-                reporter.add_validation(&name, valid);
+            log::info!("beginning validation with {} steps", games.len());
+            let info: Vec<_> = games
+                .par_iter()
+                .enumerate()
+                .progress_with(scan_progress_bar(games.len() as u64))
+                .map(|(i, name)| {
+                    log::trace!("step {i} / {}: {name}", games.len());
+                    let valid = layout.validate_game(name, BackupId::Latest);
+                    let display_title = config.display_name(name);
+                    log::trace!("step {i} completed");
+                    (name, display_title, valid)
+                })
+                .collect();
+            log::info!("completed validation");
+
+            for (name, display_title, valid) in info {
+                reporter.add_validation(name, display_title, valid);
                 failed |= !valid;
             }
             reporter.print(&path);
