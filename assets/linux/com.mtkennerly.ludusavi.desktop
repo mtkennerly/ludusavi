@@ -6,5 +6,5 @@ Comment=Tool for backing up your PC video game save data.
 Exec=ludusavi
 Icon=com.mtkennerly.ludusavi
 Terminal=false
-Categories=Game;
+Categories=Game;GameTool;Utility;Archiving;
 Keywords=game;games;backup;save;saves;

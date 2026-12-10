@@ -22,9 +22,10 @@
         </ul>
     </description>
     <categories>
+        <category>Game</category>
+        <category>GameTool</category>
         <category>Utility</category>
         <category>Archiving</category>
-        <category>Compression</category>
     </categories>
     <keywords>
         <keyword>archive</keyword>
