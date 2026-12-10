@@ -7,6 +7,14 @@ mod testing;
 
 pub(crate) const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
 
+/// Opt out of RivaTuner Statistics Server (RTSS) hooking and overlay injection on Windows.
+/// Users can still override this with `ForceHooking=1` in an RTSS profile.
+#[cfg(target_os = "windows")]
+#[used]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static RTSSHooksCompatibility: u32 = 0;
+
 use self::gui::Flags;
 use ludusavi::{
     cloud,

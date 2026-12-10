@@ -95,6 +95,7 @@
   * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
   * GUI: The scan elapsed timer could display negative values when crossing UTC midnight.
   * CLI: `find --lutris-id` now includes the Lutris ID in the unrecognized games error when no match is found.
+  * GUI: On Windows, RivaTuner Statistics Server (RTSS) no longer hooks into Ludusavi to show its overlay by default.
 * Changed:
   * GUI: Launching Ludusavi while it is already open (for the same config directory)
     now focuses the existing window instead of opening a second one,
