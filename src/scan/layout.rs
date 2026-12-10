@@ -1809,6 +1809,13 @@ impl GameLayout {
         retention: Retention,
         only_constructive: bool,
     ) -> Option<BackupInfo> {
+        if let Err(error) = retention.validate() {
+            return Some(BackupInfo {
+                discarded: true,
+                ..BackupInfo::total_failure(scan, BackupError::App(error))
+            });
+        }
+
         if !scan.found_anything() || scan.all_ignored() {
             log::trace!("[{}] nothing to back up", scan.game_name);
             return None;
@@ -4810,6 +4817,38 @@ children: []
                 }
             }
             found
+        }
+
+        #[test]
+        fn zero_full_retention_preserves_the_previous_backup() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+            let mut layout = game_layout(tmp.path());
+            let formats = BackupFormats::default();
+            let first = scan(&good, &bad);
+            assert!(
+                layout
+                    .back_up(&first, &when(0), &formats, Retention::new(1, 0), false)
+                    .unwrap()
+                    .successful()
+            );
+            let mapping = GameLayout::mapping_file(&layout.path);
+            let before = mapping.try_read().unwrap();
+            let original = layout.mapping.game_file(&layout.path, &good, SOLO);
+
+            good.write_with_content("changed").unwrap();
+            let changed = scan_with_good_content(&good, &bad, "changed");
+            let info = layout
+                .back_up(&changed, &when(1), &formats, Retention::new(0, 1), false)
+                .unwrap();
+            assert!(!info.successful());
+            assert!(matches!(
+                info.failed_files.get(&good),
+                Some(BackupError::App(Error::ConfigInvalid { .. }))
+            ));
+            assert!(!changed.needs_cloud_sync(&info));
+            assert_eq!(before, mapping.try_read().unwrap());
+            assert_eq!("good", original.try_read().unwrap());
         }
 
         #[test]

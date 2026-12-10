@@ -268,6 +268,11 @@ fn run_inner(
             ask_downgrade,
             games,
         } => {
+            let retention = config.backup.retention.with_limits(full_limit, differential_limit);
+            if !preview {
+                retention.validate()?;
+            }
+
             let games = parse_games(games);
 
             let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
@@ -293,8 +298,6 @@ fn run_inner(
             if !preview {
                 prepare_backup_target(&backup_dir)?;
             }
-
-            let retention = config.backup.retention.with_limits(full_limit, differential_limit);
 
             let layout = BackupLayout::new(backup_dir.clone());
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
@@ -1229,6 +1232,14 @@ fn run_inner(
             ask_downgrade,
             commands,
         } => {
+            if !no_backup {
+                config
+                    .backup
+                    .retention
+                    .with_limits(full_limit, differential_limit)
+                    .validate()?;
+            }
+
             let manifest = load_manifest(&config, &mut cache, no_manifest_update, try_manifest_update)?;
             let layout = BackupLayout::new(config.restore.path.clone());
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
@@ -1447,6 +1458,14 @@ fn run_inner(
             no_notifications,
             games,
         } => {
+            if !preview {
+                config
+                    .backup
+                    .retention
+                    .with_limits(full_limit, differential_limit)
+                    .validate()?;
+            }
+
             if *crate::prelude::FLATPAK {
                 eprintln!(
                     "{}",

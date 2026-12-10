@@ -988,6 +988,7 @@ pub struct Sort {
 #[serde(default, rename_all = "camelCase")]
 pub struct Retention {
     /// Full backups to keep. Range: 1-255.
+    #[schemars(range(min = 1, max = 255))]
     pub full: u8,
     /// Differential backups to keep. Range: 0-255.
     pub differential: u8,
@@ -1003,6 +1004,17 @@ impl Retention {
             differential,
             ..Default::default()
         }
+    }
+
+    /// Check the effective limits before backing up. Rejecting zero during loading
+    /// would cause the GUI to archive the entire config and use default limits.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.full == 0 {
+            return Err(Error::ConfigInvalid {
+                why: "backup.retention.full must be between 1 and 255".to_string(),
+            });
+        }
+        Ok(())
     }
 
     pub fn with_limits(self, full: Option<u8>, differential: Option<u8>) -> Self {

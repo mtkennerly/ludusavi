@@ -469,6 +469,15 @@ impl App {
                     return Task::none();
                 }
 
+                if !preview && let Err(error) = self.config.backup.retention.validate() {
+                    if self.watch.active_backup.is_some() {
+                        self.operation = Operation::new_backup(Finality::Final, games);
+                        self.operation.push_error(error);
+                        return self.handle_backup(BackupPhase::Done);
+                    }
+                    return self.show_error(error);
+                }
+
                 let mut cleared_log = false;
                 if games.is_none() {
                     if self.backup_screen.log.is_filtered() {
@@ -4039,6 +4048,28 @@ mod tests {
             };
             assert!(!log.is_filtered());
         }
+    }
+
+    #[test]
+    fn zero_full_retention_reports_automatic_backup_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        app.config.backup.path = StrictPath::from(tmp.path()).joined("backups");
+        app.config.backup.retention.full = 0;
+        app.watch.active_backup = Some(ActiveAutomaticBackup {
+            requested_games: vec!["Example".to_string()],
+            ..Default::default()
+        });
+
+        let _ = app.handle_backup(BackupPhase::Start {
+            preview: false,
+            repair: false,
+            jump: false,
+            games: Some(GameSelection::single("Example".to_string())),
+        });
+        assert!(app.operation.idle());
+        assert!(!app.config.backup.path.exists());
+        assert_eq!(AutomaticBackupOutcome::Failed, app.watch.last_backup.unwrap().outcome);
     }
 
     #[test]

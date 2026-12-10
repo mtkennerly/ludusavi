@@ -131,12 +131,12 @@ impl Ludusavi {
 
         let roots = self.config.expanded_roots();
         let backup_dir = self.target().clone();
+        let retention = self.config.backup.retention;
 
         if !finality.preview() {
+            retention.validate()?;
             prepare_backup_target(&backup_dir)?;
         }
-
-        let retention = self.config.backup.retention;
 
         let games_specified = !games.is_empty();
         let games = evaluate_games(self.manifest.primary_titles(), games, &self.title_finder)?;
@@ -722,6 +722,21 @@ mod tests {
                 &finder,
             ),
         );
+    }
+
+    #[test]
+    fn zero_full_retention_fails_before_creating_the_backup_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = StrictPath::from(tmp.path()).joined("backups");
+        let mut api = Ludusavi::new(make_config(target.clone()), Manifest::default());
+        api.config.backup.retention.full = 0;
+
+        let result = api.back_up(parameters::BackUp {
+            finality: Finality::Final,
+            ..Default::default()
+        });
+        assert!(matches!(result, Err(Error::ConfigInvalid { .. })));
+        assert!(!target.exists());
     }
 
     #[test]
