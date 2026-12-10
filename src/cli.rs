@@ -978,7 +978,7 @@ fn run_inner(
                 names: names.clone(),
                 steam_id,
                 gog_id,
-                lutris_id,
+                lutris_id: lutris_id.clone(),
                 normalized,
                 fuzzy,
                 backup,
@@ -989,13 +989,7 @@ fn run_inner(
             reporter.add_found_titles(&found);
 
             if found.is_empty() {
-                let mut invalid = names;
-                if let Some(steam_id) = steam_id {
-                    invalid.push(steam_id.to_string());
-                }
-                if let Some(gog_id) = gog_id {
-                    invalid.push(gog_id.to_string());
-                }
+                let invalid = unrecognized_find_queries(names, steam_id, gog_id, lutris_id);
                 reporter.trip_unknown_games(invalid.clone());
                 reporter.print_failure();
                 return Err(Error::CliUnrecognizedGames { games: invalid });
@@ -1753,6 +1747,24 @@ fn sync_cloud(
     }
 }
 
+fn unrecognized_find_queries(
+    mut names: Vec<String>,
+    steam_id: Option<u32>,
+    gog_id: Option<u64>,
+    lutris_id: Option<String>,
+) -> Vec<String> {
+    if let Some(steam_id) = steam_id {
+        names.push(steam_id.to_string());
+    }
+    if let Some(gog_id) = gog_id {
+        names.push(gog_id.to_string());
+    }
+    if let Some(lutris_id) = lutris_id {
+        names.push(lutris_id);
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -1927,6 +1939,28 @@ mod tests {
         assert_eq!(
             watch_backup_notification(&requested, &unchanged, true),
             DesktopNotification::new(TRANSLATOR.automatic_backup_failed_label(), "Game A, Game B")
+        );
+    }
+
+    #[test]
+    fn unrecognized_find_queries_includes_names_and_all_store_ids() {
+        assert_eq!(
+            vec![
+                "Unknown".to_string(),
+                "123".to_string(),
+                "456".to_string(),
+                "my-lutris-slug".to_string(),
+            ],
+            unrecognized_find_queries(
+                vec!["Unknown".to_string()],
+                Some(123),
+                Some(456),
+                Some("my-lutris-slug".to_string()),
+            ),
+        );
+        assert_eq!(
+            vec!["only-lutris".to_string()],
+            unrecognized_find_queries(vec![], None, None, Some("only-lutris".to_string())),
         );
     }
 }

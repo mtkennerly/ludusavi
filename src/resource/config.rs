@@ -1597,6 +1597,7 @@ impl ResourceFile for Config {
             item.registry.retain(|x| !x.trim().is_empty());
             item.install_dir.retain(|x| !x.trim().is_empty());
             item.wine_prefix.retain(|x| !x.trim().is_empty());
+            item.executables.retain(|x| !x.trim().is_empty());
         }
         self.custom_games.retain(|x| !x.is_empty());
 
@@ -3383,6 +3384,7 @@ customGames:
                 registry: vec![s(" ")],
                 install_dir: vec![s("\t")],
                 wine_prefix: vec![s(" ")],
+                executables: vec![s("  "), s("\t")],
                 ..Default::default()
             },
             CustomGame {
@@ -3391,6 +3393,7 @@ customGames:
                 registry: vec![s(""), s("HKEY_CURRENT_USER/Software/Kept")],
                 install_dir: vec![s(" "), s("KeptDir")],
                 wine_prefix: vec![s(""), s("/pfx")],
+                executables: vec![s(" "), s("<base>/game.exe")],
                 ..Default::default()
             },
         ];
@@ -3435,6 +3438,7 @@ customGames:
                 registry: vec![s("HKEY_CURRENT_USER/Software/Kept")],
                 install_dir: vec![s("KeptDir")],
                 wine_prefix: vec![s("/pfx")],
+                executables: vec![s("<base>/game.exe")],
                 ..Default::default()
             }],
             migrated.custom_games,

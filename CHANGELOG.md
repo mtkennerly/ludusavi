@@ -90,6 +90,11 @@
   * Validating a zip differential backup that only recorded file deletions would falsely report it as invalid.
   * Heroic roots with Legendary games could record duplicate entries (one without an install folder) when an installed game also appeared in `legendary_library.json`.
   * When searching for titles with multiple/fuzzy matches, an alias could overwrite a higher-scoring match for its primary game title.
+  * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) as downgraded.
+  * Duplicate save detection could disagree between individual items and the overall game status when 3 or more games shared a save and included both disabled and removed entries.
+  * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
+  * GUI: The scan elapsed timer could display negative values when crossing UTC midnight.
+  * CLI: `find --lutris-id` now includes the Lutris ID in the unrecognized games error when no match is found.
 * Changed:
   * GUI: Launching Ludusavi while it is already open (for the same config directory)
     now focuses the existing window instead of opening a second one,

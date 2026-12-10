@@ -2367,10 +2367,69 @@ impl GameLayout {
 
     /// Returns whether the backup is valid.
     pub fn validate(&self, backup_id: BackupId) -> bool {
-        if let Some((backup, diff)) = self.find_by_id(&backup_id) {
+        let Some((backup, diff)) = self.find_by_id(&backup_id) else {
+            return false;
+        };
+
+        match backup.format() {
+            BackupFormat::Simple => {
+                for file in backup.files.keys() {
+                    let original_path = StrictPath::new(file.to_string());
+                    let stored = self
+                        .mapping
+                        .game_file_immutable(&self.path, &original_path, &backup.name);
+                    if !stored.is_file() {
+                        #[cfg(test)]
+                        eprintln!("can't find {}", stored.render());
+                        return false;
+                    }
+                }
+                if backup.registry.hash.is_some()
+                    && !registry::Format::ALL
+                        .iter()
+                        .any(|f| self.path.joined(&backup.name).joined(f.filename()).is_file())
+                {
+                    return false;
+                }
+            }
+            BackupFormat::Zip => {
+                let Ok(handle) = self.path.joined(&backup.name).open() else {
+                    return false;
+                };
+                let Ok(mut archive) = zip::ZipArchive::new(handle) else {
+                    return false;
+                };
+
+                for file in backup.files.keys() {
+                    let original_path = StrictPath::new(file.to_string());
+                    let stored = self.mapping.game_file_for_zip_immutable(&original_path);
+                    if archive.by_name(&stored).is_err() {
+                        #[cfg(test)]
+                        eprintln!("can't find {stored}");
+                        return false;
+                    }
+                }
+                if backup.registry.hash.is_some()
+                    && !registry::Format::ALL
+                        .iter()
+                        .any(|f| archive.by_name(f.filename()).is_ok())
+                {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(backup) = diff
+            && !backup.only_inherits_and_overrides()
+        {
             match backup.format() {
                 BackupFormat::Simple => {
-                    for file in backup.files.keys() {
+                    for (file, data) in &backup.files {
+                        if data.is_none() {
+                            // File is deliberately omitted.
+                            continue;
+                        }
+
                         let original_path = StrictPath::new(file.to_string());
                         let stored = self
                             .mapping
@@ -2381,6 +2440,13 @@ impl GameLayout {
                             return false;
                         }
                     }
+                    if backup.registry.as_ref().is_some_and(|x| x.hash.is_some())
+                        && !registry::Format::ALL
+                            .iter()
+                            .any(|f| self.path.joined(&backup.name).joined(f.filename()).is_file())
+                    {
+                        return false;
+                    }
                 }
                 BackupFormat::Zip => {
                     let Ok(handle) = self.path.joined(&backup.name).open() else {
@@ -2390,7 +2456,12 @@ impl GameLayout {
                         return false;
                     };
 
-                    for file in backup.files.keys() {
+                    for (file, data) in &backup.files {
+                        if data.is_none() {
+                            // File is deliberately omitted.
+                            continue;
+                        }
+
                         let original_path = StrictPath::new(file.to_string());
                         let stored = self.mapping.game_file_for_zip_immutable(&original_path);
                         if archive.by_name(&stored).is_err() {
@@ -2399,53 +2470,12 @@ impl GameLayout {
                             return false;
                         }
                     }
-                }
-            }
-
-            if let Some(backup) = diff
-                && !backup.only_inherits_and_overrides()
-            {
-                match backup.format() {
-                    BackupFormat::Simple => {
-                        for (file, data) in &backup.files {
-                            if data.is_none() {
-                                // File is deliberately omitted.
-                                continue;
-                            }
-
-                            let original_path = StrictPath::new(file.to_string());
-                            let stored = self
-                                .mapping
-                                .game_file_immutable(&self.path, &original_path, &backup.name);
-                            if !stored.is_file() {
-                                #[cfg(test)]
-                                eprintln!("can't find {}", stored.render());
-                                return false;
-                            }
-                        }
-                    }
-                    BackupFormat::Zip => {
-                        let Ok(handle) = self.path.joined(&backup.name).open() else {
-                            return false;
-                        };
-                        let Ok(mut archive) = zip::ZipArchive::new(handle) else {
-                            return false;
-                        };
-
-                        for (file, data) in &backup.files {
-                            if data.is_none() {
-                                // File is deliberately omitted.
-                                continue;
-                            }
-
-                            let original_path = StrictPath::new(file.to_string());
-                            let stored = self.mapping.game_file_for_zip_immutable(&original_path);
-                            if archive.by_name(&stored).is_err() {
-                                #[cfg(test)]
-                                eprintln!("can't find {stored}");
-                                return false;
-                            }
-                        }
+                    if backup.registry.as_ref().is_some_and(|x| x.hash.is_some())
+                        && !registry::Format::ALL
+                            .iter()
+                            .any(|f| archive.by_name(f.filename()).is_ok())
+                    {
+                        return false;
                     }
                 }
             }
@@ -2560,9 +2590,10 @@ impl BackupLayout {
 
     pub fn validate_game(&self, name: &str, backup_id: BackupId) -> bool {
         self.games.contains_key(name)
-            && self
-                .try_game_layout(name)
-                .is_some_and(|layout| layout.validate(backup_id))
+            && self.try_game_layout(name).is_some_and(|mut layout| {
+                layout.migrate_backups(false);
+                layout.validate(backup_id)
+            })
     }
 
     fn contains_game(&self, name: &str) -> bool {
@@ -6743,9 +6774,10 @@ children: []
             assert!(!layout.validate(BackupId::Named(s("corrupt.zip"))));
             assert!(!layout.validate(BackupId::Named(s("diff-missing-member.zip"))));
             assert!(!layout.validate(BackupId::Named(s("missing-full.zip"))));
+            assert!(!layout.validate(BackupId::Named(s("nonexistent-id"))));
             // Also ensure corrupt diff zip fails even when full is valid:
             let layout_corrupt_diff = GameLayout::new(
-                game_dir,
+                game_dir.clone(),
                 IndividualMapping {
                     name: s("game"),
                     drives: btree_map! { s("drive-X"): s("X:") },
@@ -6766,6 +6798,54 @@ children: []
                 },
             );
             assert!(!layout_corrupt_diff.validate(BackupId::Named(s("corrupt.zip"))));
+
+            // Registry-only backups fail validation when the registry file is missing,
+            // and pass when either registry.reg or registry.yaml is present (Simple & Zip).
+            let reg_simple = GameLayout::new(
+                game_dir.joined("reg-simple"),
+                IndividualMapping {
+                    name: s("game"),
+                    backups: VecDeque::from([FullBackup {
+                        name: SOLO.to_string(),
+                        registry: IndividualMappingRegistry {
+                            hash: Some(s("deadbeef")),
+                        },
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+            );
+            assert!(!reg_simple.validate(BackupId::Latest));
+            write_file(&game_dir.joined("reg-simple/registry.reg"), b"Windows Registry Editor");
+            assert!(reg_simple.validate(BackupId::Latest));
+
+            write_zip("reg-missing.zip", &[("drive-X/a.txt", b"a")]);
+            write_zip("reg-present.zip", &[("registry.reg", b"reg")]);
+            let reg_zip = GameLayout::new(
+                game_dir,
+                IndividualMapping {
+                    name: s("game"),
+                    backups: VecDeque::from([
+                        FullBackup {
+                            name: s("reg-missing.zip"),
+                            registry: IndividualMappingRegistry {
+                                hash: Some(s("deadbeef")),
+                            },
+                            ..Default::default()
+                        },
+                        FullBackup {
+                            name: s("reg-present.zip"),
+                            registry: IndividualMappingRegistry {
+                                hash: Some(s("deadbeef")),
+                            },
+                            ..Default::default()
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            );
+            assert!(!reg_zip.validate(BackupId::Named(s("reg-missing.zip"))));
+            assert!(reg_zip.validate(BackupId::Named(s("reg-present.zip"))));
         }
 
         #[test]

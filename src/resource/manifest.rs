@@ -783,7 +783,9 @@ impl Manifest {
                     stored.wine_prefix = custom.wine_prefix;
                 }
                 Integration::Extend => {
-                    stored.alias = custom.alias;
+                    if custom.alias.is_some() {
+                        stored.alias = custom.alias;
+                    }
                     for item in custom.files {
                         stored.files.entry(item).or_default();
                     }
@@ -1995,6 +1997,17 @@ game:
             },
             manifest.0["game"],
         );
+
+        // Extending an aliased entry with alias: None preserves the existing alias.
+        manifest.add_custom_game(CustomGame {
+            name: s("game"),
+            integration: Integration::Extend,
+            alias: None,
+            files: vec![s("<home>/more.dat")],
+            ..Default::default()
+        });
+        assert_eq!(Some(s("other")), manifest.0["game"].alias);
+        assert!(manifest.0["game"].files.contains_key("<home>/more.dat"));
     }
 
     #[test]

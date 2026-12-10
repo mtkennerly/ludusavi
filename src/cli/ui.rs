@@ -85,7 +85,7 @@ pub fn confirm_with_question(
     question: &str,
 ) -> Result<bool, Error> {
     if force || preview {
-        _ = alert(games, gui, force, msg);
+        _ = alert(games, gui, true, msg);
         return Ok(true);
     }
 
@@ -253,6 +253,10 @@ mod tests {
         assert_eq!(
             Ok(true),
             confirm_with_question(&[], false, true, false, "Notice", "Proceed?"),
+        );
+        assert_eq!(
+            Ok(true),
+            confirm_with_question(&[], false, false, true, "Notice", "Proceed?"),
         );
     }
 

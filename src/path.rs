@@ -1234,28 +1234,34 @@ impl StrictPath {
         self.try_same_content(other).unwrap_or(false)
     }
 
-    pub fn try_same_content(&self, other: &StrictPath) -> Result<bool, Box<dyn std::error::Error>> {
-        use std::io::Read;
+    fn readers_have_same_content(r1: impl std::io::Read, r2: impl std::io::Read) -> Result<bool, std::io::Error> {
+        use std::io::BufRead;
 
-        let f1 = self.open()?;
-        let mut f1r = std::io::BufReader::new(f1);
-        let f2 = other.open()?;
-        let mut f2r = std::io::BufReader::new(f2);
+        let mut f1r = std::io::BufReader::new(r1);
+        let mut f2r = std::io::BufReader::new(r2);
 
-        let mut f1b = [0; 1024];
-        let mut f2b = [0; 1024];
         loop {
-            let f1n = f1r.read(&mut f1b[..])?;
-            let f2n = f2r.read(&mut f2b[..])?;
-
-            if f1n != f2n || f1b.iter().zip(f2b.iter()).any(|(a, b)| a != b) {
+            let b1 = f1r.fill_buf()?;
+            let b2 = f2r.fill_buf()?;
+            if b1.is_empty() && b2.is_empty() {
+                return Ok(true);
+            }
+            if b1.is_empty() || b2.is_empty() {
                 return Ok(false);
             }
-            if f1n == 0 || f2n == 0 {
-                break;
+            let len = b1.len().min(b2.len());
+            if b1[..len] != b2[..len] {
+                return Ok(false);
             }
+            f1r.consume(len);
+            f2r.consume(len);
         }
-        Ok(true)
+    }
+
+    pub fn try_same_content(&self, other: &StrictPath) -> Result<bool, Box<dyn std::error::Error>> {
+        let f1 = self.open()?;
+        let f2 = other.open()?;
+        Ok(Self::readers_have_same_content(f1, f2)?)
     }
 
     pub fn read(&self) -> Option<String> {
@@ -2569,5 +2575,55 @@ mod tests {
             assert_eq!(target, committed);
             assert_eq!(Some("new".to_string()), target.read());
         }
+    }
+
+    #[test]
+    fn readers_have_same_content_handles_unequal_short_reads() {
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            chunk_size: usize,
+        }
+
+        impl std::io::Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.data.len().min(buf.len()).min(self.chunk_size);
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+
+        let payload = b"The quick brown fox jumps over the lazy dog!".repeat(40);
+        let r1 = ChunkedReader {
+            data: &payload,
+            chunk_size: 3,
+        };
+        let r2 = ChunkedReader {
+            data: &payload,
+            chunk_size: 11,
+        };
+        assert!(StrictPath::readers_have_same_content(r1, r2).unwrap());
+
+        let mut different = payload.clone();
+        different[500] ^= 0xff;
+        let r1 = ChunkedReader {
+            data: &payload,
+            chunk_size: 5,
+        };
+        let r2 = ChunkedReader {
+            data: &different,
+            chunk_size: 13,
+        };
+        assert!(!StrictPath::readers_have_same_content(r1, r2).unwrap());
+
+        let r1 = ChunkedReader {
+            data: &payload,
+            chunk_size: 7,
+        };
+        let r2 = ChunkedReader {
+            data: &payload[..payload.len() - 1],
+            chunk_size: 19,
+        };
+        assert!(!StrictPath::readers_have_same_content(r1, r2).unwrap());
     }
 }

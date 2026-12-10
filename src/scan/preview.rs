@@ -330,6 +330,10 @@ impl ScanInfo {
             return false;
         }
 
+        if self.found_files.is_empty() {
+            return false;
+        }
+
         self.found_files.iter().all(|(scan_key, file)| {
             let Ok(live) = file.effective(scan_key).get_mtime() else {
                 return true;
@@ -1022,6 +1026,16 @@ mod tests {
             ..Default::default()
         };
         assert!(!scan_redirected_newer.is_downgraded_backup(t_mid));
+
+        // Registry-only backup (no files) is never treated as a downgraded file backup.
+        let scan_registry_only = ScanInfo {
+            found_registry_keys: hash_map! {
+                RegistryItem::from("HKEY_CURRENT_USER/Software/Game"): ScannedRegistry::new()
+                    .change_as(ScanChange::Different),
+            },
+            ..Default::default()
+        };
+        assert!(!scan_registry_only.is_downgraded_backup(t_mid));
     }
 
     #[test]

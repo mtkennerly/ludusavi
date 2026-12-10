@@ -231,6 +231,16 @@ impl Progress {
         TRANSLATOR.cloud_progress(self.current as u64, self.max as u64)
     }
 
+    fn format_elapsed(start: chrono::DateTime<chrono::Utc>, current: chrono::DateTime<chrono::Utc>) -> String {
+        let elapsed = (current - start).max(chrono::Duration::zero());
+        format!(
+            "({:0>2}:{:0>2}:{:0>2})",
+            elapsed.num_hours(),
+            elapsed.num_minutes() % 60,
+            elapsed.num_seconds() % 60,
+        )
+    }
+
     pub fn view(&self, operation: &Operation) -> Element {
         let label = match operation {
             Operation::Idle => None,
@@ -254,13 +264,7 @@ impl Progress {
 
         let elapsed = self.start_time.as_ref().map(|start| {
             let current = self.current_time.as_ref().unwrap_or(start);
-            let elapsed = current.time() - start.time();
-            format!(
-                "({:0>2}:{:0>2}:{:0>2})",
-                elapsed.num_hours(),
-                elapsed.num_minutes() % 60,
-                elapsed.num_seconds() % 60,
-            )
+            Self::format_elapsed(*start, *current)
         });
 
         let count = if !self.prepared {
@@ -460,5 +464,22 @@ mod tests {
         assert!(!progress.prepared);
         assert!(progress.start_time.is_none());
         assert!(progress.current_time.is_none());
+    }
+
+    #[test]
+    fn format_elapsed_handles_utc_midnight_rollover_and_negative_skew() {
+        let before_midnight = chrono::DateTime::parse_from_rfc3339("2026-06-15T23:59:50Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let after_midnight = chrono::DateTime::parse_from_rfc3339("2026-06-16T00:00:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let next_day = chrono::DateTime::parse_from_rfc3339("2026-06-17T01:02:03Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        assert_eq!("(00:00:15)", Progress::format_elapsed(before_midnight, after_midnight));
+        assert_eq!("(25:02:13)", Progress::format_elapsed(before_midnight, next_day));
+        assert_eq!("(00:00:00)", Progress::format_elapsed(after_midnight, before_midnight));
     }
 }

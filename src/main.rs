@@ -68,6 +68,16 @@ fn prepare_logging(debug: bool) -> Result<flexi_logger::LoggerHandle, flexi_logg
 
 /// Based on: https://github.com/Traverse-Research/panic-log/blob/874a61b24a8bc8f9b07f9c26dc10b13cbc2622f9/src/lib.rs#L26
 /// Modified to flush a provided log handle.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        msg
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.as_str()
+    } else {
+        ""
+    }
+}
+
 fn prepare_panic_hook(handle: Option<flexi_logger::LoggerHandle>) {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -83,7 +93,7 @@ fn prepare_panic_hook(handle: Option<flexi_logger::LoggerHandle>) {
         } else {
             "<unknown location>".to_owned()
         };
-        let message = info.payload().downcast_ref::<&str>().unwrap_or(&"");
+        let message = panic_message(info.payload());
 
         let backtrace = std::backtrace::Backtrace::force_capture();
 
@@ -394,5 +404,16 @@ mod tests {
             names: vec![],
         };
         assert!(!should_detach_console(Some(&find), false));
+    }
+
+    #[test]
+    fn panic_message_handles_str_string_and_unknown_payloads() {
+        let static_msg: Box<dyn std::any::Any + Send> = Box::new("static boom");
+        let owned_msg: Box<dyn std::any::Any + Send> = Box::new(format!("formatted {}", 42));
+        let other: Box<dyn std::any::Any + Send> = Box::new(123u32);
+
+        assert_eq!("static boom", panic_message(&*static_msg));
+        assert_eq!("formatted 42", panic_message(&*owned_msg));
+        assert_eq!("", panic_message(&*other));
     }
 }

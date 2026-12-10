@@ -340,7 +340,7 @@ impl Ludusavi {
         let backup_id = backup.as_ref().map(|x| BackupId::Named(x.clone()));
 
         let games_specified = !games.is_empty();
-        let games = evaluate_games(self.manifest.primary_titles(), games, &self.title_finder)?;
+        let games = evaluate_games(self.layout.restorable_game_set(), games, &self.title_finder)?;
 
         let prefix_candidates =
             semantic::PrefixCandidates::scan(&self.config, &self.manifest, &self.title_finder, &games);
@@ -1177,5 +1177,34 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(vec![s("Game 1")], by_alias.keys().cloned().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn restore_all_includes_backed_up_games_absent_from_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let save = root.joined("saves/removed-game/save.txt");
+        let backup_dir = root.joined("backups");
+        write_file(&save, b"backed-up-data");
+
+        let manifest = make_manifest(vec![("Removed From Manifest", game_with_file(&save))]);
+        let mut api = Ludusavi::new(make_config(backup_dir.clone()), manifest);
+        api.back_up(parameters::BackUp {
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Remove live save and restore using an empty manifest (game is no longer in manifest).
+        save.remove().unwrap();
+        let mut restore_api = Ludusavi::new(make_config(backup_dir), Manifest::default());
+        let out = restore_api
+            .restore(parameters::Restore {
+                finality: Finality::Final,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(out.games.contains_key("Removed From Manifest"));
+        assert_eq!(b"backed-up-data", read_file(&save).as_slice());
     }
 }

@@ -24,22 +24,18 @@ impl Duplication {
 
     pub fn evaluate<'a>(items: impl Iterator<Item = &'a DuplicateDetectorEntry> + Clone) -> Duplication {
         let mut total = 0;
-        let mut enabled = 0;
-        let mut removed = 0;
+        let mut active = 0;
 
         for item in items {
             total += 1;
-            if item.enabled {
-                enabled += 1;
-            }
-            if item.change == ScanChange::Removed {
-                removed += 1;
+            if item.enabled && item.change != ScanChange::Removed {
+                active += 1;
             }
         }
 
         if total < 2 {
             Duplication::Unique
-        } else if enabled <= 1 || removed >= total - 1 {
+        } else if active <= 1 {
             Duplication::Resolved
         } else {
             Duplication::Duplicate
@@ -1007,5 +1003,45 @@ mod tests {
         assert!(detector.game_registry_values.is_empty());
         assert!(detector.game_duplicated_items.is_empty());
         assert_eq!(Duplication::Unique, detector.overall());
+    }
+
+    #[test]
+    fn evaluate_and_overall_agree_when_three_games_have_disabled_and_removed_entries() {
+        let mut detector = DuplicateDetector::default();
+        // g1: enabled + Same (active)
+        // g2: disabled + Same (inert)
+        // g3: enabled + Removed (inert)
+        // Only 1 active entry remains, so both per-file evaluation and overall status are Resolved.
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g1"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_as(ScanChange::Same) },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g2"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_as(ScanChange::Same) },
+                ..Default::default()
+            },
+            false,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g3"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_as(ScanChange::Removed) },
+                ..Default::default()
+            },
+            true,
+        );
+
+        assert_eq!(
+            Duplication::Resolved,
+            detector.is_file_duplicated(&"f1".into(), &ScannedFile::new(1, "h1")),
+        );
+        assert_eq!(Duplication::Resolved, detector.is_game_duplicated("g1"));
+        assert_eq!(Duplication::Resolved, detector.overall());
     }
 }
