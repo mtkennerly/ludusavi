@@ -31,9 +31,9 @@
     since not all games may be detected.
 
     ([Prototyped by Kirkland-Pickles](https://github.com/mtkennerly/ludusavi/pull/668))
-  * The Mac download is now packaged as `Ludusavi.app` for more standard integration.
-    To use the CLI, run `Ludusavi.app/Contents/MacOS/Ludusavi` (or symlink it into your `PATH`).
-    ([Contributed by marcodallagatta](https://github.com/mtkennerly/ludusavi/pull/642))
+  * You can now choose whether a secondary manifest will extend or override
+    entries from earlier manifests with the same game name.
+    Previously, it would always extend earlier manifest entries.
   * GUI: You can now make Ludusavi keep running in the system tray when closed (under `Other`),
     or start directly in the system tray with `ludusavi gui --tray`.
   * GUI: Number inputs can be edited directly as text, instead of just using the plus/minus buttons.
@@ -41,9 +41,6 @@
     ([Contributed by a1156883061](https://github.com/mtkennerly/ludusavi/pull/641))
   * GUI: Next to a custom game save path, you can now browse to select an individual file in addition to a folder.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/678))
-  * You can now choose whether a secondary manifest will extend or override
-    entries from earlier manifests with the same game name.
-    Previously, it would always extend earlier manifest entries.
   * CLI: You can now validate backups from the command line with `ludusavi validate`.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/677))
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.
@@ -60,51 +57,53 @@
     until the file is repaired/restored or the game's backup folder is moved,
     so the existing backups are left alone.
     ([Contributed by lyn1dev](https://github.com/mtkennerly/ludusavi/pull/672))
-  * GUI: The duplicates filter can now be cleared from the status row,
-    even when all matching games are hidden or their conflicts are resolved.
-    ([Contributed by Zhong-fan](https://github.com/mtkennerly/ludusavi/pull/655))
-  * GUI: Shift-clicking a browse button to open a path now works when the path contains glob-escaped characters,
-    and browsing for an ignored backup path now escapes special glob characters.
   * Two distinct drives whose escaped folder names collided
     (such as the UNC shares `\\a_b\c` and `\\a\b_c`) would share one backup
     so saves from one could silently overwrite the other.
     Colliding folder names are now disambiguated with a numeric suffix.
     ([Contributed by dkxmercury](https://github.com/mtkennerly/ludusavi/pull/631))
+  * Restoring from a zip backup with a missing entry would create or truncate the target file before checking whether the entry existed in the archive.
+  * Validating a zip differential backup that only recorded file deletions would falsely report it as invalid.
+  * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
+  * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) as downgraded.
   * Rclone sync did not work when the `RCLONE_PROGRESS` environment variable was set.
     ([Contributed by bm1016bm-svg](https://github.com/mtkennerly/ludusavi/pull/635))
-  * CLI: `--full-limit 0` would result in no backups being created or retained.
-    0 is now rejected before the command runs.
-    ([Contributed by rleeon](https://github.com/mtkennerly/ludusavi/pull/647))
-  * CLI: `wrap --gui` now detaches the console on Windows.
-    ([Contributed by MeowLuckly](https://github.com/mtkennerly/ludusavi/pull/673))
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
   * If a game had multiple confirmed install folders within the same root,
     only one of those folders was scanned.
     This mainly applied to episodic games.
+  * Heroic roots with Legendary games could record duplicate entries (one without an install folder) when an installed game also appeared in `legendary_library.json`.
+  * When searching for titles with multiple/fuzzy matches, an alias could overwrite a higher-scoring match for its primary game title.
+  * Duplicate save detection could disagree between individual items and the overall game status when 3 or more games shared a save and included both disabled and removed entries.
+  * GUI: The duplicates filter can now be cleared from the status row,
+    even when all matching games are hidden or their conflicts are resolved.
+    ([Contributed by Zhong-fan](https://github.com/mtkennerly/ludusavi/pull/655))
+  * GUI: Shift-clicking a browse button to open a path now works when the path contains glob-escaped characters,
+    and browsing for an ignored backup path now escapes special glob characters.
   * GUI: Creating a new backup for a game now invalidates its cached entry on the Restore screen.
   * GUI: Updating games during a restore scan used the Backup screen's sort order instead of the Restore screen's.
   * GUI: Active games were not shown in the progress popup while validating backups.
-  * Restoring from a zip backup with a missing entry would create or truncate the target file before checking whether the entry existed in the archive.
-  * Validating a zip differential backup that only recorded file deletions would falsely report it as invalid.
-  * Heroic roots with Legendary games could record duplicate entries (one without an install folder) when an installed game also appeared in `legendary_library.json`.
-  * When searching for titles with multiple/fuzzy matches, an alias could overwrite a higher-scoring match for its primary game title.
-  * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) as downgraded.
-  * Duplicate save detection could disagree between individual items and the overall game status when 3 or more games shared a save and included both disabled and removed entries.
-  * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
+  * GUI: The scan elapsed timer could display negative values when crossing UTC midnight.
   * GUI: On Windows, a console window no longer briefly flashes when the application starts.
   * GUI: The window now appears more quickly when the application starts.
-  * GUI: The scan elapsed timer could display negative values when crossing UTC midnight.
-  * CLI: `find --lutris-id` now includes the Lutris ID in the unrecognized games error when no match is found.
   * GUI: On Windows, RivaTuner Statistics Server (RTSS) no longer hooks into Ludusavi to show its overlay by default.
+  * CLI: `--full-limit 0` would result in no backups being created or retained.
+    0 is now rejected before the command runs.
+    ([Contributed by rleeon](https://github.com/mtkennerly/ludusavi/pull/647))
+  * CLI: `wrap --gui` now detaches the console on Windows.
+    ([Contributed by MeowLuckly](https://github.com/mtkennerly/ludusavi/pull/673))
+  * CLI: `find --lutris-id` now includes the Lutris ID in the unrecognized games error when no match is found.
 * Changed:
+  * The Mac download is now packaged as `Ludusavi.app` for more standard integration.
+    To use the CLI, run `Ludusavi.app/Contents/MacOS/Ludusavi` (or symlink it into your `PATH`).
+    ([Contributed by marcodallagatta](https://github.com/mtkennerly/ludusavi/pull/642))
   * GUI: Launching Ludusavi while it is already open (for the same config directory)
     now focuses the existing window instead of opening a second one,
     including the `ludusavi gui` command.
   * When several backed up files would be restored to the same path, such as because of redirects,
     Ludusavi now restores only one of them and skips the others.
-    This also applies when `scan.redirectWine` is off.
   * Loading the primary manifest is faster after the first load.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/661))
   * By default, the primary manifest is now downloaded from
