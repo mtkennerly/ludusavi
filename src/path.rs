@@ -508,6 +508,18 @@ impl StrictPath {
         }
     }
 
+    /// Decode literal glob escapes (such as `[[]` -> `[`) when the entire path
+    /// is an escaped literal, without expanding manually entered glob patterns.
+    pub fn unescaped_glob(&self) -> Self {
+        static ESCAPE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[(.)\]").unwrap());
+        let literal = ESCAPE.replace_all(&self.raw, "$1");
+        if globetter::Pattern::escape(&literal) == self.raw || globset::escape(&literal) == self.raw {
+            Self::relative(literal, self.basis.clone())
+        } else {
+            self.clone()
+        }
+    }
+
     fn canonical(&self) -> Canonical {
         let mut cached = self.canonical.lock().unwrap();
 
@@ -1815,6 +1827,30 @@ mod tests {
                 StrictPath::new(r"\\?\UNC\server\share\foo\[bar]").globbable(),
             );
             assert_eq!("foo/[[]bar[]]", StrictPath::new("foo/[bar]").globbable(),);
+        }
+
+        #[test]
+        fn unescaped_glob_only_decodes_literal_escapes() {
+            for path in [
+                r"C:\Games\[Demo]\save [1].ini",
+                "/saves/[slot]/a*?.ini",
+                "/saves/[[]",
+                "/saves/[slot]/{a}.ini",
+            ] {
+                let escaped_globetter = globetter::Pattern::escape(path);
+                assert_eq!(path, StrictPath::new(&escaped_globetter).unescaped_glob().raw());
+
+                let escaped_globset = globset::escape(path);
+                assert_eq!(path, StrictPath::new(&escaped_globset).unescaped_glob().raw());
+            }
+            for pattern in [
+                "saves/[ab].ini",
+                "saves/[1].ini",
+                "saves/[[]slot[]]/*.ini",
+                "saves/[{]a,b[}]/*.ini",
+            ] {
+                assert_eq!(pattern, StrictPath::new(pattern).unescaped_glob().raw());
+            }
         }
 
         #[test]

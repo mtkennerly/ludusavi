@@ -39,6 +39,8 @@
   * GUI: Number inputs can be edited directly as text, instead of just using the plus/minus buttons.
   * GUI: Next to a custom game save path, there is a button to quickly insert manifest placeholders.
     ([Contributed by a1156883061](https://github.com/mtkennerly/ludusavi/pull/641))
+  * GUI: Next to a custom game save path, you can now browse to select an individual file in addition to a folder.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/678))
   * You can now choose whether a secondary manifest will extend or override
     entries from earlier manifests with the same game name.
     Previously, it would always extend earlier manifest entries.
@@ -61,6 +63,8 @@
   * GUI: The duplicates filter can now be cleared from the status row,
     even when all matching games are hidden or their conflicts are resolved.
     ([Contributed by Zhong-fan](https://github.com/mtkennerly/ludusavi/pull/655))
+  * GUI: Shift-clicking a browse button to open a path now works when the path contains glob-escaped characters,
+    and browsing for an ignored backup path now escapes special glob characters.
   * Two distinct drives whose escaped folder names collided
     (such as the UNC shares `\\a_b\c` and `\\a\b_c`) would share one backup
     so saves from one could silently overwrite the other.

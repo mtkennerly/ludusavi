@@ -481,9 +481,9 @@ pub fn custom_games<'a>(
                                                         .class(style::PickList::Button)
                                                         .button_like(),
                                                     )
-                                                    .push(button::choose_custom_game_file(i, ii, modifiers))
-                                                    .push(button::choose_folder(
+                                                    .push(button::choose_folder_or_file(
                                                         BrowseSubject::CustomGameFile(i, ii),
+                                                        BrowseFileSubject::CustomGameFile(i, ii),
                                                         modifiers,
                                                     ))
                                                     .push(button::remove_nested(

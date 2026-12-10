@@ -141,18 +141,37 @@ pub fn choose_file<'a>(subject: BrowseFileSubject, modifiers: &keyboard::Modifie
     if modifiers.shift() {
         template(Icon::OpenInNew.text(), Some(Message::OpenFileSubject(subject)), None)
     } else {
-        template(Icon::FolderOpen.text(), Some(Message::BrowseFile(subject)), None)
+        template(Icon::File.text(), Some(Message::BrowseFile(subject)), None)
     }
 }
 
-pub fn choose_custom_game_file<'a>(game: usize, row: usize, modifiers: &keyboard::Modifiers) -> Element<'a> {
-    let subject = BrowseFileSubject::CustomGameFile(game, row);
-    let (label, action) = if modifiers.shift() {
-        (Icon::OpenInNew.text(), Message::OpenFileSubject(subject))
+pub fn choose_folder_or_file<'a>(
+    folder: BrowseSubject,
+    file: BrowseFileSubject,
+    modifiers: &keyboard::Modifiers,
+) -> Element<'a> {
+    if modifiers.shift() {
+        template(Icon::OpenInNew.text(), Some(Message::OpenDirSubject(folder)), None)
     } else {
-        (text(TRANSLATOR.file_label()), Message::BrowseFile(subject))
-    };
-    template(label.width(70), Some(action), None)
+        Row::new()
+            .width(70)
+            .spacing(1)
+            .push(
+                Button::new(Icon::FolderOpen.text().width(Length::Fill))
+                    .on_press(Message::BrowseDir(folder))
+                    .class(style::Button::PrimarySplitLeft)
+                    .padding(5)
+                    .width(Length::Fill),
+            )
+            .push(
+                Button::new(Icon::File.text().width(Length::Fill))
+                    .on_press(Message::BrowseFile(file))
+                    .class(style::Button::PrimarySplitRight)
+                    .padding(5)
+                    .width(Length::Fill),
+            )
+            .into()
+    }
 }
 
 pub fn filter<'a>(open: bool) -> Element<'a> {

@@ -1594,18 +1594,6 @@ impl App {
         Task::none()
     }
 
-    fn custom_game_path_to_open(path: &str) -> StrictPath {
-        // Shift-click needs the literal picker path. Never expand a manually entered glob.
-        static ESCAPE: std::sync::LazyLock<regex::Regex> =
-            std::sync::LazyLock::new(|| regex::Regex::new(r"\[(.)\]").unwrap());
-        let literal = ESCAPE.replace_all(path, "$1");
-        if globetter::Pattern::escape(&literal) == path {
-            StrictPath::new(literal)
-        } else {
-            StrictPath::new(path)
-        }
-    }
-
     fn make_custom_game(name: String, manifest: &LoadedManifest) -> CustomGame {
         if let Some(standard) = manifest.extended.0.get(&name) {
             CustomGame {
@@ -3050,13 +3038,15 @@ impl App {
                 let path = match subject {
                     BrowseSubject::BackupTarget => self.config.backup.path.clone(),
                     BrowseSubject::RestoreSource => self.config.restore.path.clone(),
-                    BrowseSubject::Root(i) => self.config.roots[i].path().clone(),
+                    BrowseSubject::Root(i) => self.config.roots[i].path().unescaped_glob(),
                     BrowseSubject::RedirectSource(i) => self.config.redirects[i].source.clone(),
                     BrowseSubject::RedirectTarget(i) => self.config.redirects[i].target.clone(),
                     BrowseSubject::CustomGameFile(i, j) => {
-                        Self::custom_game_path_to_open(&self.config.custom_games[i].files[j])
+                        StrictPath::new(self.config.custom_games[i].files[j].clone()).unescaped_glob()
                     }
-                    BrowseSubject::BackupFilterIgnoredPath(i) => self.config.backup.filter.ignored_paths[i].clone(),
+                    BrowseSubject::BackupFilterIgnoredPath(i) => {
+                        self.config.backup.filter.ignored_paths[i].unescaped_glob()
+                    }
                 };
 
                 match path.parent_if_file() {
@@ -4481,17 +4471,6 @@ mod tests {
     }
 
     #[test]
-    fn opening_custom_game_paths_only_decodes_literal_picker_escapes() {
-        for path in [r"C:\Games\[Demo]\save [1].ini", "/saves/[slot]/a*?.ini", "/saves/[[]"] {
-            let escaped = globetter::Pattern::escape(path);
-            assert_eq!(path, App::custom_game_path_to_open(&escaped).raw());
-        }
-        for pattern in ["saves/[ab].ini", "saves/[1].ini", "saves/[[]slot[]]/*.ini"] {
-            assert_eq!(pattern, App::custom_game_path_to_open(pattern).raw());
-        }
-    }
-
-    #[test]
     fn picking_a_custom_game_file_preserves_literal_names_and_undoes_to_the_typed_glob() {
         use crate::gui::undoable::Action;
 
@@ -4517,7 +4496,7 @@ mod tests {
         let _ = app.update(Message::browsed_file(subject, Some(path.into())));
         let selected = &app.config.custom_games[1].files[2];
         assert_eq!("saves/client [[]1[]].ini", selected);
-        assert_eq!(path, App::custom_game_path_to_open(selected).raw());
+        assert_eq!(path, StrictPath::new(selected).unescaped_glob().raw());
         assert_eq!(selected, &app.text_histories.custom_games[1].files[2].current());
         assert!(app.pending_save.contains_key(&SaveKind::Config));
 

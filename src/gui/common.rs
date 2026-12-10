@@ -307,9 +307,9 @@ impl Message {
                 BrowseSubject::CustomGameFile(i, j) => {
                     return Self::picked_custom_game_path(i, j, &crate::path::render_pathbuf(&path));
                 }
-                BrowseSubject::BackupFilterIgnoredPath(i) => {
-                    config::Event::BackupFilterIgnoredPath(EditAction::Change(i, crate::path::render_pathbuf(&path)))
-                }
+                BrowseSubject::BackupFilterIgnoredPath(i) => config::Event::BackupFilterIgnoredPath(
+                    EditAction::Change(i, globset::escape(&crate::path::render_pathbuf(&path))),
+                ),
             }
             .into(),
             None => Message::Ignore,
@@ -1339,10 +1339,12 @@ mod tests {
             Message::Ignore
         ));
 
-        let glob_path = PathBuf::from("/games/my [1]*?/saves");
+        let glob_path = PathBuf::from("/games/my [1]*?{a}/saves");
         let raw = crate::path::render_pathbuf(&glob_path);
-        let escaped = globetter::Pattern::escape(&raw);
-        assert_ne!(raw, escaped);
+        let escaped_globetter = globetter::Pattern::escape(&raw);
+        let escaped_globset = globset::escape(&raw);
+        assert_ne!(raw, escaped_globetter);
+        assert_ne!(escaped_globetter, escaped_globset);
 
         assert!(matches!(
             Message::browsed_dir(BrowseSubject::BackupTarget, Some(glob_path.clone())),
@@ -1354,11 +1356,11 @@ mod tests {
         ));
         assert!(matches!(
             Message::browsed_dir(BrowseSubject::Root(2), Some(glob_path.clone())),
-            Message::Config { event: config::Event::Root(EditAction::Change(2, p)) } if p == escaped
+            Message::Config { event: config::Event::Root(EditAction::Change(2, p)) } if p == escaped_globetter
         ));
         assert!(matches!(
             Message::browsed_dir(BrowseSubject::CustomGameFile(1, 3), Some(glob_path.clone())),
-            Message::Config { event: config::Event::CustomGameFile(1, EditAction::Change(3, p)) } if p == escaped
+            Message::Config { event: config::Event::CustomGameFile(1, EditAction::Change(3, p)) } if p == escaped_globetter
         ));
         assert!(matches!(
             Message::browsed_dir(BrowseSubject::RedirectSource(0), Some(glob_path.clone())),
@@ -1376,7 +1378,7 @@ mod tests {
             Message::browsed_dir(BrowseSubject::BackupFilterIgnoredPath(4), Some(glob_path.clone())),
             Message::Config {
                 event: config::Event::BackupFilterIgnoredPath(EditAction::Change(4, p))
-            } if p == raw
+            } if p == escaped_globset
         ));
 
         let file_path = PathBuf::from("/tools/rclone");
@@ -1386,6 +1388,7 @@ mod tests {
             BrowseFileSubject::RootLutrisDatabase(0),
             BrowseFileSubject::SecondaryManifest(1),
             BrowseFileSubject::CustomGameExecutable(2, 3),
+            BrowseFileSubject::CustomGameFile(2, 3),
         ] {
             assert!(matches!(
                 Message::browsed_file(subject.clone(), Some(file_path.clone())),
