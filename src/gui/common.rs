@@ -235,6 +235,10 @@ pub enum Message {
     ValidateBackups(ValidatePhase),
     CancelOperation,
     FindRoots,
+    FoundRoots {
+        roots: Option<Vec<Root>>,
+        startup: bool,
+    },
     ConfirmAddMissingRoots(Vec<Root>),
     SwitchScreen(Screen),
     ToggleGameListEntryExpanded {

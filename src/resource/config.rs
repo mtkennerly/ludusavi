@@ -1820,6 +1820,16 @@ impl Config {
         self.roots.extend(self.find_missing_roots());
     }
 
+    pub fn has_root(&self, candidate: &Root) -> bool {
+        self.roots.iter().any(|stored| match (stored, candidate) {
+            (Root::Lutris(stored), Root::Lutris(candidate)) => {
+                stored.path.equivalent(&candidate.path) && (stored.database.is_some() || candidate.database.is_none())
+            }
+            (_, Root::Lutris(_)) => false,
+            _ => stored.path().equivalent(candidate.path()),
+        })
+    }
+
     pub fn merge_root(&mut self, candidate: &Root) -> Option<usize> {
         for (i, root) in self.roots.iter_mut().enumerate() {
             match (root, candidate) {
@@ -3530,6 +3540,41 @@ customGames:
         assert_eq!("", config.display_name(""));
         assert_eq!("CycleA", config.display_name("CycleA"));
         assert_eq!("TriB", config.display_name("TriA"));
+    }
+
+    #[test]
+    fn has_root_matches_equivalent_paths_and_lutris_database() {
+        use crate::testing::absolute_path;
+
+        let steam = Root::new(absolute_path("/games/steam"), Store::Steam);
+        let steam_trailing = Root::new(absolute_path("/games/steam/"), Store::Steam);
+        let epic = Root::new(absolute_path("/games/epic"), Store::Epic);
+        let lutris_no_db = Root::Lutris(root::Lutris {
+            path: absolute_path("/games/lutris"),
+            database: None,
+        });
+        let lutris_with_db = Root::Lutris(root::Lutris {
+            path: absolute_path("/games/lutris"),
+            database: Some(absolute_path("/games/lutris/pga.db")),
+        });
+
+        let config = Config {
+            roots: vec![steam.clone(), lutris_no_db.clone()],
+            ..Default::default()
+        };
+
+        assert!(config.has_root(&steam));
+        assert!(config.has_root(&steam_trailing));
+        assert!(!config.has_root(&epic));
+        assert!(config.has_root(&lutris_no_db));
+        assert!(!config.has_root(&lutris_with_db));
+
+        let config_with_db = Config {
+            roots: vec![lutris_with_db.clone()],
+            ..Default::default()
+        };
+        assert!(config_with_db.has_root(&lutris_no_db));
+        assert!(config_with_db.has_root(&lutris_with_db));
     }
 
     #[test]

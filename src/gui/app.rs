@@ -247,6 +247,7 @@ pub struct App {
     progress: Progress,
     backups_to_restore: HashMap<String, BackupId>,
     updating_manifest: bool,
+    finding_roots: bool,
     pending_activations: Vec<single_instance::Activation>,
     notify_on_single_game_scanned: Option<(String, Screen)>,
     manifest_notification: Option<Notification>,
@@ -286,17 +287,27 @@ impl App {
     }
 
     fn show_modal(&mut self, modal: Modal) -> Task<Message> {
-        let replace = self
-            .modals
-            .last()
-            .map(|last| last.kind() == modal.kind() && !modal.stackable())
-            .unwrap_or(false);
+        let pos = if matches!(modal.variant(), modal::ModalVariant::Loading) {
+            self.modals.len()
+        } else {
+            self.modals
+                .iter()
+                .rposition(|m| !matches!(m.variant(), modal::ModalVariant::Loading))
+                .map_or(0, |i| i + 1)
+        };
+
+        let replace = pos > 0
+            && self
+                .modals
+                .get(pos - 1)
+                .is_some_and(|last| last.kind() == modal.kind() && !modal.stackable());
 
         if replace {
-            self.modals.pop();
+            self.modals[pos - 1] = modal;
+        } else {
+            self.modals.insert(pos, modal);
         }
 
-        self.modals.push(modal);
         self.reset_scroll_position(ScrollSubject::Modal);
         self.refresh_scroll_position()
     }
@@ -1847,6 +1858,22 @@ impl App {
         })
     }
 
+    fn find_missing_roots(config: Config, startup: bool) -> Task<Message> {
+        Task::perform(
+            async move { tokio::task::spawn_blocking(move || config.find_missing_roots()).await },
+            move |join| match join {
+                Ok(roots) => Message::FoundRoots {
+                    roots: Some(roots),
+                    startup,
+                },
+                Err(e) => {
+                    log::error!("Find missing roots task failed: {e}");
+                    Message::FoundRoots { roots: None, startup }
+                }
+            },
+        )
+    }
+
     fn update_manifest(
         config: config::ManifestConfig,
         cache: cache::Manifests,
@@ -1959,26 +1986,15 @@ impl App {
                 Config::default()
             }
         };
-        let mut cache = Cache::load().unwrap_or_default().migrate_config(&mut config);
+        let cache = Cache::load().unwrap_or_default().migrate_config(&mut config);
         TRANSLATOR.set_language(config.language);
 
         let manifest_exists = Manifest::path().exists();
         let should_load_manifest = manifest_exists || !config.manifest.enable;
+        let should_find_roots = errors.is_empty();
 
         if !errors.is_empty() {
             modals.push(Modal::Errors { errors });
-        } else {
-            let missing: Vec<_> = config
-                .find_missing_roots()
-                .iter()
-                .filter(|x| !cache.has_root(x))
-                .cloned()
-                .collect();
-            if !missing.is_empty() {
-                cache.add_roots(&missing);
-                cache.save();
-                modals.push(Modal::ConfirmAddMissingRoots(missing));
-            }
         }
 
         if should_load_manifest {
@@ -2019,6 +2035,10 @@ impl App {
 
         if should_load_manifest {
             commands.push(app.start_load_manifest());
+        }
+
+        if should_find_roots {
+            commands.push(Self::find_missing_roots(app.config.clone(), true));
         }
 
         if app.flags.update_manifest {
@@ -2908,9 +2928,32 @@ impl App {
             Message::CancelOperation => self.cancel_operation(),
             Message::ShowGameNotes { game, notes } => self.show_modal(Modal::GameNotes { game, notes }),
             Message::FindRoots => {
-                let missing = self.config.find_missing_roots();
+                if self.finding_roots {
+                    return Task::none();
+                }
+                self.finding_roots = true;
+                Self::find_missing_roots(self.config.clone(), false)
+            }
+            Message::FoundRoots { roots, startup } => {
+                if !startup {
+                    self.finding_roots = false;
+                }
+                let Some(roots) = roots else {
+                    return Task::none();
+                };
+
+                let missing: Vec<_> = roots
+                    .into_iter()
+                    .filter(|x| !startup || !self.cache.has_root(x))
+                    .filter(|x| !self.config.has_root(x))
+                    .collect();
+
                 if missing.is_empty() {
-                    self.show_modal(Modal::NoMissingRoots)
+                    if startup {
+                        Task::none()
+                    } else {
+                        self.show_modal(Modal::NoMissingRoots)
+                    }
                 } else {
                     self.cache.add_roots(&missing);
                     self.save_cache();
@@ -5817,5 +5860,71 @@ mod tests {
                 variant: Error::ManifestInvalid { .. }
             }]
         ));
+    }
+
+    #[test]
+    fn found_roots_handles_startup_filtering_manual_results_and_loading_modal_ordering() {
+        use crate::{resource::manifest::Store, testing::absolute_path};
+
+        let configured = Root::new(absolute_path("/games/configured"), Store::Steam);
+        let cached = Root::new(absolute_path("/games/cached"), Store::Epic);
+        let discovered = Root::new(absolute_path("/games/new"), Store::Gog);
+
+        let mut app = App {
+            modals: vec![Modal::Loading],
+            ..Default::default()
+        };
+        app.config.roots.push(configured.clone());
+        app.cache.add_roots(&vec![cached.clone()]);
+
+        // Startup with only already-configured/cached roots shows no modal.
+        let _ = app.update(Message::FoundRoots {
+            roots: Some(vec![configured.clone(), cached.clone()]),
+            startup: true,
+        });
+        assert_eq!(app.modals, vec![Modal::Loading]);
+        assert!(!app.pending_save.contains_key(&SaveKind::Cache));
+
+        // Startup with a new root inserts ConfirmAddMissingRoots beneath Modal::Loading.
+        let _ = app.update(Message::FoundRoots {
+            roots: Some(vec![configured.clone(), cached.clone(), discovered.clone()]),
+            startup: true,
+        });
+        assert_eq!(
+            app.modals,
+            vec![Modal::ConfirmAddMissingRoots(vec![discovered.clone()]), Modal::Loading],
+        );
+        assert!(app.cache.has_root(&discovered));
+        assert!(app.pending_save.contains_key(&SaveKind::Cache));
+
+        // Manual search sets `finding_roots` and clears it cleanly on aborted task without showing NoMissingRoots.
+        app.modals.clear();
+        let _ = app.update(Message::FindRoots);
+        assert!(app.finding_roots);
+        let _ = app.update(Message::FoundRoots {
+            roots: None,
+            startup: false,
+        });
+        assert!(!app.finding_roots);
+        assert!(app.modals.is_empty());
+
+        // Manual search with no missing roots shows NoMissingRoots.
+        app.finding_roots = true;
+        let _ = app.update(Message::FoundRoots {
+            roots: Some(vec![configured]),
+            startup: false,
+        });
+        assert!(!app.finding_roots);
+        assert_eq!(app.modals, vec![Modal::NoMissingRoots]);
+
+        // Manual search still prompts for roots already recorded in cache (unlike startup).
+        app.modals.clear();
+        app.finding_roots = true;
+        let _ = app.update(Message::FoundRoots {
+            roots: Some(vec![cached.clone()]),
+            startup: false,
+        });
+        assert!(!app.finding_roots);
+        assert_eq!(app.modals, vec![Modal::ConfirmAddMissingRoots(vec![cached])]);
     }
 }
