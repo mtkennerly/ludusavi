@@ -291,6 +291,11 @@ pub struct FullBackup {
 }
 
 impl FullBackup {
+    // A locked differential may still inherit files from this full backup.
+    fn is_protected(&self) -> bool {
+        self.locked || self.children.iter().any(|diff| diff.locked)
+    }
+
     pub fn label(&self) -> String {
         chrono::DateTime::<chrono::Local>::from(self.when)
             .format("%Y-%m-%dT%H:%M:%S")
@@ -1116,7 +1121,7 @@ impl GameLayout {
         if *kind == BackupKind::Full
             && retention.full == 1
             && format.chosen == BackupFormat::Simple
-            && self.mapping.backups.iter().all(|x| !x.locked)
+            && self.mapping.backups.iter().all(|full| !full.is_protected())
         {
             SOLO.to_string()
         } else {
@@ -1630,17 +1635,11 @@ impl GameLayout {
         // then we may have two of them before pruning the older one.
         let mut excess = vec![];
 
-        let unlocked_fulls = self
-            .mapping
-            .backups
-            .iter()
-            .filter(|full| !full.locked && full.children.iter().all(|diff| !diff.locked))
-            .count();
+        let unlocked_fulls = self.mapping.backups.iter().filter(|full| !full.is_protected()).count();
         let mut excess_fulls = unlocked_fulls.saturating_sub(retention.full as usize);
 
         for (i, full) in self.mapping.backups.iter_mut().enumerate() {
-            let locked = full.locked || full.children.iter().any(|diff| diff.locked);
-            if !locked && excess_fulls > 0 {
+            if excess_fulls > 0 && !full.is_protected() {
                 excess.push((i, None));
                 excess_fulls -= 1;
             }
@@ -3026,6 +3025,32 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(BackupKind::Differential, layout.plan_backup_kind(Retention::new(1, 2)));
+        }
+
+        #[test]
+        fn can_generate_backup_name_when_single_full_has_locked_differential() {
+            let mut layout = GameLayout::default();
+            layout.mapping.backups.push_back(FullBackup {
+                name: s("backup-20000101T000000Z"),
+                children: VecDeque::from([DifferentialBackup {
+                    locked: true,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+
+            let name = |layout: &GameLayout| {
+                layout.generate_backup_name(
+                    &BackupKind::Full,
+                    &now(),
+                    &BackupFormats::default(),
+                    Retention::new(1, 0),
+                )
+            };
+            assert_eq!(format!("backup-{}", now_str()), name(&layout));
+
+            layout.mapping.backups[0].children[0].locked = false;
+            assert_eq!(SOLO, name(&layout));
         }
 
         #[test]
@@ -6048,6 +6073,96 @@ children: []
         }
 
         #[test]
+        fn same_second_full_preserves_both_locked_differentials() {
+            let earlier = timestamp("2024-06-15T12:00:00Z");
+            let now = timestamp("2024-06-15T13:00:00Z");
+            for chosen in [BackupFormat::Simple, BackupFormat::Zip] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = StrictPath::from(tmp.path());
+                let saves = root.joined("saves");
+                let a = saves.joined("a");
+                let b = saves.joined("b");
+                let formats = BackupFormats {
+                    chosen,
+                    ..Default::default()
+                };
+                let load = || BackupLayout::new(root.joined("backups")).game_layout("game");
+                let back_up = |when: &_, retention, change_a, change_b| {
+                    let scan = ScanInfo {
+                        game_name: s("game"),
+                        found_files: hash_map! {
+                            a.clone(): scanned_file(&a, change_a),
+                            b.clone(): scanned_file(&b, change_b),
+                        },
+                        ..Default::default()
+                    };
+                    assert!(
+                        load()
+                            .back_up(&scan, when, &formats, retention, false)
+                            .unwrap()
+                            .successful()
+                    );
+                };
+                let lock_differential = |when: &_, retention, bytes: &[u8]| {
+                    write_file(&a, bytes);
+                    back_up(when, retention, ScanChange::Different, ScanChange::Same);
+                    let mut layout = load();
+                    let parent = layout.mapping.backups.back().unwrap();
+                    let id = BackupId::Named(parent.children[0].name.clone());
+                    layout.set_backup_locked(&id, true);
+                    layout.save();
+                    id
+                };
+
+                // Each differential stores a and inherits b from a different full.
+                let one = Retention::new(1, 1);
+                write_file(&a, b"a1");
+                write_file(&b, b"b1");
+                back_up(&earlier, one, ScanChange::New, ScanChange::New);
+                let first = lock_differential(&earlier, one, b"a2");
+
+                let two = Retention::new(2, 1);
+                write_file(&a, b"a3");
+                write_file(&b, b"b3");
+                back_up(
+                    &now,
+                    two.with_force_new_full(true),
+                    ScanChange::Different,
+                    ScanChange::Different,
+                );
+                let second = lock_differential(&now, two, b"a4");
+
+                // Reusing either the in-place directory or the second full's timestamp would corrupt b.
+                write_file(&a, b"a5");
+                write_file(&b, b"b5");
+                back_up(&now, Retention::new(1, 0), ScanChange::Different, ScanChange::Different);
+
+                let mut layout = load();
+                assert_eq!(3, layout.mapping.backups.len());
+                for (id, expected_a, expected_b) in [
+                    (first, b"a2", b"b1"),
+                    (second, b"a4", b"b3"),
+                    (BackupId::Latest, b"a5", b"b5"),
+                ] {
+                    assert!(layout.validate(id.clone()), "{chosen:?} {id:?}");
+                    saves.remove().unwrap();
+                    let scan = layout.scan_for_restoration(
+                        "game",
+                        &id,
+                        &[],
+                        false,
+                        &Default::default(),
+                        &Default::default(),
+                        None,
+                    );
+                    assert!(layout.restore(&scan, &Default::default()).successful());
+                    assert_eq!(expected_a.as_slice(), read_bytes(&a), "{chosen:?} {id:?}");
+                    assert_eq!(expected_b.as_slice(), read_bytes(&b), "{chosen:?} {id:?}");
+                }
+            }
+        }
+
+        #[test]
         fn can_back_up_and_restore_files_in_simple_and_zip_formats() {
             let fixed_mtime: std::time::SystemTime = timestamp("2024-06-15T12:34:56Z").into();
 
@@ -6731,6 +6846,140 @@ children: []
                 failed.failed_files.get(&keep_file),
                 Some(BackupError::App(Error::CannotPrepareBackupTarget { path })) if path == &blocker
             ));
+        }
+
+        #[test]
+        fn new_full_backup_keeps_parent_of_locked_differential() {
+            let steady = Retention::new(1, 1);
+            let now = timestamp("2024-06-15T12:00:00Z");
+            for chosen in [BackupFormat::Simple, BackupFormat::Zip] {
+                // Lowering the differential limit and repairing a backup both start a new full.
+                for trigger in [Retention::new(1, 0), steady.with_force_new_full(true)] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let root = StrictPath::from(tmp.path());
+                    let save_dir = root.joined("saves");
+                    let a = save_dir.joined("a.txt");
+                    let b = save_dir.joined("b.txt");
+                    let c = save_dir.joined("c.txt");
+                    let formats = BackupFormats {
+                        chosen,
+                        ..Default::default()
+                    };
+                    let context = format!("{chosen:?} {trigger:?}");
+                    let load = || BackupLayout::new(root.joined("backups")).game_layout("game");
+                    let back_up = |retention, changes: &[(&StrictPath, ScanChange)]| {
+                        let scan = ScanInfo {
+                            game_name: s("game"),
+                            found_files: changes
+                                .iter()
+                                .map(|(path, change)| {
+                                    let file = if *change == ScanChange::Removed {
+                                        ScannedFile::with_change(2, "old", ScanChange::Removed)
+                                    } else {
+                                        scanned_file(path, *change)
+                                    };
+                                    ((*path).clone(), file)
+                                })
+                                .collect(),
+                            ..Default::default()
+                        };
+                        let info = load().back_up(&scan, &now, &formats, retention, false);
+                        assert!(info.unwrap().successful(), "{context}");
+                    };
+                    let restore = |id: &BackupId| {
+                        save_dir.remove().unwrap();
+                        let mut layout = load();
+                        assert!(layout.validate(id.clone()), "{context} {id:?}");
+                        let scan = layout.scan_for_restoration(
+                            "game",
+                            id,
+                            &[],
+                            false,
+                            &Default::default(),
+                            &Default::default(),
+                            None,
+                        );
+                        assert!(
+                            layout.restore(&scan, &Default::default()).successful(),
+                            "{context} {id:?}"
+                        );
+                        [&a, &b, &c].map(|file| file.is_file().then(|| read_bytes(file)))
+                    };
+
+                    // The differential stores a2 and inherits b1 and c1 from its parent.
+                    write_file(&a, b"a1");
+                    write_file(&b, b"b1");
+                    write_file(&c, b"c1");
+                    back_up(
+                        steady,
+                        &[(&a, ScanChange::New), (&b, ScanChange::New), (&c, ScanChange::New)],
+                    );
+                    write_file(&a, b"a2");
+                    back_up(
+                        steady,
+                        &[
+                            (&a, ScanChange::Different),
+                            (&b, ScanChange::Same),
+                            (&c, ScanChange::Same),
+                        ],
+                    );
+                    let mut layout = load();
+                    let parent = layout.mapping.backups[0].name.clone();
+                    let child = layout.mapping.backups[0].children[0].name.clone();
+                    let locked = BackupId::Named(child.clone());
+                    layout.set_backup_locked(&locked, true);
+                    layout.save();
+
+                    // A new full changes b and removes c. Both must still restore from the old full.
+                    write_file(&a, b"a3");
+                    write_file(&b, b"b3");
+                    c.remove().unwrap();
+                    let changes = [
+                        (&a, ScanChange::Different),
+                        (&b, ScanChange::Different),
+                        (&c, ScanChange::Removed),
+                    ];
+                    back_up(trigger, &changes);
+                    let historical = [Some(b"a2".to_vec()), Some(b"b1".to_vec()), Some(b"c1".to_vec())];
+                    assert_eq!(historical, restore(&locked), "{context}");
+                    assert_eq!(
+                        [Some(b"a3".to_vec()), Some(b"b3".to_vec()), None],
+                        restore(&BackupId::Latest),
+                        "{context}"
+                    );
+
+                    // Only the unlocked full should be pruned at the next rollover.
+                    let evicted = load().mapping.backups[1].name.clone();
+                    write_file(&a, b"a4");
+                    write_file(&b, b"b4");
+                    back_up(trigger, &changes[..2]);
+                    let mut layout = load();
+                    assert_eq!(2, layout.mapping.backups.len(), "{context}");
+                    assert_eq!(parent, layout.mapping.backups[0].name, "{context}");
+                    assert!(!layout.path.joined(&evicted).exists(), "{context}");
+                    assert_eq!(historical, restore(&locked), "{context}");
+
+                    // Unlocking allows the old chain to be pruned and in-place backups to resume.
+                    layout.set_backup_locked(&locked, false);
+                    layout.save();
+                    write_file(&a, b"a5");
+                    write_file(&b, b"b5");
+                    c.remove().unwrap();
+                    back_up(trigger, &changes);
+                    let layout = load();
+                    assert_eq!(1, layout.mapping.backups.len(), "{context}");
+                    assert!(!layout.mapping.has_backup(&child), "{context}");
+                    assert!(!layout.path.joined(&child).exists(), "{context}");
+                    if chosen == BackupFormat::Simple {
+                        assert_eq!(SOLO, layout.mapping.backups[0].name, "{context}");
+                    }
+                    assert_eq!(
+                        [Some(b"a5".to_vec()), Some(b"b5".to_vec()), None],
+                        restore(&BackupId::Latest),
+                        "{context}"
+                    );
+                }
+            }
         }
     }
 
