@@ -192,7 +192,7 @@ impl Backup {
     pub fn only_inherits_and_overrides(&self) -> bool {
         match self {
             Self::Full(_) => false,
-            Self::Differential(backup) => backup.files.values().all(|x| x.is_none()) && backup.registry.is_none(),
+            Self::Differential(backup) => backup.only_inherits_and_overrides(),
         }
     }
 
@@ -346,6 +346,10 @@ impl DifferentialBackup {
 
     pub fn omits_registry(&self) -> bool {
         self.registry.as_ref().map(|x| x.hash.is_none()).unwrap_or_default()
+    }
+
+    pub fn only_inherits_and_overrides(&self) -> bool {
+        self.files.values().all(|x| x.is_none()) && self.registry.is_none()
     }
 
     pub fn label(&self) -> String {
@@ -2134,6 +2138,7 @@ impl GameLayout {
             target
         );
 
+        let mut source_file = archive.by_name(scan_key.raw())?;
         if let Err(e) = target.create_parent_dir() {
             log::error!(
                 "[{}] unable to create parent directories: {:?} | {e}",
@@ -2162,7 +2167,6 @@ impl GameLayout {
                 return Err(Box::new(e));
             }
         };
-        let mut source_file = archive.by_name(scan_key.raw())?;
         if let Err(e) = std::io::copy(&mut source_file, &mut target_handle) {
             log::warn!(
                 "[{}] failed to copy to target: {:?} -> {:?} | {e}",
@@ -2398,7 +2402,9 @@ impl GameLayout {
                 }
             }
 
-            if let Some(backup) = diff {
+            if let Some(backup) = diff
+                && !backup.only_inherits_and_overrides()
+            {
                 match backup.format() {
                     BackupFormat::Simple => {
                         for (file, data) in &backup.files {
@@ -6243,10 +6249,7 @@ children: []
                 let mut reloaded = BackupLayout::new(backup_root).game_layout("game");
                 assert!(reloaded.validate(BackupId::Named(diff1_name.clone())));
                 assert!(reloaded.validate(BackupId::Named(diff2_name.clone())));
-                // Note: for zip diff3 where no archive is written on disk, simple has no files to check.
-                if chosen == BackupFormat::Simple {
-                    assert!(reloaded.validate(BackupId::Named(diff3_name.clone())));
-                }
+                assert!(reloaded.validate(BackupId::Named(diff3_name.clone())));
 
                 // Restore Diff 1 (spans full + diff1 containers): a=v2, b=b1, c=c1.
                 save_dir.remove().unwrap();
@@ -6326,6 +6329,8 @@ children: []
             let t_corrupt_2 = target_dir.joined("c2.txt");
             let t_present = target_dir.joined("present.txt");
             let t_absent_member = target_dir.joined("absent.txt");
+            let t_existing_absent_member = target_dir.joined("existing-absent.txt");
+            write_file(&t_existing_absent_member, b"keep-existing-save");
 
             let make_zip_entry = |container: &StrictPath, original: &StrictPath| ScannedFile {
                 size: 10,
@@ -6345,6 +6350,10 @@ children: []
                     StrictPath::new(s("drive-X/c2.txt")): make_zip_entry(&corrupt_zip, &t_corrupt_2),
                     StrictPath::new(s("drive-X/present.txt")): make_zip_entry(&partial_zip, &t_present),
                     StrictPath::new(s("drive-X/absent.txt")): make_zip_entry(&partial_zip, &t_absent_member),
+                    StrictPath::new(s("drive-X/existing-absent.txt")): ScannedFile {
+                        change: ScanChange::Different,
+                        ..make_zip_entry(&partial_zip, &t_existing_absent_member)
+                    },
                 },
                 ..Default::default()
             };
@@ -6360,6 +6369,7 @@ children: []
                     StrictPath::new(s("drive-X/c1.txt")),
                     StrictPath::new(s("drive-X/c2.txt")),
                     StrictPath::new(s("drive-X/absent.txt")),
+                    StrictPath::new(s("drive-X/existing-absent.txt")),
                 },
                 info.failed_files.keys().cloned().collect(),
             );
@@ -6368,6 +6378,8 @@ children: []
             assert!(!t_missing_2.exists());
             assert!(!t_corrupt_1.exists());
             assert!(!t_corrupt_2.exists());
+            assert!(!t_absent_member.exists());
+            assert_eq!(b"keep-existing-save", read_bytes(&t_existing_absent_member).as_slice());
         }
 
         #[test]

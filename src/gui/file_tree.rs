@@ -366,7 +366,7 @@ impl FileTreeNode {
             let raw_key_path = inserted_keys.iter().map(|x| x.raw()).join("/");
             for (value_name, value) in registry_values {
                 let mut full_keys = full_keys.clone();
-                full_keys.push(TreeNodeKey::RegistryKey(value_name.clone()));
+                full_keys.push(TreeNodeKey::RegistryValue(value_name.clone()));
                 let node = node
                     .nodes
                     .entry(TreeNodeKey::RegistryValue(value_name.clone()))
@@ -875,6 +875,15 @@ mod tests {
         assert_eq!(my_game.change, ScanChange::Different);
 
         let v1 = &my_game.nodes[&TreeNodeKey::RegistryValue("v1".to_string())];
+        assert_eq!(
+            v1.keys,
+            vec![
+                TreeNodeKey::RegistryKey("HKEY_CURRENT_USER".to_string()),
+                TreeNodeKey::RegistryKey("Software".to_string()),
+                TreeNodeKey::RegistryKey("MyGame".to_string()),
+                TreeNodeKey::RegistryValue("v1".to_string()),
+            ]
+        );
         assert_eq!(
             v1.path,
             FileTreeNodePath::RegistryValue(reg_key.clone(), "v1".to_string())

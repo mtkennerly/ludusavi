@@ -1119,7 +1119,7 @@ impl App {
                         self.restore_screen.log.update_game(
                             scan_info,
                             backup_info,
-                            &self.config.backup.sort,
+                            &self.config.restore.sort,
                             &self.restore_screen.duplicate_detector,
                             &duplicates,
                             Some(*game_layout),
@@ -5284,5 +5284,58 @@ mod tests {
         assert!(!app.operation_should_cancel.load(Ordering::Relaxed));
         assert!(app.notify_on_single_game_scanned.is_none());
         assert!(app.watch.active_backup.is_none());
+    }
+
+    #[test]
+    fn handle_restore_game_scanned_uses_restore_sort_order() {
+        use crate::resource::config::{Sort, SortKey};
+
+        let mut app = App {
+            operation: Operation::new_restore(Finality::Preview, None),
+            ..Default::default()
+        };
+        app.config.backup.sort = Sort {
+            key: SortKey::Name,
+            reversed: false,
+        };
+        app.config.restore.sort = Sort {
+            key: SortKey::Name,
+            reversed: true,
+        };
+
+        let make_scan = |name: &str| ScanInfo {
+            game_name: name.to_string(),
+            found_files: HashMap::from([(
+                StrictPath::from(format!("/{name}.sav").as_str()),
+                ScannedFile {
+                    size: 1,
+                    hash: "h".to_string(),
+                    original_path: Some(StrictPath::from(format!("/{name}.sav").as_str())),
+                    change: ScanChange::New,
+                    ..Default::default()
+                },
+            )]),
+            backup: Some(crate::scan::layout::Backup::Full(Default::default())),
+            has_backups: true,
+            ..Default::default()
+        };
+
+        for name in ["Alpha", "Zeta"] {
+            app.operation_steps_active += 1;
+            let _ = app.update(Message::Restore(RestorePhase::GameScanned {
+                scan_info: Some(make_scan(name)),
+                backup_info: None,
+                game_layout: Box::default(),
+            }));
+        }
+
+        let names: Vec<_> = app
+            .restore_screen
+            .log
+            .entries
+            .iter()
+            .map(|e| e.scan_info.game_name.as_str())
+            .collect();
+        assert_eq!(vec!["Zeta", "Alpha"], names);
     }
 }

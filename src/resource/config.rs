@@ -1627,17 +1627,26 @@ impl Config {
         Ok(())
     }
 
-    pub fn find_missing_roots(&self) -> Vec<Root> {
+    fn program_files_dirs(pf32_env: Option<&str>, pf_env: Option<&str>, pf64_env: Option<&str>) -> (String, String) {
         let mut pf32 = "C:/Program Files (x86)".to_string();
         let mut pf64 = "C:/Program Files".to_string();
-        if let Ok(x) = std::env::var("ProgramFiles(x86)") {
-            pf32 = x.trim_end_matches("[\\/]").to_string();
-        } else if let Ok(x) = std::env::var("PROGRAMFILES") {
-            pf32 = x.trim_end_matches("[\\/]").to_string();
+        if let Some(x) = pf32_env {
+            pf32 = x.trim_end_matches(['\\', '/']).to_string();
+        } else if let Some(x) = pf_env {
+            pf32 = x.trim_end_matches(['\\', '/']).to_string();
         }
-        if let Ok(x) = std::env::var("ProgramW6432") {
-            pf64 = x.trim_end_matches("[\\/]").to_string();
+        if let Some(x) = pf64_env {
+            pf64 = x.trim_end_matches(['\\', '/']).to_string();
         }
+        (pf32, pf64)
+    }
+
+    pub fn find_missing_roots(&self) -> Vec<Root> {
+        let (pf32, pf64) = Self::program_files_dirs(
+            std::env::var("ProgramFiles(x86)").ok().as_deref(),
+            std::env::var("PROGRAMFILES").ok().as_deref(),
+            std::env::var("ProgramW6432").ok().as_deref(),
+        );
 
         let mut candidates = vec![
             // Steam:
@@ -4039,5 +4048,25 @@ customGames:
         for event in &non_invalidating {
             assert!(!event.invalidates_watch(), "unexpected invalidation for {event:?}");
         }
+    }
+
+    #[test]
+    fn program_files_dirs_trims_trailing_slashes_and_backslashes() {
+        assert_eq!(
+            (s("C:/Program Files (x86)"), s("C:/Program Files")),
+            Config::program_files_dirs(None, None, None),
+        );
+        assert_eq!(
+            (s(r"D:\Program Files (x86)"), s("D:/Program Files")),
+            Config::program_files_dirs(
+                Some(r"D:\Program Files (x86)\\"),
+                Some("ignored/"),
+                Some("D:/Program Files///"),
+            ),
+        );
+        assert_eq!(
+            (s("E:/PF"), s("C:/Program Files")),
+            Config::program_files_dirs(None, Some(r"E:/PF\/"), None),
+        );
     }
 }

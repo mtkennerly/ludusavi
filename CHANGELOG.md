@@ -84,6 +84,12 @@
     only one of those folders was scanned.
     This mainly applied to episodic games.
   * GUI: Creating a new backup for a game now invalidates its cached entry on the Restore screen.
+  * GUI: Updating games during a restore scan used the Backup screen's sort order instead of the Restore screen's.
+  * GUI: Active games were not shown in the progress popup while validating backups.
+  * Restoring from a zip backup with a missing entry would create or truncate the target file before checking whether the entry existed in the archive.
+  * Validating a zip differential backup that only recorded file deletions would falsely report it as invalid.
+  * Heroic roots with Legendary games could record duplicate entries (one without an install folder) when an installed game also appeared in `legendary_library.json`.
+  * When searching for titles with multiple/fuzzy matches, an alias could overwrite a higher-scoring match for its primary game title.
 * Changed:
   * GUI: Launching Ludusavi while it is already open (for the same config directory)
     now focuses the existing window instead of opening a second one,

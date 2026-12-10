@@ -713,7 +713,7 @@ impl Operation {
             Operation::Idle => None,
             Operation::Backup { active_games, .. } => Some(active_games),
             Operation::Restore { active_games, .. } => Some(active_games),
-            Operation::ValidateBackups { .. } => None,
+            Operation::ValidateBackups { active_games, .. } => Some(active_games),
             Operation::Cloud { .. } => None,
         }
     }
@@ -1234,6 +1234,7 @@ mod tests {
         for mut op in [
             Operation::new_backup(Finality::Preview, None),
             Operation::new_restore(Finality::Preview, None),
+            Operation::new_validate_backups(),
         ] {
             assert_eq!(op.active_games().map(|x| x.len()), Some(0));
             op.add_active_game("g1".to_string());

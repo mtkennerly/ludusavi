@@ -320,16 +320,26 @@ impl TitleFinder {
             }
         }
 
-        // Resolve aliases to primary name.
-        output = output
-            .into_iter()
-            .map(|(name, info)| match self.aliases.get(&name) {
-                Some(aliased) => (aliased.to_string(), info),
-                None => (name, info),
-            })
-            .collect();
+        // Resolve aliases to primary name, keeping the highest score when both an alias
+        // and its target (or multiple aliases for the same target) match.
+        let mut resolved: BTreeMap<String, TitleMatch> = BTreeMap::new();
+        for (name, info) in output {
+            let target = self
+                .aliases
+                .get(&name)
+                .map(|aliased| aliased.to_string())
+                .unwrap_or(name);
+            resolved
+                .entry(target)
+                .and_modify(|entry| {
+                    if entry.score.is_none() || entry.score.is_some_and(|old| info.score.is_some_and(|new| new > old)) {
+                        entry.score = info.score;
+                    }
+                })
+                .or_insert(info);
+        }
 
-        output
+        resolved
     }
 }
 
@@ -1060,6 +1070,40 @@ mod tests {
                 (alpha, none),
             ],
             ranked
+        );
+    }
+
+    #[test]
+    fn alias_resolution_keeps_highest_score_between_primary_and_alias() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            Star:
+              files:
+                <base>/a: {}
+            Star Alias:
+              alias: Star
+            Starbound:
+              files:
+                <base>/b: {}
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Config::default(), &manifest, Default::default());
+
+        let matches = finder.find(TitleQuery {
+            multiple: true,
+            fuzzy: true,
+            names: vec!["Star".to_string()],
+            ..Default::default()
+        });
+
+        // "Star" exact/perfect match (1.0) must not be overwritten by the lower-scoring "Star Alias".
+        assert_eq!(Some(&TitleMatch::perfect()), matches.get("Star"));
+        let mut ranked: Vec<_> = matches.into_iter().collect();
+        ranked.sort_by(compare_ranked_titles);
+        assert_eq!(
+            vec!["Star".to_string(), "Starbound".to_string()],
+            ranked.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
         );
     }
 }

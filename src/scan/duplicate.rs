@@ -275,6 +275,9 @@ impl DuplicateDetector {
         self.files.clear();
         self.registry.clear();
         self.registry_values.clear();
+        self.game_files.clear();
+        self.game_registry.clear();
+        self.game_registry_values.clear();
         self.game_duplicated_items.clear();
     }
 
@@ -975,5 +978,34 @@ mod tests {
         assert!(!detector.overall().resolved());
         assert_eq!(hash_set![s("g4")], detector.duplicate_games("g3"));
         assert_eq!(hash_set![s("g3")], detector.duplicate_games("g4"));
+    }
+
+    #[test]
+    fn clear_resets_per_game_tracking_maps() {
+        let mut detector = DuplicateDetector::default();
+        let reg = RegistryItem::from("HKEY_CURRENT_USER/Software/Game");
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g1"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_new() },
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("v1"),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.clear();
+
+        assert!(detector.files.is_empty());
+        assert!(detector.registry.is_empty());
+        assert!(detector.registry_values.is_empty());
+        assert!(detector.game_files.is_empty());
+        assert!(detector.game_registry.is_empty());
+        assert!(detector.game_registry_values.is_empty());
+        assert!(detector.game_duplicated_items.is_empty());
+        assert_eq!(Duplication::Unique, detector.overall());
     }
 }
