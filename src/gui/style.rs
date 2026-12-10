@@ -1,5 +1,6 @@
 use iced::{
     Background, Border, Color, Shadow, Vector,
+    border::Radius,
     widget::{button, checkbox, container, pick_list, scrollable, text_editor, text_input},
 };
 
@@ -163,6 +164,8 @@ impl iced::widget::overlay::menu::Catalog for Theme {
 pub enum Button {
     #[default]
     Primary,
+    PrimarySplitLeft,
+    PrimarySplitRight,
     Negative,
     GameActionPrimary,
     GameListEntryTitle,
@@ -184,7 +187,9 @@ impl button::Catalog for Theme {
     fn style(&self, class: &Self::Class<'_>, status: button::Status) -> button::Style {
         let active = button::Style {
             background: match class {
-                Button::Primary | Button::GameActionPrimary => Some(self.positive.into()),
+                Button::Primary | Button::PrimarySplitLeft | Button::PrimarySplitRight | Button::GameActionPrimary => {
+                    Some(self.positive.into())
+                }
                 Button::GameListEntryTitle => Some(self.success.into()),
                 Button::GameListEntryTitleFailed => Some(self.failure.into()),
                 Button::GameListEntryTitleDisabled => Some(self.skipped.into()),
@@ -205,6 +210,18 @@ impl button::Catalog for Theme {
                     _ => 0.0,
                 },
                 radius: match class {
+                    Button::PrimarySplitLeft => Radius {
+                        top_left: 4.0,
+                        top_right: 0.0,
+                        bottom_right: 0.0,
+                        bottom_left: 4.0,
+                    },
+                    Button::PrimarySplitRight => Radius {
+                        top_left: 0.0,
+                        top_right: 4.0,
+                        bottom_right: 4.0,
+                        bottom_left: 0.0,
+                    },
                     Button::GameActionPrimary
                     | Button::GameListEntryTitle
                     | Button::GameListEntryTitleFailed

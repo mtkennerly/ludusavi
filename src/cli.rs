@@ -1,6 +1,6 @@
 mod api;
 pub mod parse;
-mod ui;
+pub(crate) mod ui;
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -155,6 +155,14 @@ pub fn evaluate_games(
     requested: Vec<String>,
     title_finder: &TitleFinder,
 ) -> Result<Vec<String>, Vec<String>> {
+    evaluate_games_with(default, requested, |name, _| title_finder.find_one_by_name(name))
+}
+
+fn evaluate_games_with(
+    default: BTreeSet<String>,
+    requested: Vec<String>,
+    mut resolve: impl FnMut(&str, &BTreeSet<String>) -> Option<String>,
+) -> Result<Vec<String>, Vec<String>> {
     if requested.is_empty() {
         return Ok(default.into_iter().collect());
     }
@@ -163,7 +171,7 @@ pub fn evaluate_games(
     let mut invalid = BTreeSet::new();
 
     for game in requested {
-        match title_finder.find_one_by_name(&game) {
+        match resolve(&game, &default) {
             Some(found) => {
                 valid.insert(found);
             }
@@ -217,8 +225,8 @@ fn watch_backup_notification(
     DesktopNotification::new(title, games.join(", "))
 }
 
-pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool) -> Result<(), Error> {
-    run_inner(sub, no_manifest_update, try_manifest_update, None)
+pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool, config: Config) -> Result<(), Error> {
+    run_inner(sub, no_manifest_update, try_manifest_update, None, config)
 }
 
 fn run_inner(
@@ -226,8 +234,8 @@ fn run_inner(
     no_manifest_update: bool,
     try_manifest_update: bool,
     mut watch_summary: Option<&mut WatchBackupSummary>,
+    mut config: Config,
 ) -> Result<(), Error> {
-    let mut config = Config::load()?;
     if let Some(threads) = get_threads_from_env().or(config.runtime.threads) {
         initialize_rayon(threads);
     }
@@ -413,10 +421,7 @@ fn run_inner(
                 } else {
                     OperationStepDecision::Processed
                 };
-                let retention = config
-                    .backup
-                    .retention_for(name)
-                    .with_limits(full_limit, differential_limit);
+                let retention = config.retention_for(name).with_limits(full_limit, differential_limit);
                 let backup_format =
                     || resolve_backup_format(&config.backup.format, format, compression, compression_level);
                 let backup_info = if preview || ignored {
@@ -886,6 +891,58 @@ fn run_inner(
                 reporter.print(&restore_dir);
             }
         },
+        Subcommand::Validate { path, api, games } => {
+            let path = path.unwrap_or_else(|| config.restore.path.clone());
+            if !path.is_dir() {
+                return Err(Error::RestorationSourceInvalid { path });
+            }
+
+            let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
+            reporter.suppress_overall();
+
+            let layout = BackupLayout::new(path.clone());
+            let mut aliases = None;
+            let selected = evaluate_games_with(layout.restorable_game_set(), parse_games(games), |name, discovered| {
+                if let Some(found) = discovered.get(name) {
+                    return Some(found.clone());
+                }
+                let aliases = aliases.get_or_insert_with(|| {
+                    load_manifest(&config, &mut cache, true, false)
+                        .unwrap_or_default()
+                        .aliases()
+                });
+                discovered.get(aliases.get(name)?).cloned()
+            });
+            let games = match selected {
+                Ok(games) => games,
+                Err(games) => {
+                    reporter.trip_unknown_games(games.clone());
+                    reporter.print_failure();
+                    return Err(Error::CliUnrecognizedGames { games });
+                }
+            };
+
+            log::info!("beginning validation with {} steps", games.len());
+            let info: Vec<_> = games
+                .par_iter()
+                .enumerate()
+                .progress_with(scan_progress_bar(games.len() as u64))
+                .map(|(i, name)| {
+                    log::trace!("step {i} / {}: {name}", games.len());
+                    let valid = layout.validate_game(name, BackupId::Latest);
+                    let display_title = config.display_name(name);
+                    log::trace!("step {i} completed");
+                    (name, display_title, valid)
+                })
+                .collect();
+            log::info!("completed validation");
+
+            for (name, display_title, valid) in info {
+                reporter.add_validation(name, display_title, valid);
+                failed |= !valid;
+            }
+            reporter.print(&path);
+        }
         Subcommand::Find {
             api,
             multiple,
@@ -920,7 +977,7 @@ fn run_inner(
                 names: names.clone(),
                 steam_id,
                 gog_id,
-                lutris_id,
+                lutris_id: lutris_id.clone(),
                 normalized,
                 fuzzy,
                 backup,
@@ -931,13 +988,7 @@ fn run_inner(
             reporter.add_found_titles(&found);
 
             if found.is_empty() {
-                let mut invalid = names;
-                if let Some(steam_id) = steam_id {
-                    invalid.push(steam_id.to_string());
-                }
-                if let Some(gog_id) = gog_id {
-                    invalid.push(gog_id.to_string());
-                }
+                let invalid = unrecognized_find_queries(names, steam_id, gog_id, lutris_id);
                 reporter.trip_unknown_games(invalid.clone());
                 reporter.print_failure();
                 return Err(Error::CliUnrecognizedGames { games: invalid });
@@ -1294,6 +1345,7 @@ fn run_inner(
                     },
                     no_manifest_update,
                     try_manifest_update,
+                    config.clone(),
                 ) {
                     log::error!("Wrap failed to restore game {:?} with: {:?}", wrap_game_info, err);
                     ui::alert_with_error(
@@ -1365,6 +1417,7 @@ fn run_inner(
                     },
                     no_manifest_update,
                     try_manifest_update,
+                    config.clone(),
                 ) {
                     log::error!("Wrap failed to back up with: {:#?}", err);
                     ui::alert_with_error(
@@ -1525,6 +1578,7 @@ fn run_inner(
                             true,
                             false,
                             Some(&mut summary),
+                            config.clone(),
                         ) {
                             Ok(()) => false,
                             Err(err) => {
@@ -1693,6 +1747,24 @@ fn sync_cloud(
             None => (),
         }
     }
+}
+
+fn unrecognized_find_queries(
+    mut names: Vec<String>,
+    steam_id: Option<u32>,
+    gog_id: Option<u64>,
+    lutris_id: Option<String>,
+) -> Vec<String> {
+    if let Some(steam_id) = steam_id {
+        names.push(steam_id.to_string());
+    }
+    if let Some(gog_id) = gog_id {
+        names.push(gog_id.to_string());
+    }
+    if let Some(lutris_id) = lutris_id {
+        names.push(lutris_id);
+    }
+    names
 }
 
 #[cfg(test)]
@@ -1869,6 +1941,28 @@ mod tests {
         assert_eq!(
             watch_backup_notification(&requested, &unchanged, true),
             DesktopNotification::new(TRANSLATOR.automatic_backup_failed_label(), "Game A, Game B")
+        );
+    }
+
+    #[test]
+    fn unrecognized_find_queries_includes_names_and_all_store_ids() {
+        assert_eq!(
+            vec![
+                "Unknown".to_string(),
+                "123".to_string(),
+                "456".to_string(),
+                "my-lutris-slug".to_string(),
+            ],
+            unrecognized_find_queries(
+                vec!["Unknown".to_string()],
+                Some(123),
+                Some(456),
+                Some("my-lutris-slug".to_string()),
+            ),
+        );
+        assert_eq!(
+            vec!["only-lutris".to_string()],
+            unrecognized_find_queries(vec![], None, None, Some("only-lutris".to_string())),
         );
     }
 }

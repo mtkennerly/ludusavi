@@ -101,8 +101,6 @@ field-redirect-target =
 field-roots = Roots:
 field-backup-excluded-items = Backup exclusions:
 field-redirects = Redirects:
-backup-retention = Backup retention
-use-global-limit = Use global ({$value})
 # This appears next to the number of full backups that you'd like to keep.
 # A full backup includes all save files for a game.
 field-retention-full = Full:
@@ -221,6 +219,7 @@ show-disabled-games = Show disabled games
 show-unchanged-games = Show unchanged games
 show-unscanned-games = Show unscanned games
 override-max-threads = Override max threads
+override-retention = Custom retention
 synchronize-automatically = Synchronize automatically
 prefer-alias-display = Display alias instead of original name
 skip-unconstructive-backups = Skip backup when data would be removed, but not added or updated

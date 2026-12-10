@@ -12,7 +12,7 @@ use crate::{
         search::CustomGamesFilter,
         shortcuts::TextHistories,
         style,
-        widget::{Column, Container, IcedParentExt, Row, Tooltip, checkbox, pick_list, text},
+        widget::{Column, Container, IcedParentExt, Row, Tooltip, checkbox, number_input, pick_list, text},
     },
     lang::TRANSLATOR,
     resource::{
@@ -285,6 +285,25 @@ pub fn redirect<'a>(config: &Config, histories: &TextHistories, modifiers: &keyb
     Container::new(wrapper)
 }
 
+pub fn retention<'a>(limits: config::Retention, game: Option<usize>) -> Row<'a> {
+    Row::new()
+        .spacing(20)
+        .height(30)
+        .align_y(Alignment::Center)
+        .push(number_input(
+            limits.full.get() as i32,
+            TRANSLATOR.full_retention(),
+            1..=255,
+            Message::config(move |x| config::Event::FullRetention(game, x as u8)),
+        ))
+        .push(number_input(
+            limits.differential as i32,
+            TRANSLATOR.differential_retention(),
+            0..=255,
+            Message::config(move |x| config::Event::DiffRetention(game, x as u8)),
+        ))
+}
+
 pub fn custom_games<'a>(
     config: &Config,
     manifest: &Manifest,
@@ -438,6 +457,20 @@ pub fn custom_games<'a>(
                                     .class(style::PickList::Primary),
                                 )
                         })
+                        .push_if(x.kind() == CustomGameKind::Game, || {
+                            Row::new()
+                                .spacing(10)
+                                .align_y(Alignment::Center)
+                                .push(
+                                    checkbox(
+                                        TRANSLATOR.override_retention(),
+                                        x.retention.is_some(),
+                                        Message::config(move |enabled| config::Event::CustomGameRetention(i, enabled)),
+                                    )
+                                    .width(left_side),
+                                )
+                                .push(x.retention.map(|limits| retention(limits, Some(i))))
+                        })
                         .push_if(config.custom_games[i].kind() == CustomGameKind::Game, || {
                             Row::new()
                                 .spacing(10)
@@ -481,8 +514,9 @@ pub fn custom_games<'a>(
                                                         .class(style::PickList::Button)
                                                         .button_like(),
                                                     )
-                                                    .push(button::choose_folder(
+                                                    .push(button::choose_folder_or_file(
                                                         BrowseSubject::CustomGameFile(i, ii),
+                                                        BrowseFileSubject::CustomGameFile(i, ii),
                                                         modifiers,
                                                     ))
                                                     .push(button::remove_nested(

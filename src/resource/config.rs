@@ -86,8 +86,9 @@ pub enum Event {
     },
     SortKey(SortKey),
     SortReversed(bool),
-    FullRetention(u8),
-    DiffRetention(u8),
+    CustomGameRetention(usize, bool),
+    FullRetention(Option<usize>, u8),
+    DiffRetention(Option<usize>, u8),
     BackupFormat(BackupFormat),
     BackupCompression(ZipCompression),
     CompressionLevel(i32),
@@ -153,8 +154,9 @@ impl Event {
             | Self::ToggleSpecificGameRegistryIgnored { .. }
             | Self::SortKey(_)
             | Self::SortReversed(_)
-            | Self::FullRetention(_)
-            | Self::DiffRetention(_)
+            | Self::CustomGameRetention(_, _)
+            | Self::FullRetention(_, _)
+            | Self::DiffRetention(_, _)
             | Self::BackupFormat(_)
             | Self::BackupCompression(_)
             | Self::CompressionLevel(_)
@@ -988,7 +990,7 @@ pub struct Sort {
 #[serde(default, rename_all = "camelCase")]
 pub struct Retention {
     /// Full backups to keep. Range: 1-255.
-    pub full: u8,
+    pub full: NonZeroU8,
     /// Differential backups to keep. Range: 0-255.
     pub differential: u8,
     #[serde(skip)]
@@ -999,13 +1001,13 @@ impl Retention {
     #[cfg(test)]
     pub fn new(full: u8, differential: u8) -> Self {
         Self {
-            full,
+            full: NonZeroU8::new(full).unwrap(),
             differential,
             ..Default::default()
         }
     }
 
-    pub fn with_limits(self, full: Option<u8>, differential: Option<u8>) -> Self {
+    pub fn with_limits(self, full: Option<NonZeroU8>, differential: Option<u8>) -> Self {
         Self {
             full: full.unwrap_or(self.full),
             differential: differential.unwrap_or(self.differential),
@@ -1024,7 +1026,7 @@ impl Retention {
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            full: 1,
+            full: NonZeroU8::MIN,
             differential: 0,
             force_new_full: false,
         }
@@ -1239,19 +1241,6 @@ impl ZstdCompression {
     pub const RANGE: std::ops::RangeInclusive<i32> = -7..=22;
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RetentionOverride {
-    /// Full backups to keep. Omit to inherit the global limit.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1, max = 255))]
-    pub full: Option<NonZeroU8>,
-    /// Differential backups per full backup. Omit to inherit, or set to zero to disable.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 0, max = 255))]
-    pub differential: Option<u8>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BackupConfig {
@@ -1264,9 +1253,6 @@ pub struct BackupConfig {
     pub toggled_registry: ToggledRegistry,
     pub sort: Sort,
     pub retention: Retention,
-    /// Per-game limits keyed by the primary game name.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub retention_overrides: BTreeMap<String, RetentionOverride>,
     pub format: BackupFormats,
     /// Don't create a new backup if there are only removed saves and no new/edited ones.
     pub only_constructive: bool,
@@ -1440,6 +1426,13 @@ pub struct CustomGame {
     pub alias: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub prefer_alias: bool,
+    /// Override both global backup limits for this game.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "CustomGame::deserialize_retention"
+    )]
+    #[schemars(with = "Option<RetentionLimits>")]
+    pub retention: Option<Retention>,
     /// Any files or directories you want to back up.
     pub files: Vec<String>,
     /// Any registry keys you want to back up.
@@ -1455,7 +1448,25 @@ pub struct CustomGame {
     pub expanded: bool,
 }
 
+// The global settings allow omitted limits. A custom override must never default a missing full limit to one.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct RetentionLimits {
+    full: NonZeroU8,
+    differential: u8,
+}
+
 impl CustomGame {
+    fn deserialize_retention<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Retention>, D::Error> {
+        use serde::Deserialize;
+        Ok(
+            Option::<RetentionLimits>::deserialize(deserializer)?.map(|limits| Retention {
+                full: limits.full,
+                differential: limits.differential,
+                ..Default::default()
+            }),
+        )
+    }
+
     pub fn kind(&self) -> CustomGameKind {
         if self.alias.is_some() {
             CustomGameKind::Alias
@@ -1490,6 +1501,7 @@ impl CustomGame {
             integration: _,
             alias,
             prefer_alias: _,
+            retention,
             files,
             registry,
             install_dir,
@@ -1500,6 +1512,7 @@ impl CustomGame {
 
         name.trim().is_empty()
             && alias.is_none()
+            && retention.is_none()
             && files.is_empty()
             && registry.is_empty()
             && install_dir.is_empty()
@@ -1559,16 +1572,6 @@ impl Default for ManifestConfig {
     }
 }
 
-impl BackupConfig {
-    pub fn retention_for(&self, game: &str) -> Retention {
-        let Some(limits) = self.retention_overrides.get(game) else {
-            return self.retention;
-        };
-        self.retention
-            .with_limits(limits.full.map(NonZeroU8::get), limits.differential)
-    }
-}
-
 impl Default for BackupConfig {
     fn default() -> Self {
         Self {
@@ -1579,7 +1582,6 @@ impl Default for BackupConfig {
             toggled_registry: Default::default(),
             sort: Default::default(),
             retention: Retention::default(),
-            retention_overrides: BTreeMap::new(),
             format: Default::default(),
             only_constructive: Default::default(),
             automatic: Default::default(),
@@ -1624,6 +1626,7 @@ impl ResourceFile for Config {
             item.registry.retain(|x| !x.trim().is_empty());
             item.install_dir.retain(|x| !x.trim().is_empty());
             item.wine_prefix.retain(|x| !x.trim().is_empty());
+            item.executables.retain(|x| !x.trim().is_empty());
         }
         self.custom_games.retain(|x| !x.is_empty());
 
@@ -1641,12 +1644,16 @@ impl ResourceFile for Config {
 impl SaveableResourceFile for Config {}
 
 impl Config {
+    pub const INVALID_FILE: &str = "config.invalid.yaml";
+
     fn file_archived_invalid() -> StrictPath {
-        app_dir().joined("config.invalid.yaml")
+        app_dir().joined(Self::INVALID_FILE)
     }
 
     pub fn load() -> Result<Self, Error> {
-        ResourceFile::load().map_err(|e| Error::ConfigInvalid { why: format!("{e}") })
+        ResourceFile::load().map_err(|e| Error::ConfigInvalid {
+            why: format!("{}\n{e}", Self::path().render()),
+        })
     }
 
     pub fn archive_invalid() -> Result<(), Box<dyn std::error::Error>> {
@@ -1654,17 +1661,26 @@ impl Config {
         Ok(())
     }
 
-    pub fn find_missing_roots(&self) -> Vec<Root> {
+    fn program_files_dirs(pf32_env: Option<&str>, pf_env: Option<&str>, pf64_env: Option<&str>) -> (String, String) {
         let mut pf32 = "C:/Program Files (x86)".to_string();
         let mut pf64 = "C:/Program Files".to_string();
-        if let Ok(x) = std::env::var("ProgramFiles(x86)") {
-            pf32 = x.trim_end_matches("[\\/]").to_string();
-        } else if let Ok(x) = std::env::var("PROGRAMFILES") {
-            pf32 = x.trim_end_matches("[\\/]").to_string();
+        if let Some(x) = pf32_env {
+            pf32 = x.trim_end_matches(['\\', '/']).to_string();
+        } else if let Some(x) = pf_env {
+            pf32 = x.trim_end_matches(['\\', '/']).to_string();
         }
-        if let Ok(x) = std::env::var("ProgramW6432") {
-            pf64 = x.trim_end_matches("[\\/]").to_string();
+        if let Some(x) = pf64_env {
+            pf64 = x.trim_end_matches(['\\', '/']).to_string();
         }
+        (pf32, pf64)
+    }
+
+    pub fn find_missing_roots(&self) -> Vec<Root> {
+        let (pf32, pf64) = Self::program_files_dirs(
+            std::env::var("ProgramFiles(x86)").ok().as_deref(),
+            std::env::var("PROGRAMFILES").ok().as_deref(),
+            std::env::var("ProgramW6432").ok().as_deref(),
+        );
 
         let mut candidates = vec![
             // Steam:
@@ -1837,6 +1853,16 @@ impl Config {
         self.roots.extend(self.find_missing_roots());
     }
 
+    pub fn has_root(&self, candidate: &Root) -> bool {
+        self.roots.iter().any(|stored| match (stored, candidate) {
+            (Root::Lutris(stored), Root::Lutris(candidate)) => {
+                stored.path.equivalent(&candidate.path) && (stored.database.is_some() || candidate.database.is_none())
+            }
+            (_, Root::Lutris(_)) => false,
+            _ => stored.path().equivalent(candidate.path()),
+        })
+    }
+
     pub fn merge_root(&mut self, candidate: &Root) -> Option<usize> {
         for (i, root) in self.roots.iter_mut().enumerate() {
             match (root, candidate) {
@@ -1938,6 +1964,29 @@ impl Config {
             expanded: true,
             ..Default::default()
         });
+    }
+
+    /// Resolve custom entries in order for the primary title, before any CLI limits.
+    pub fn retention_for(&self, name: &str) -> Retention {
+        if name.is_empty() || name.trim() != name {
+            return self.backup.retention;
+        }
+
+        self.custom_games
+            .iter()
+            .filter(|game| !game.ignore && game.alias.is_none() && game.name == name)
+            .fold(None, |current, game| match game.integration {
+                Integration::Override => game.retention,
+                Integration::Extend => current.or(game.retention),
+            })
+            .unwrap_or(self.backup.retention)
+    }
+
+    pub fn retention_mut(&mut self, custom_game: Option<usize>) -> Option<&mut Retention> {
+        match custom_game {
+            Some(index) => self.custom_games[index].retention.as_mut(),
+            None => Some(&mut self.backup.retention),
+        }
     }
 
     pub fn is_game_customized(&self, name: &str) -> bool {
@@ -2315,40 +2364,93 @@ mod tests {
     use crate::testing::s;
 
     #[test]
-    fn retention_overrides_round_trip_and_inherit_each_limit_independently() {
-        let mut config = Config::load_from_string(
-            r#"
-            backup:
-              retention: { full: 2, differential: 3 }
-              retentionOverrides:
-                Alpha: { full: 2 }
-                Beta: { differential: 0 }
-                Gamma: { full: 255, differential: 255 }
-            "#,
-        )
-        .unwrap();
-        let saved = serde_yaml::to_string(&config).unwrap();
-        config = Config::load_from_string(&saved).unwrap();
-        assert_eq!(None, config.backup.retention_overrides["Alpha"].differential);
-        assert_eq!(None, config.backup.retention_overrides["Beta"].full);
+    fn full_retention_must_be_nonzero_but_differential_can_be_zero() {
+        for full in ["0", "-1", "256"] {
+            let yaml = format!("backup:\n  retention:\n    full: {full}");
+            assert!(Config::load_from_string(&yaml).is_err());
+        }
 
-        config.backup.retention = Retention::new(4, 5);
-        let backup = &config.backup;
-        assert_eq!(Retention::new(4, 5), backup.retention_for("Unconfigured"));
-        assert_eq!(Retention::new(2, 5), backup.retention_for("Alpha"));
-        assert_eq!(Retention::new(4, 0), backup.retention_for("Beta"));
-        let gamma = backup.retention_for("Gamma");
-        assert_eq!(Retention::new(255, 255), gamma);
-        assert_eq!(Retention::new(1, 255), gamma.with_limits(Some(1), None));
-        assert_eq!(Retention::new(255, 0), gamma.with_limits(None, Some(0)));
+        for full in [1, 255] {
+            let yaml = format!("backup:\n  retention: {{ full: {full}, differential: 0 }}");
+            let config = Config::load_from_string(&yaml).unwrap();
+            assert_eq!(Retention::new(full, 0), config.backup.retention);
+            let saved = serde_yaml::to_string(&config).unwrap();
+            let reloaded = Config::load_from_string(&saved).unwrap();
+            assert_eq!(config.backup.retention, reloaded.backup.retention);
+        }
     }
 
     #[test]
-    fn invalid_retention_overrides_are_rejected() {
-        for limit in ["full: 0", "full: 256", "differential: -1", "differential: 256"] {
-            let yaml = format!("backup:\n  retentionOverrides:\n    Game:\n      {limit}");
-            assert!(Config::load_from_string(&yaml).is_err(), "{limit}");
+    fn custom_retention_round_trips_as_a_pair_or_inherits_both_limits() {
+        let config = Config::load_from_string(
+            r#"
+            backup:
+              retention: { full: 10 }
+            customGames:
+              - name: Inherited
+              - name: Explicit
+                retention: { full: 255, differential: 0 }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(Retention::new(10, 0), config.retention_for("Inherited"));
+        let saved = serde_yaml::to_string(&config).unwrap();
+        let mut reloaded = Config::load_from_string(&saved).unwrap();
+        reloaded.backup.retention = Retention::new(3, 4);
+        assert_eq!(None, reloaded.custom_games[0].retention);
+        assert_eq!(Retention::new(3, 4), reloaded.retention_for("Inherited"));
+        assert_eq!(Retention::new(255, 0), reloaded.retention_for("Explicit"));
+    }
+
+    #[test]
+    fn custom_retention_rejects_incomplete_or_invalid_limits() {
+        for limits in [
+            "{}",
+            "{ full: 5 }",
+            "{ differential: 0 }",
+            "{ full: 0, differential: 0 }",
+            "{ full: 256, differential: 1 }",
+            "{ full: 1, differential: 256 }",
+        ] {
+            let yaml = format!(
+                "backup: {{ retention: {{ full: 10 }} }}\ncustomGames:\n  - name: Game\n    retention: {limits}"
+            );
+            let error = Config::load_from_string(&yaml).unwrap_err().to_string();
+            assert!(error.contains("customGames[0].retention"), "{error}");
         }
+    }
+
+    #[test]
+    fn custom_retention_respects_integration_order_and_ignores_aliases_and_disabled_entries() {
+        let mut config = Config::load_from_string(
+            r#"
+            backup:
+              retention: { full: 10, differential: 1 }
+            customGames:
+              - name: Game
+                integration: extend
+                retention: { full: 2, differential: 0 }
+              - name: Game
+                integration: extend
+                retention: { full: 3, differential: 4 }
+              - name: Game
+                ignore: true
+                retention: { full: 1, differential: 0 }
+              - name: Alias
+                alias: Game
+                retention: { full: 1, differential: 0 }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.backup.retention, config.retention_for("Alias"));
+        assert_eq!(Retention::new(2, 0), config.retention_for("Game"));
+        config.custom_games[1].integration = Integration::Override;
+        assert_eq!(Retention::new(3, 4), config.retention_for("Game"));
+        config.custom_games[1].retention = None;
+        assert_eq!(config.backup.retention, config.retention_for("Game"));
+
+        config.custom_games[0].name = s(" Game ");
+        assert_eq!(config.backup.retention, config.retention_for(" Game "));
     }
 
     #[test]
@@ -2393,7 +2495,6 @@ mod tests {
                     toggled_registry: Default::default(),
                     sort: Default::default(),
                     retention: Retention::default(),
-                    retention_overrides: BTreeMap::new(),
                     format: Default::default(),
                     only_constructive: false,
                     automatic: Default::default(),
@@ -2535,7 +2636,6 @@ mod tests {
                     toggled_registry: Default::default(),
                     sort: Default::default(),
                     retention: Retention::default(),
-                    retention_overrides: BTreeMap::new(),
                     format: Default::default(),
                     only_constructive: true,
                     automatic: AutomaticBackup {
@@ -2582,6 +2682,7 @@ mod tests {
                         integration: Integration::Override,
                         alias: None,
                         prefer_alias: false,
+                        retention: None,
                         files: vec![],
                         registry: vec![],
                         install_dir: vec![],
@@ -2595,6 +2696,7 @@ mod tests {
                         integration: Integration::Override,
                         alias: None,
                         prefer_alias: false,
+                        retention: None,
                         files: vec![s("Custom File 1"), s("Custom File 2"), s("Custom File 2")],
                         registry: vec![s("Custom Registry 1"), s("Custom Registry 2"), s("Custom Registry 2")],
                         install_dir: vec![
@@ -2774,7 +2876,6 @@ customGames:
                     toggled_registry: Default::default(),
                     sort: Default::default(),
                     retention: Retention::default(),
-                    retention_overrides: BTreeMap::new(),
                     format: Default::default(),
                     only_constructive: false,
                     automatic: Default::default(),
@@ -2817,6 +2918,7 @@ customGames:
                         integration: Integration::Override,
                         alias: None,
                         prefer_alias: false,
+                        retention: None,
                         files: vec![],
                         registry: vec![],
                         install_dir: vec![],
@@ -2830,6 +2932,7 @@ customGames:
                         integration: Integration::Extend,
                         alias: None,
                         prefer_alias: false,
+                        retention: None,
                         files: vec![s("Custom File 1"), s("Custom File 2"), s("Custom File 2")],
                         registry: vec![s("Custom Registry 1"), s("Custom Registry 2"), s("Custom Registry 2")],
                         install_dir: vec![
@@ -2847,6 +2950,7 @@ customGames:
                         integration: Integration::Override,
                         alias: Some("Other".to_string()),
                         prefer_alias: false,
+                        retention: None,
                         files: vec![],
                         registry: vec![],
                         install_dir: vec![],
@@ -3441,6 +3545,7 @@ customGames:
                 registry: vec![s(" ")],
                 install_dir: vec![s("\t")],
                 wine_prefix: vec![s(" ")],
+                executables: vec![s("  "), s("\t")],
                 ..Default::default()
             },
             CustomGame {
@@ -3449,6 +3554,7 @@ customGames:
                 registry: vec![s(""), s("HKEY_CURRENT_USER/Software/Kept")],
                 install_dir: vec![s(" "), s("KeptDir")],
                 wine_prefix: vec![s(""), s("/pfx")],
+                executables: vec![s(" "), s("<base>/game.exe")],
                 ..Default::default()
             },
         ];
@@ -3493,6 +3599,7 @@ customGames:
                 registry: vec![s("HKEY_CURRENT_USER/Software/Kept")],
                 install_dir: vec![s("KeptDir")],
                 wine_prefix: vec![s("/pfx")],
+                executables: vec![s("<base>/game.exe")],
                 ..Default::default()
             }],
             migrated.custom_games,
@@ -3584,6 +3691,41 @@ customGames:
         assert_eq!("", config.display_name(""));
         assert_eq!("CycleA", config.display_name("CycleA"));
         assert_eq!("TriB", config.display_name("TriA"));
+    }
+
+    #[test]
+    fn has_root_matches_equivalent_paths_and_lutris_database() {
+        use crate::testing::absolute_path;
+
+        let steam = Root::new(absolute_path("/games/steam"), Store::Steam);
+        let steam_trailing = Root::new(absolute_path("/games/steam/"), Store::Steam);
+        let epic = Root::new(absolute_path("/games/epic"), Store::Epic);
+        let lutris_no_db = Root::Lutris(root::Lutris {
+            path: absolute_path("/games/lutris"),
+            database: None,
+        });
+        let lutris_with_db = Root::Lutris(root::Lutris {
+            path: absolute_path("/games/lutris"),
+            database: Some(absolute_path("/games/lutris/pga.db")),
+        });
+
+        let config = Config {
+            roots: vec![steam.clone(), lutris_no_db.clone()],
+            ..Default::default()
+        };
+
+        assert!(config.has_root(&steam));
+        assert!(config.has_root(&steam_trailing));
+        assert!(!config.has_root(&epic));
+        assert!(config.has_root(&lutris_no_db));
+        assert!(!config.has_root(&lutris_with_db));
+
+        let config_with_db = Config {
+            roots: vec![lutris_with_db.clone()],
+            ..Default::default()
+        };
+        assert!(config_with_db.has_root(&lutris_no_db));
+        assert!(config_with_db.has_root(&lutris_with_db));
     }
 
     #[test]
@@ -4106,5 +4248,25 @@ customGames:
         for event in &non_invalidating {
             assert!(!event.invalidates_watch(), "unexpected invalidation for {event:?}");
         }
+    }
+
+    #[test]
+    fn program_files_dirs_trims_trailing_slashes_and_backslashes() {
+        assert_eq!(
+            (s("C:/Program Files (x86)"), s("C:/Program Files")),
+            Config::program_files_dirs(None, None, None),
+        );
+        assert_eq!(
+            (s(r"D:\Program Files (x86)"), s("D:/Program Files")),
+            Config::program_files_dirs(
+                Some(r"D:\Program Files (x86)\\"),
+                Some("ignored/"),
+                Some("D:/Program Files///"),
+            ),
+        );
+        assert_eq!(
+            (s("E:/PF"), s("C:/Program Files")),
+            Config::program_files_dirs(None, Some(r"E:/PF\/"), None),
+        );
     }
 }

@@ -125,16 +125,14 @@ fn path_key(path: &StrictPath, os: Os) -> Option<String> {
         return None;
     }
 
-    let rendered = resolved_path.render();
+    let rendered = resolved_path.render().replace('\\', "/");
     let stripped = if let Some(rest) = rendered
         .strip_prefix("//?/UNC/")
         .or_else(|| rendered.strip_prefix("//?/unc/"))
-        .or_else(|| rendered.strip_prefix(r"\\?\UNC\"))
-        .or_else(|| rendered.strip_prefix(r"\\?\unc\"))
     {
-        format!("//{}", rest.replace('\\', "/"))
+        format!("//{rest}")
     } else {
-        rendered.replace('\\', "/")
+        rendered
     };
 
     let trimmed = if stripped.len() > 1 && !stripped.ends_with(":/") {
@@ -1645,6 +1643,14 @@ mod tests {
         assert_eq!(
             Some("//Server/Share/Game".to_string()),
             path_key(&StrictPath::new(r"\\?\UNC\Server\Share\Game\"), Os::Other),
+        );
+        assert_eq!(
+            Some("//Server/Share/Game".to_string()),
+            path_key(&StrictPath::new(r"\\?\unc\Server\Share\Game\"), Os::Other),
+        );
+        assert_eq!(
+            Some("//Server/Share/Game".to_string()),
+            path_key(&StrictPath::new("//?/unc/Server/Share/Game/"), Os::Other),
         );
         assert_eq!(
             Some("//Server/Share/Game".to_string()),

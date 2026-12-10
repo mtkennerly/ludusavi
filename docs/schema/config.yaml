@@ -190,11 +190,6 @@ definitions:
           full: 1
         allOf:
           - $ref: "#/definitions/Retention"
-      retentionOverrides:
-        description: Per-game limits keyed by the primary game name.
-        type: object
-        additionalProperties:
-          $ref: "#/definitions/RetentionOverride"
       sort:
         default:
           key: status
@@ -600,25 +595,6 @@ definitions:
         type: integer
         format: uint8
         minimum: 0.0
-  RetentionOverride:
-    type: object
-    properties:
-      differential:
-        description: "Differential backups per full backup. Omit to inherit, or set to zero to disable."
-        type:
-          - integer
-          - "null"
-        format: uint8
-        maximum: 255
-        minimum: 0
-      full:
-        description: Full backups to keep. Omit to inherit the global limit.
-        type:
-          - integer
-          - "null"
-        format: uint8
-        maximum: 255
-        minimum: 1
   Root:
     oneOf:
       - type: object

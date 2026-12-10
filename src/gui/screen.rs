@@ -548,28 +548,7 @@ pub fn other<'a>(
                             Column::new()
                                 .padding(5)
                                 .spacing(10)
-                                .push(
-                                    Row::new()
-                                        .spacing(20)
-                                        .height(30)
-                                        .align_y(Alignment::Center)
-                                        .push({
-                                            number_input(
-                                                config.backup.retention.full as i32,
-                                                TRANSLATOR.full_retention(),
-                                                1..=255,
-                                                Message::config(|x| config::Event::FullRetention(x as u8)),
-                                            )
-                                        })
-                                        .push({
-                                            number_input(
-                                                config.backup.retention.differential as i32,
-                                                TRANSLATOR.differential_retention(),
-                                                0..=255,
-                                                Message::config(|x| config::Event::DiffRetention(x as u8)),
-                                            )
-                                        }),
-                                )
+                                .push(editor::retention(config.backup.retention, None))
                                 .push(
                                     Row::new()
                                         .spacing(20)

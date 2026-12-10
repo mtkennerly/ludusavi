@@ -33,6 +33,7 @@ pub fn scan(
     legendary: Option<&StrictPath>,
 ) -> HashMap<String, HashSet<LauncherGame>> {
     let mut games = HashMap::<String, HashSet<LauncherGame>>::new();
+    let mut installed_ids = HashSet::<String>::new();
 
     for game in get_installed(root, legendary) {
         let Some(official_title) = title_finder.find_one_by_normalized_name(&game.title) else {
@@ -56,6 +57,7 @@ pub fn scan(
             game.app_name,
             game.title
         );
+        installed_ids.insert(game.app_name.clone());
         let prefix = find_prefix(&root.path, &game.title, Some(&game.platform), &game.app_name);
         games.entry(official_title).or_default().insert(LauncherGame {
             install_dir: Some(StrictPath::new(game.install_path.clone())),
@@ -65,7 +67,7 @@ pub fn scan(
     }
 
     for (id, game) in get_library(root) {
-        if games.contains_key(&id) {
+        if installed_ids.contains(&id) {
             continue;
         }
 
@@ -213,6 +215,59 @@ mod tests {
                     prefix: Some(StrictPath::new("/prefixes/game-2".to_string())),
                     platform: None,
                 }]
+            },
+            games,
+        );
+    }
+
+    #[test]
+    fn scan_does_not_duplicate_installed_game_present_in_store_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = StrictPath::from(tmp.path());
+        let heroic_dir = base.joined("heroic");
+        let legendary_dir = base.joined("legendary");
+
+        let installed_file = legendary_dir.joined("installed.json");
+        installed_file.create_parent_dir().unwrap();
+        installed_file
+            .write_with_content(
+                r#"{
+                    "app-1": {
+                        "app_name": "app-1",
+                        "install_path": "/games/game-1",
+                        "platform": "Windows",
+                        "title": "game-1"
+                    }
+                }"#,
+            )
+            .unwrap();
+        let library_file = heroic_dir.joined("store_cache/legendary_library.json");
+        library_file.create_parent_dir().unwrap();
+        library_file
+            .write_with_content(
+                r#"{
+                    "library": [
+                        { "app_name": "app-1", "title": "game-1" },
+                        { "app_name": "app-2", "title": "game-2" }
+                    ]
+                }"#,
+            )
+            .unwrap();
+
+        let root = root::Heroic { path: heroic_dir };
+        let games = scan(&root, &title_finder(), Some(&legendary_dir));
+        assert_eq!(
+            hash_map! {
+                "game-1".to_string(): hash_set![LauncherGame {
+                    install_dir: Some(StrictPath::new("/games/game-1".to_string())),
+                    prefix: None,
+                    platform: Some(Os::Windows),
+                }],
+                "game-2".to_string(): hash_set![LauncherGame {
+                    install_dir: None,
+                    prefix: None,
+                    platform: None,
+                }],
             },
             games,
         );

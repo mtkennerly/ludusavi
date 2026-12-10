@@ -24,22 +24,18 @@ impl Duplication {
 
     pub fn evaluate<'a>(items: impl Iterator<Item = &'a DuplicateDetectorEntry> + Clone) -> Duplication {
         let mut total = 0;
-        let mut enabled = 0;
-        let mut removed = 0;
+        let mut active = 0;
 
         for item in items {
             total += 1;
-            if item.enabled {
-                enabled += 1;
-            }
-            if item.change == ScanChange::Removed {
-                removed += 1;
+            if item.enabled && item.change != ScanChange::Removed {
+                active += 1;
             }
         }
 
         if total < 2 {
             Duplication::Unique
-        } else if enabled <= 1 || removed >= total - 1 {
+        } else if active <= 1 {
             Duplication::Resolved
         } else {
             Duplication::Duplicate
@@ -275,6 +271,9 @@ impl DuplicateDetector {
         self.files.clear();
         self.registry.clear();
         self.registry_values.clear();
+        self.game_files.clear();
+        self.game_registry.clear();
+        self.game_registry_values.clear();
         self.game_duplicated_items.clear();
     }
 
@@ -975,5 +974,74 @@ mod tests {
         assert!(!detector.overall().resolved());
         assert_eq!(hash_set![s("g4")], detector.duplicate_games("g3"));
         assert_eq!(hash_set![s("g3")], detector.duplicate_games("g4"));
+    }
+
+    #[test]
+    fn clear_resets_per_game_tracking_maps() {
+        let mut detector = DuplicateDetector::default();
+        let reg = RegistryItem::from("HKEY_CURRENT_USER/Software/Game");
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g1"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_new() },
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("v1"),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.clear();
+
+        assert!(detector.files.is_empty());
+        assert!(detector.registry.is_empty());
+        assert!(detector.registry_values.is_empty());
+        assert!(detector.game_files.is_empty());
+        assert!(detector.game_registry.is_empty());
+        assert!(detector.game_registry_values.is_empty());
+        assert!(detector.game_duplicated_items.is_empty());
+        assert_eq!(Duplication::Unique, detector.overall());
+    }
+
+    #[test]
+    fn evaluate_and_overall_agree_when_three_games_have_disabled_and_removed_entries() {
+        let mut detector = DuplicateDetector::default();
+        // g1: enabled + Same (active)
+        // g2: disabled + Same (inert)
+        // g3: enabled + Removed (inert)
+        // Only 1 active entry remains, so both per-file evaluation and overall status are Resolved.
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g1"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_as(ScanChange::Same) },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g2"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_as(ScanChange::Same) },
+                ..Default::default()
+            },
+            false,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g3"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_as(ScanChange::Removed) },
+                ..Default::default()
+            },
+            true,
+        );
+
+        assert_eq!(
+            Duplication::Resolved,
+            detector.is_file_duplicated(&"f1".into(), &ScannedFile::new(1, "h1")),
+        );
+        assert_eq!(Duplication::Resolved, detector.is_game_duplicated("g1"));
+        assert_eq!(Duplication::Resolved, detector.overall());
     }
 }

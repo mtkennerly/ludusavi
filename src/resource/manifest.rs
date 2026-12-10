@@ -460,14 +460,28 @@ impl Manifest {
         app_dir().joined("cache/manifest.json")
     }
 
-    fn load_cached(path: &StrictPath, cache_path: &StrictPath) -> Result<Self, crate::prelude::AnyError> {
+    fn cache_key(content: &str) -> String {
         use sha1::Digest;
+        format!("{}:{:x}", env!("CARGO_PKG_VERSION"), sha1::Sha1::digest(content))
+    }
 
+    fn save_cache_for_content(cache_path: &StrictPath, content: &str, manifest: Manifest) -> Manifest {
+        let cache = ManifestCache {
+            key: Self::cache_key(content),
+            manifest,
+        };
+        if let Err(e) = Self::save_cache(cache_path, &cache) {
+            log::warn!("Unable to write manifest cache: {cache_path:?} - {e}");
+        }
+        cache.manifest
+    }
+
+    fn load_cached(path: &StrictPath, cache_path: &StrictPath) -> Result<Self, crate::prelude::AnyError> {
         if !path.exists() {
             return Ok(Self::default().initialize());
         }
         let content = Self::load_raw(path)?;
-        let key = format!("{}:{:x}", env!("CARGO_PKG_VERSION"), sha1::Sha1::digest(&content));
+        let key = Self::cache_key(&content);
         if let Ok(cache) = cache_path.try_read()
             && let Ok(cache) = serde_json::from_str::<ManifestCache>(&cache)
             && cache.key == key
@@ -475,14 +489,8 @@ impl Manifest {
             return Ok(cache.manifest);
         }
 
-        let cache = ManifestCache {
-            key,
-            manifest: Self::load_from_string(&content)?,
-        };
-        if let Err(e) = Self::save_cache(cache_path, &cache) {
-            log::warn!("Unable to write manifest cache: {cache_path:?} - {e}");
-        }
-        Ok(cache.manifest)
+        let manifest = Self::load_from_string(&content)?;
+        Ok(Self::save_cache_for_content(cache_path, &content, manifest))
     }
 
     /// Readers must never see a partial or mixed file, so publish a complete temporary file by rename.
@@ -615,18 +623,25 @@ impl Manifest {
                     log::error!("Unable to read manifest to string: {url} - {e}");
                     cannot_update()
                 })?;
-                if let Err(e) = Self::load_from_string(&manifest_string) {
-                    log::error!("Unable to parse manifest: {url} - {e}");
-                    return Err(Error::ManifestInvalid {
-                        why: e.to_string(),
-                        identifier: identifier.clone(),
-                    });
-                }
+                let manifest = match Self::load_from_string(&manifest_string) {
+                    Ok(manifest) => manifest,
+                    Err(e) => {
+                        log::error!("Unable to parse manifest: {url} - {e}");
+                        return Err(Error::ManifestInvalid {
+                            why: e.to_string(),
+                            identifier: identifier.clone(),
+                        });
+                    }
+                };
 
                 path.write_with_content(&manifest_string).map_err(|e| {
                     log::error!("Unable to write manifest: {url} -> {path:?} - {e}");
                     cannot_update()
                 })?;
+
+                if primary {
+                    Self::save_cache_for_content(&Self::cache_path(), &manifest_string, manifest);
+                }
 
                 let new_etag = res
                     .headers()
@@ -783,7 +798,9 @@ impl Manifest {
                     stored.wine_prefix = custom.wine_prefix;
                 }
                 Integration::Extend => {
-                    stored.alias = custom.alias;
+                    if custom.alias.is_some() {
+                        stored.alias = custom.alias;
+                    }
                     for item in custom.files {
                         stored.files.entry(item).or_default();
                     }
@@ -1389,6 +1406,7 @@ game:
             integration: Integration::Override,
             alias: Some("other".to_string()),
             prefer_alias: false,
+            retention: None,
             files: vec!["<home>/save.dat".to_string()],
             registry: vec![r"HKEY_CURRENT_USER\Software\Game".to_string()],
             install_dir: vec!["GameDir".to_string()],
@@ -1436,6 +1454,7 @@ game:
             integration: Integration::Override,
             alias: Some("other".to_string()),
             prefer_alias: false,
+            retention: None,
             files: vec!["<home>/save.dat".to_string()],
             registry: vec![r"HKEY_CURRENT_USER\Software\Game".to_string()],
             install_dir: vec!["GameDir".to_string()],
@@ -1449,6 +1468,7 @@ game:
             integration: Integration::Override,
             alias: None,
             prefer_alias: false,
+            retention: None,
             files: vec!["<home>/ignored.dat".to_string()],
             registry: vec![],
             install_dir: vec![],
@@ -1952,6 +1972,7 @@ game:
             integration: Integration::Extend,
             alias: Some(s("other")),
             prefer_alias: false,
+            retention: None,
             files: vec![s("<home>/existing.dat"), s("<home>/extra.dat")],
             registry: vec![s(r"HKEY_CURRENT_USER\Software\New")],
             install_dir: vec![s("NewDir")],
@@ -1995,6 +2016,17 @@ game:
             },
             manifest.0["game"],
         );
+
+        // Extending an aliased entry with alias: None preserves the existing alias.
+        manifest.add_custom_game(CustomGame {
+            name: s("game"),
+            integration: Integration::Extend,
+            alias: None,
+            files: vec![s("<home>/more.dat")],
+            ..Default::default()
+        });
+        assert_eq!(Some(s("other")), manifest.0["game"].alias);
+        assert!(manifest.0["game"].files.contains_key("<home>/more.dat"));
     }
 
     #[test]
@@ -2248,6 +2280,24 @@ secondary-game:
             "manifest-https___example.com_data.yaml",
             Manifest::file_name_for("https://example.com/data", false),
         );
+    }
+
+    #[test]
+    fn save_cache_for_content_populates_cache_hit_for_load_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let content = "game:\n  files:\n    <home>/save.dat: {}\n";
+        yaml.write_with_content(content).unwrap();
+
+        let parsed = Manifest::load_from_string(content).unwrap();
+        let returned = Manifest::save_cache_for_content(&cache, content, parsed.clone());
+        assert_eq!(parsed, returned);
+        assert!(cache.exists());
+
+        let stored: ManifestCache = serde_json::from_str(&cache.try_read().unwrap()).unwrap();
+        assert_eq!(Manifest::cache_key(content), stored.key);
+        assert_eq!(parsed, stored.manifest);
+        assert_eq!(parsed, Manifest::load_cached(&yaml, &cache).unwrap());
     }
 
     #[test]

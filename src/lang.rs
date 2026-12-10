@@ -835,6 +835,11 @@ impl Translator {
         translate("button-exit")
     }
 
+    /// Not translated because the configured language is unknown when the config is invalid.
+    pub fn reset_all_settings_button(&self) -> String {
+        "Reset all settings".to_string()
+    }
+
     pub fn show_button(&self) -> String {
         translate("button-show")
     }
@@ -879,6 +884,20 @@ impl Translator {
 
     pub fn config_is_invalid(&self, why: &str) -> String {
         format!("{}\n{}", translate("config-is-invalid"), why)
+    }
+
+    /// Not translated because the configured language is unknown when the config is invalid.
+    pub fn confirm_reset_config(&self, error: &Error) -> String {
+        format!(
+            "{}\n\nReset all settings to default? You will have to redo any customized configuration you had. The invalid file will be moved to {}.",
+            self.handle_error(error),
+            crate::resource::config::Config::INVALID_FILE,
+        )
+    }
+
+    /// Not translated because the configured language is unknown when the config is invalid.
+    pub fn config_reset(&self) -> String {
+        "Default settings have been saved. Please review the configuration before trying again.".to_string()
     }
 
     pub fn manifest_is_invalid(&self, why: &str, identifier: Option<&str>) -> String {
@@ -1207,14 +1226,8 @@ impl Translator {
         translate("field-redirects")
     }
 
-    pub fn backup_retention(&self) -> String {
-        translate("backup-retention")
-    }
-
-    pub fn use_global_limit(&self, value: u8) -> String {
-        let mut args = FluentArgs::new();
-        args.set("value", value);
-        translate_args("use-global-limit", &args)
+    pub fn override_retention(&self) -> String {
+        translate("override-retention")
     }
 
     pub fn full_retention(&self) -> String {

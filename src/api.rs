@@ -255,7 +255,7 @@ impl Ludusavi {
                     &scan_info,
                     &chrono::Utc::now(),
                     &self.config.backup.format,
-                    self.config.backup.retention_for(name),
+                    self.config.retention_for(name),
                     self.config.backup.only_constructive,
                 )
             };
@@ -338,7 +338,7 @@ impl Ludusavi {
         let backup_id = backup.as_ref().map(|x| BackupId::Named(x.clone()));
 
         let games_specified = !games.is_empty();
-        let games = evaluate_games(self.manifest.primary_titles(), games, &self.title_finder)?;
+        let games = evaluate_games(self.layout.restorable_game_set(), games, &self.title_finder)?;
 
         let prefix_candidates =
             semantic::PrefixCandidates::scan(&self.config, &self.manifest, &self.title_finder, &games);
@@ -723,6 +723,14 @@ mod tests {
     }
 
     #[test]
+    fn load_rejects_zero_full_retention() {
+        crate::resource::with_temp_config_dir(|dir| {
+            write_file(&dir.joined("config.yaml"), b"backup:\n  retention: { full: 0 }\n");
+            assert!(matches!(Ludusavi::load(), Err(Error::ConfigInvalid { .. })));
+        });
+    }
+
+    #[test]
     fn back_up_preview_and_final_refresh_state() {
         let tmp = tempfile::tempdir().unwrap();
         let root = StrictPath::from(tmp.path());
@@ -807,12 +815,12 @@ mod tests {
         ]);
         let mut config = make_config(root.joined("backups"));
         config.backup.retention = Retention::new(1, 1);
-        config
-            .backup
-            .retention_overrides
-            .entry(s("Alpha"))
-            .or_default()
-            .differential = Some(0);
+        config.custom_games.push(crate::resource::config::CustomGame {
+            name: s("Alpha"),
+            integration: crate::resource::config::Integration::Extend,
+            retention: Some(Retention::new(1, 0)),
+            ..Default::default()
+        });
         let mut api = Ludusavi::new(config, manifest);
 
         for data in [b"v1", b"v2"] {
@@ -963,11 +971,7 @@ mod tests {
 
         let manifest = make_manifest(vec![("Game 1", game_with_file(&save)), ("Game 2", Game::default())]);
         let mut config = make_config(backup_dir);
-        config.backup.retention = Retention {
-            full: 1,
-            differential: 1,
-            force_new_full: false,
-        };
+        config.backup.retention = Retention::new(1, 1);
         let mut api = Ludusavi::new(config, manifest);
 
         // Named backup requires exactly 1 game (rejects 0 and 2+).
@@ -1104,11 +1108,7 @@ mod tests {
             ),
         ]);
         let mut config = make_config(backup_dir);
-        config.backup.retention = Retention {
-            full: 1,
-            differential: 1,
-            force_new_full: false,
-        };
+        config.backup.retention = Retention::new(1, 1);
         let mut api = Ludusavi::new(config, manifest);
 
         // Errors before any backups exist:
@@ -1221,5 +1221,34 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(vec![s("Game 1")], by_alias.keys().cloned().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn restore_all_includes_backed_up_games_absent_from_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let save = root.joined("saves/removed-game/save.txt");
+        let backup_dir = root.joined("backups");
+        write_file(&save, b"backed-up-data");
+
+        let manifest = make_manifest(vec![("Removed From Manifest", game_with_file(&save))]);
+        let mut api = Ludusavi::new(make_config(backup_dir.clone()), manifest);
+        api.back_up(parameters::BackUp {
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Remove live save and restore using an empty manifest (game is no longer in manifest).
+        save.remove().unwrap();
+        let mut restore_api = Ludusavi::new(make_config(backup_dir), Manifest::default());
+        let out = restore_api
+            .restore(parameters::Restore {
+                finality: Finality::Final,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(out.games.contains_key("Removed From Manifest"));
+        assert_eq!(b"backed-up-data", read_file(&save).as_slice());
     }
 }

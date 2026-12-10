@@ -34,10 +34,37 @@ pub const ERROR_ICON: text_input::Icon<iced::Font> = text_input::Icon {
 };
 
 #[derive(Clone, Debug, Default)]
+pub struct LoadedManifest {
+    pub primary: Manifest,
+    pub extended: Manifest,
+}
+
+impl LoadedManifest {
+    pub fn load(config: &config::Config) -> Result<Self, Error> {
+        let primary = Manifest::load()?;
+        let extended = if config.manifest.enable {
+            primary.clone().with_extensions(config)
+        } else {
+            Manifest::default().with_extensions(config)
+        };
+        Ok(Self { primary, extended })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Flags {
     pub update_manifest: bool,
     pub custom_game: Option<String>,
     pub start_in_tray: bool,
+}
+
+impl Flags {
+    pub fn to_activation(&self) -> crate::gui::single_instance::Activation {
+        crate::gui::single_instance::Activation {
+            custom_game: self.custom_game.clone(),
+            show_window: !self.start_in_tray,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +187,7 @@ pub enum Message {
     Ignore,
     Activate(crate::gui::single_instance::Activation),
     CloseRequested,
+    WindowOpened(iced::window::Id),
     WindowResized(iced::Size),
     WindowClosed(iced::window::Id),
     InitTray {
@@ -193,13 +221,24 @@ pub enum Message {
     UpdateManifest {
         force: bool,
     },
-    ManifestUpdated(Vec<Result<Option<ManifestUpdate>, Error>>),
+    ManifestUpdated {
+        updates: Vec<Result<Option<ManifestUpdate>, Error>>,
+        force: bool,
+    },
+    ManifestLoaded {
+        generation: u64,
+        result: Option<Result<Box<LoadedManifest>, Error>>,
+    },
     Backup(BackupPhase),
     Watch(WatchEvent),
     Restore(RestorePhase),
     ValidateBackups(ValidatePhase),
     CancelOperation,
     FindRoots,
+    FoundRoots {
+        roots: Option<Vec<Root>>,
+        startup: bool,
+    },
     ConfirmAddMissingRoots(Vec<Root>),
     SwitchScreen(Screen),
     ToggleGameListEntryExpanded {
@@ -277,7 +316,6 @@ pub enum Message {
     RcloneMonitor(rclone_monitor::Event),
     FinalizeRemote(Remote),
     EditedModalField(ModalField),
-    ApplyGameRetention,
     ModalChangePage(usize),
     ShowCustomGame {
         name: String,
@@ -305,17 +343,20 @@ impl Message {
                     EditAction::Change(i, crate::path::render_pathbuf(&path)),
                     Some(RedirectEditActionField::Target),
                 ),
-                BrowseSubject::CustomGameFile(i, j) => config::Event::CustomGameFile(
-                    i,
-                    EditAction::Change(j, globetter::Pattern::escape(&crate::path::render_pathbuf(&path))),
-                ),
-                BrowseSubject::BackupFilterIgnoredPath(i) => {
-                    config::Event::BackupFilterIgnoredPath(EditAction::Change(i, crate::path::render_pathbuf(&path)))
+                BrowseSubject::CustomGameFile(i, j) => {
+                    return Self::picked_custom_game_path(i, j, &crate::path::render_pathbuf(&path));
                 }
+                BrowseSubject::BackupFilterIgnoredPath(i) => config::Event::BackupFilterIgnoredPath(
+                    EditAction::Change(i, globset::escape(&crate::path::render_pathbuf(&path))),
+                ),
             }
             .into(),
             None => Message::Ignore,
         }
+    }
+
+    pub fn picked_custom_game_path(game: usize, row: usize, path: &str) -> Self {
+        config::Event::CustomGameFile(game, EditAction::Change(row, globetter::Pattern::escape(path))).into()
     }
 
     pub fn browsed_file(subject: BrowseFileSubject, choice: Option<std::path::PathBuf>) -> Self {
@@ -711,7 +752,7 @@ impl Operation {
             Operation::Idle => None,
             Operation::Backup { active_games, .. } => Some(active_games),
             Operation::Restore { active_games, .. } => Some(active_games),
-            Operation::ValidateBackups { .. } => None,
+            Operation::ValidateBackups { active_games, .. } => Some(active_games),
             Operation::Cloud { .. } => None,
         }
     }
@@ -765,6 +806,7 @@ pub enum BrowseFileSubject {
     RootLutrisDatabase(usize),
     SecondaryManifest(usize),
     CustomGameExecutable(usize, usize),
+    CustomGameFile(usize, usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -892,7 +934,6 @@ impl From<Screen> for ScrollSubject {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameAction {
-    Retention,
     Customize,
     PreviewBackup,
     Backup { confirm: bool },
@@ -921,7 +962,6 @@ impl GameAction {
                 ScanKind::Backup => {
                     options.push(Self::PreviewBackup);
                     options.push(Self::Backup { confirm: true });
-                    options.push(Self::Retention);
                 }
                 ScanKind::Restore => {
                     options.push(Self::PreviewRestore);
@@ -963,7 +1003,6 @@ impl GameAction {
                 }
             }
             GameAction::PreviewBackup | GameAction::PreviewRestore => Icon::Refresh,
-            GameAction::Retention => Icon::Settings,
             GameAction::Customize => Icon::Edit,
             GameAction::Wiki => Icon::Language,
             GameAction::Comment => Icon::Comment,
@@ -992,7 +1031,6 @@ impl ToString for GameAction {
                     TRANSLATOR.restore_button_no_confirmation()
                 }
             }
-            Self::Retention => TRANSLATOR.backup_retention(),
             Self::Customize => TRANSLATOR.customize_button(),
             Self::Wiki => TRANSLATOR.pcgamingwiki(),
             Self::Comment => TRANSLATOR.comment_button(),
@@ -1235,6 +1273,7 @@ mod tests {
         for mut op in [
             Operation::new_backup(Finality::Preview, None),
             Operation::new_restore(Finality::Preview, None),
+            Operation::new_validate_backups(),
         ] {
             assert_eq!(op.active_games().map(|x| x.len()), Some(0));
             op.add_active_game("g1".to_string());
@@ -1286,15 +1325,10 @@ mod tests {
             vec![
                 GameAction::PreviewBackup,
                 GameAction::Backup { confirm: true },
-                GameAction::Retention,
                 GameAction::Customize,
                 GameAction::MakeAlias,
                 GameAction::Wiki,
             ]
-        );
-
-        assert!(
-            GameAction::options(ScanKind::Backup, false, true, true, false, false).contains(&GameAction::Retention)
         );
 
         // Backup ignores has_backups and locked; operating hides Preview/Backup; customized hides Customize; invented hides Wiki.
@@ -1345,10 +1379,12 @@ mod tests {
             Message::Ignore
         ));
 
-        let glob_path = PathBuf::from("/games/my [1]*?/saves");
+        let glob_path = PathBuf::from("/games/my [1]*?{a}/saves");
         let raw = crate::path::render_pathbuf(&glob_path);
-        let escaped = globetter::Pattern::escape(&raw);
-        assert_ne!(raw, escaped);
+        let escaped_globetter = globetter::Pattern::escape(&raw);
+        let escaped_globset = globset::escape(&raw);
+        assert_ne!(raw, escaped_globetter);
+        assert_ne!(escaped_globetter, escaped_globset);
 
         assert!(matches!(
             Message::browsed_dir(BrowseSubject::BackupTarget, Some(glob_path.clone())),
@@ -1360,11 +1396,11 @@ mod tests {
         ));
         assert!(matches!(
             Message::browsed_dir(BrowseSubject::Root(2), Some(glob_path.clone())),
-            Message::Config { event: config::Event::Root(EditAction::Change(2, p)) } if p == escaped
+            Message::Config { event: config::Event::Root(EditAction::Change(2, p)) } if p == escaped_globetter
         ));
         assert!(matches!(
             Message::browsed_dir(BrowseSubject::CustomGameFile(1, 3), Some(glob_path.clone())),
-            Message::Config { event: config::Event::CustomGameFile(1, EditAction::Change(3, p)) } if p == escaped
+            Message::Config { event: config::Event::CustomGameFile(1, EditAction::Change(3, p)) } if p == escaped_globetter
         ));
         assert!(matches!(
             Message::browsed_dir(BrowseSubject::RedirectSource(0), Some(glob_path.clone())),
@@ -1382,7 +1418,7 @@ mod tests {
             Message::browsed_dir(BrowseSubject::BackupFilterIgnoredPath(4), Some(glob_path.clone())),
             Message::Config {
                 event: config::Event::BackupFilterIgnoredPath(EditAction::Change(4, p))
-            } if p == raw
+            } if p == escaped_globset
         ));
 
         let file_path = PathBuf::from("/tools/rclone");
@@ -1392,6 +1428,7 @@ mod tests {
             BrowseFileSubject::RootLutrisDatabase(0),
             BrowseFileSubject::SecondaryManifest(1),
             BrowseFileSubject::CustomGameExecutable(2, 3),
+            BrowseFileSubject::CustomGameFile(2, 3),
         ] {
             assert!(matches!(
                 Message::browsed_file(subject.clone(), Some(file_path.clone())),

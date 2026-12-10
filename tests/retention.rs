@@ -15,10 +15,9 @@ fn explicit_full_limit_keeps_the_custom_games_differential_override() {
         "roots": [],
         "backup": {
             "path": target,
-            "retention": {"full": 3, "differential": 0},
-            "retentionOverrides": {"Game": {"full": 2, "differential": 1}}
+            "retention": {"full": 3, "differential": 0}
         },
-        "customGames": [{"name": "Game", "files": [save]}]
+        "customGames": [{"name": "Game", "files": [save], "retention": {"full": 2, "differential": 1}}]
     });
     fs::write(root.join("config.yaml"), serde_yaml::to_string(&config).unwrap()).unwrap();
 

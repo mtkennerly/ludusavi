@@ -55,6 +55,43 @@ pub fn alert_with_error(games: &[String], gui: bool, force: bool, msg: &str, err
     )
 }
 
+pub fn confirm_reset_config(gui: bool, msg: &str) -> Result<bool, Error> {
+    let defaults = TRANSLATOR.reset_all_settings_button();
+    let exit = TRANSLATOR.exit_button();
+
+    if gui {
+        let choice = matches!(
+            rfd::MessageDialog::new()
+                .set_title(TRANSLATOR.app_name())
+                .set_description(msg)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(rfd::MessageButtons::OkCancelCustom(exit, defaults.clone()))
+                .show(),
+            rfd::MessageDialogResult::Custom(raw) if raw == defaults
+        );
+        log::debug!("User responded: {}", choice);
+        Ok(choice)
+    } else {
+        let options = [&exit, &defaults];
+        match dialoguer::Select::new()
+            .with_prompt(msg)
+            .items(&options)
+            .default(0)
+            .interact()
+        {
+            Ok(index) => {
+                let choice = index == 1;
+                log::debug!("User responded: {} -> {}", index, choice);
+                Ok(choice)
+            }
+            Err(err) => {
+                log::error!("Unable to request confirmation: {:?}", err);
+                Err(Error::CliUnableToRequestConfirmation)
+            }
+        }
+    }
+}
+
 pub fn alert(games: &[String], gui: bool, force: bool, msg: &str) -> Result<(), Error> {
     log::debug!("Showing alert to user (GUI={}, force={}): {}", gui, force, msg);
     if gui {
@@ -85,7 +122,7 @@ pub fn confirm_with_question(
     question: &str,
 ) -> Result<bool, Error> {
     if force || preview {
-        _ = alert(games, gui, force, msg);
+        _ = alert(games, gui, true, msg);
         return Ok(true);
     }
 
@@ -253,6 +290,10 @@ mod tests {
         assert_eq!(
             Ok(true),
             confirm_with_question(&[], false, true, false, "Notice", "Proceed?"),
+        );
+        assert_eq!(
+            Ok(true),
+            confirm_with_question(&[], false, false, true, "Notice", "Proceed?"),
         );
     }
 

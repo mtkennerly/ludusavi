@@ -7,6 +7,14 @@ mod testing;
 
 pub(crate) const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
 
+/// Opt out of RivaTuner Statistics Server (RTSS) hooking and overlay injection on Windows.
+/// Users can still override this with `ForceHooking=1` in an RTSS profile.
+#[cfg(target_os = "windows")]
+#[used]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static RTSSHooksCompatibility: u32 = 0;
+
 use self::gui::Flags;
 use ludusavi::{
     cloud,
@@ -68,6 +76,16 @@ fn prepare_logging(debug: bool) -> Result<flexi_logger::LoggerHandle, flexi_logg
 
 /// Based on: https://github.com/Traverse-Research/panic-log/blob/874a61b24a8bc8f9b07f9c26dc10b13cbc2622f9/src/lib.rs#L26
 /// Modified to flush a provided log handle.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        msg
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.as_str()
+    } else {
+        ""
+    }
+}
+
 fn prepare_panic_hook(handle: Option<flexi_logger::LoggerHandle>) {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -83,7 +101,7 @@ fn prepare_panic_hook(handle: Option<flexi_logger::LoggerHandle>) {
         } else {
             "<unknown location>".to_owned()
         };
-        let message = info.payload().downcast_ref::<&str>().unwrap_or(&"");
+        let message = panic_message(info.payload());
 
         let backtrace = std::backtrace::Backtrace::force_capture();
 
@@ -132,56 +150,70 @@ fn prepare_winit() {
 /// We have tried relaunching the program with a special environment variable,
 /// but that eventually raised a false positive from Windows Defender (`Win32/Wacapew.C!ml`).
 ///
-/// We may eventually want to try using a manifest to set `<consoleAllocationPolicy>`,
-/// but that is not yet widely available:
+/// ## Considerations
+/// In `assets/windows/manifest.xml`, we set `<consoleAllocationPolicy>detached</consoleAllocationPolicy>`
+/// so that Windows 11 24H2+ skips allocating a console window entirely when launched outside an
+/// existing terminal (e.g., double-clicking in Explorer), while still inheriting a parent console
+/// and preserving CUI shell-blocking behavior when run from a terminal:
 /// https://github.com/microsoft/terminal/blob/5383cb3a1bb8095e214f7d4da085ea4646db8868/doc/specs/%237335%20-%20Console%20Allocation%20Policy.md
 ///
-/// ## Considerations
-/// The current approach is to let the console appear and then immediately `FreeConsole`.
+/// Older Windows versions ignore `<consoleAllocationPolicy>`, and launching GUI mode from an
+/// existing terminal still inherits that terminal's console, so we still call `FreeConsole`
+/// as early as possible (before logging/UI setup).
 /// Previously, Windows Terminal wouldn't remove the console in that case,
 /// but that has been fixed: https://github.com/microsoft/terminal/issues/16174
 ///
 /// There was also an issue where asynchronous Rclone commands would fail to spawn
 /// ("The request is not supported (os error 50)"),
-/// but that has been solved by resetting the standard device handles:
-/// https://github.com/rust-lang/rust/issues/113277
+/// which is solved by resetting any standard device handles that pointed to the freed console
+/// (https://github.com/rust-lang/rust/issues/113277).
+/// We check `GetConsoleMode` beforehand so redirected file/pipe handles are preserved.
 ///
 /// Watch out for non-obvious code paths that may defeat detachment.
 /// flexi_logger's `colors` feature would cause the console to stick around
-/// if logging was enabled before detaching.
+/// if logging were enabled before detaching.
 #[cfg(target_os = "windows")]
-unsafe fn detach_console(debug: bool) {
+unsafe fn detach_console() -> Vec<&'static str> {
     unsafe {
         use windows::Win32::{
             Foundation::HANDLE,
-            System::Console::{FreeConsole, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle},
+            System::Console::{
+                CONSOLE_MODE, FreeConsole, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
+                STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+            },
         };
 
-        fn tell(msg: &str) {
-            eprintln!("{msg}");
-            log::error!("{}", msg);
-        }
+        let is_console_handle = |std_handle: STD_HANDLE| -> bool {
+            let Ok(handle) = GetStdHandle(std_handle) else {
+                return false;
+            };
+            if handle.is_invalid() {
+                return false;
+            }
+            let mut mode = CONSOLE_MODE::default();
+            GetConsoleMode(handle, &mut mode).is_ok()
+        };
+
+        let reset_stdin = is_console_handle(STD_INPUT_HANDLE);
+        let reset_stdout = is_console_handle(STD_OUTPUT_HANDLE);
+        let reset_stderr = is_console_handle(STD_ERROR_HANDLE);
 
         if FreeConsole().is_err() {
-            tell("Unable to detach the console");
-            debug_on_exit(debug);
-            std::process::exit(1);
+            return vec!["Unable to detach the console"];
         }
-        if SetStdHandle(STD_INPUT_HANDLE, HANDLE::default()).is_err() {
-            tell("Unable to reset stdin handle");
-            debug_on_exit(debug);
-            std::process::exit(1);
+
+        let mut errors = Vec::new();
+        if reset_stdin && SetStdHandle(STD_INPUT_HANDLE, HANDLE::default()).is_err() {
+            errors.push("Unable to reset stdin handle");
         }
-        if SetStdHandle(STD_OUTPUT_HANDLE, HANDLE::default()).is_err() {
-            tell("Unable to reset stdout handle");
-            debug_on_exit(debug);
-            std::process::exit(1);
+        if reset_stdout && SetStdHandle(STD_OUTPUT_HANDLE, HANDLE::default()).is_err() {
+            errors.push("Unable to reset stdout handle");
         }
-        if SetStdHandle(STD_ERROR_HANDLE, HANDLE::default()).is_err() {
-            tell("Unable to reset stderr handle");
-            debug_on_exit(debug);
-            std::process::exit(1);
+        if reset_stderr && SetStdHandle(STD_ERROR_HANDLE, HANDLE::default()).is_err() {
+            errors.push("Unable to reset stderr handle");
         }
+
+        errors
     }
 }
 
@@ -197,9 +229,51 @@ fn should_detach_console(sub: Option<&cli::parse::Subcommand>, env_debug: bool) 
     }
 }
 
+#[cfg(target_os = "windows")]
+fn maybe_detach_console(args: &Result<cli::parse::Cli, clap::Error>) -> Vec<&'static str> {
+    let env_debug = std::env::var_os(crate::prelude::ENV_DEBUG).is_some();
+    if args
+        .as_ref()
+        .is_ok_and(|x| should_detach_console(x.sub.as_ref(), env_debug))
+    {
+        unsafe { detach_console() }
+    } else {
+        Vec::new()
+    }
+}
+
+/// Load the config, offering to reset it to defaults if it is invalid.
+/// Returns `Ok(Some((config, was_reset)))` on success, `Ok(None)` if the user chose to exit,
+/// or `Err(error)` if the config is invalid and we couldn't or shouldn't prompt.
+fn load_config(gui: bool, force: bool) -> Result<Option<(resource::config::Config, bool)>, prelude::Error> {
+    use resource::{ResourceFile, SaveableResourceFile, config::Config};
+
+    let error = match Config::load() {
+        Ok(config) => return Ok(Some((config, false))),
+        Err(e) => e,
+    };
+    if force {
+        return Err(error);
+    }
+
+    let msg = TRANSLATOR.confirm_reset_config(&error);
+    match cli::ui::confirm_reset_config(gui, &msg) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(_) => return Err(error),
+    }
+
+    Config::archive_invalid().map_err(|e| prelude::Error::ConfigInvalid { why: e.to_string() })?;
+    let config = Config::default().initialize();
+    config.save();
+    Ok(Some((config, true)))
+}
+
 fn main() {
     let mut failed = false;
     let args = cli::parse();
+    #[cfg(target_os = "windows")]
+    let detach_errors = maybe_detach_console(&args);
 
     if let Some(config_dir) = args.as_ref().ok().and_then(|args| args.config.as_ref()) {
         *CONFIG_DIR.lock().unwrap() = Some(config_dir.clone());
@@ -218,6 +292,10 @@ fn main() {
 
     log::debug!("Version: {}", *VERSION);
     log::debug!("Invocation: {:?}", std::env::args());
+    #[cfg(target_os = "windows")]
+    for msg in detach_errors {
+        log::error!("{msg}");
+    }
 
     let args = match args {
         Ok(x) => x,
@@ -234,39 +312,47 @@ fn main() {
         }
     };
 
-    #[cfg(target_os = "windows")]
-    if should_detach_console(args.sub.as_ref(), std::env::var_os(crate::prelude::ENV_DEBUG).is_some()) {
-        unsafe {
-            detach_console(debug);
-        }
-    }
+    let sub = args.sub.unwrap_or(cli::parse::Subcommand::Gui {
+        custom_game: None,
+        tray: false,
+    });
+    let gui = sub.gui();
+    let force = sub.force();
 
-    match args.sub {
-        None => {
-            let flags = Flags {
-                update_manifest: !args.no_manifest_update,
-                custom_game: None,
-                start_in_tray: false,
-            };
-            gui::run(flags);
-        }
-        Some(cli::parse::Subcommand::Gui { custom_game, tray }) => {
+    match sub {
+        cli::parse::Subcommand::Gui { custom_game, tray } => {
             let flags = Flags {
                 update_manifest: !args.no_manifest_update,
                 custom_game,
                 start_in_tray: tray,
             };
-            gui::run(flags);
-        }
-        Some(sub) => {
-            let gui = sub.gui();
-            let force = sub.force();
 
-            if let Err(e) = cli::run(sub, args.no_manifest_update, args.try_manifest_update) {
+            match load_config(true, false) {
+                Ok(Some((config, _))) => gui::run(flags, config),
+                Ok(None) => failed = true,
+                Err(e) => {
+                    failed = true;
+                    cli::show_error(&[], &e, true, false);
+                }
+            }
+        }
+        sub => match load_config(gui, force) {
+            Ok(Some((config, false))) => {
+                if let Err(e) = cli::run(sub, args.no_manifest_update, args.try_manifest_update, config) {
+                    failed = true;
+                    cli::show_error(&[], &e, gui, force);
+                }
+            }
+            Ok(Some((_, true))) => {
+                failed = true;
+                let _ = cli::ui::alert(&[], gui, true, &TRANSLATOR.config_reset());
+            }
+            Ok(None) => failed = true,
+            Err(e) => {
                 failed = true;
                 cli::show_error(&[], &e, gui, force);
             }
-        }
+        },
     };
 
     flush_logger();
@@ -394,5 +480,16 @@ mod tests {
             names: vec![],
         };
         assert!(!should_detach_console(Some(&find), false));
+    }
+
+    #[test]
+    fn panic_message_handles_str_string_and_unknown_payloads() {
+        let static_msg: Box<dyn std::any::Any + Send> = Box::new("static boom");
+        let owned_msg: Box<dyn std::any::Any + Send> = Box::new(format!("formatted {}", 42));
+        let other: Box<dyn std::any::Any + Send> = Box::new(123u32);
+
+        assert_eq!("static boom", panic_message(&*static_msg));
+        assert_eq!("formatted 42", panic_message(&*owned_msg));
+        assert_eq!("", panic_message(&*other));
     }
 }

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{num::NonZeroU8, path::PathBuf};
 
 use crate::{
     cloud::WebDavProvider,
@@ -193,8 +193,8 @@ pub enum Subcommand {
         /// Maximum number of full backups to retain per game.
         /// Must be between 1 and 255 (inclusive).
         /// When not specified, this defers to the config file.
-        #[clap(long, value_parser = clap::value_parser!(u8).range(1..))]
-        full_limit: Option<u8>,
+        #[clap(long)]
+        full_limit: Option<NonZeroU8>,
 
         /// Maximum number of differential backups to retain per full backup.
         /// Must be between 0 and 255 (inclusive).
@@ -339,6 +339,23 @@ pub enum Subcommand {
         api: bool,
 
         /// Only report these specific games.
+        /// Alternatively supports stdin (one value per line).
+        #[clap()]
+        games: Vec<String>,
+    },
+    /// Validate the latest backup for each game
+    Validate {
+        /// Directory in which to find backups.
+        /// When unset, this defaults to the restore path from the config file.
+        #[clap(long, value_parser = parse_strict_path)]
+        path: Option<StrictPath>,
+
+        /// Print information to stdout in machine-readable JSON.
+        /// This replaces the default, human-readable output.
+        #[clap(long)]
+        api: bool,
+
+        /// Only validate these specific games.
         /// Alternatively supports stdin (one value per line).
         #[clap()]
         games: Vec<String>,
@@ -493,8 +510,8 @@ pub enum Subcommand {
         /// Maximum number of full backups to retain per game.
         /// Must be between 1 and 255 (inclusive).
         /// When not specified, this defers to the config file.
-        #[clap(long, value_parser = clap::value_parser!(u8).range(1..))]
-        full_limit: Option<u8>,
+        #[clap(long)]
+        full_limit: Option<NonZeroU8>,
 
         /// Maximum number of differential backups to retain per full backup.
         /// Must be between 0 and 255 (inclusive).
@@ -559,8 +576,8 @@ pub enum Subcommand {
         /// Maximum number of full backups to retain per game.
         /// Must be between 1 and 255 (inclusive).
         /// When not specified, this defers to the config file.
-        #[clap(long, value_parser = clap::value_parser!(u8).range(1..))]
-        full_limit: Option<u8>,
+        #[clap(long)]
+        full_limit: Option<NonZeroU8>,
 
         /// Maximum number of differential backups to retain per full backup.
         /// Must be between 0 and 255 (inclusive).
@@ -659,6 +676,7 @@ impl Subcommand {
         match self {
             Self::Backup { force, .. } => *force,
             Self::Restore { force, .. } => *force,
+            Self::Validate { .. } => false,
             Self::Complete { .. } => false,
             Self::Backups { .. } => false,
             Self::Find { .. } => false,
@@ -677,6 +695,7 @@ impl Subcommand {
         match self {
             Self::Backup { gui, .. } => *gui,
             Self::Restore { gui, .. } => *gui,
+            Self::Validate { .. } => false,
             Self::Complete { .. } => false,
             Self::Backups { .. } => false,
             Self::Find { .. } => false,
@@ -944,7 +963,7 @@ pub enum SchemaSubcommand {
     #[clap(about = "Schema for config.yaml")]
     Config,
     #[clap(
-        about = "Schema for general command output in --api mode (`backup`, `restore`, `backups`, `find`, `cloud upload`, `cloud download`)"
+        about = "Schema for general command output in --api mode (`backup`, `restore`, `validate`, `backups`, `find`, `cloud upload`, `cloud download`)"
     )]
     GeneralOutput,
 }
@@ -1104,7 +1123,7 @@ mod tests {
                     format: Some(BackupFormat::Zip),
                     compression: Some(ZipCompression::Bzip2),
                     compression_level: Some(5),
-                    full_limit: Some(1),
+                    full_limit: Some(NonZeroU8::MIN),
                     differential_limit: Some(2),
                     cloud_sync: true,
                     no_cloud_sync: false,
@@ -1333,6 +1352,14 @@ mod tests {
     }
 
     #[test]
+    fn rejects_cli_watch_with_full_limit_of_zero() {
+        check_args_err(
+            &["ludusavi", "watch", "--full-limit", "0"],
+            clap::error::ErrorKind::ValueValidation,
+        );
+    }
+
+    #[test]
     fn accepts_cli_restore_with_sort_variants() {
         let cases = [
             ("name", CliSort::Name),
@@ -1368,6 +1395,50 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn accepts_cli_validate_with_minimal_arguments() {
+        check_args(
+            &["ludusavi", "validate"],
+            Cli {
+                config: None,
+                no_manifest_update: false,
+                try_manifest_update: false,
+                debug: false,
+                sub: Some(Subcommand::Validate {
+                    path: None,
+                    api: false,
+                    games: vec![],
+                }),
+            },
+        );
+    }
+
+    #[test]
+    fn accepts_cli_validate_with_all_arguments() {
+        check_args(
+            &[
+                "ludusavi",
+                "validate",
+                "--path",
+                "tests/backup",
+                "--api",
+                "game1",
+                "game2",
+            ],
+            Cli {
+                config: None,
+                no_manifest_update: false,
+                try_manifest_update: false,
+                debug: false,
+                sub: Some(Subcommand::Validate {
+                    path: Some(StrictPath::relative(s("tests/backup"), Some(repo_raw()))),
+                    api: true,
+                    games: vec![s("game1"), s("game2")],
+                }),
+            },
+        );
     }
 
     #[test]
@@ -2402,6 +2473,7 @@ mod tests {
             (&["ludusavi", "backup", "--force", "--gui"], true, true),
             (&["ludusavi", "restore"], false, false),
             (&["ludusavi", "restore", "--force", "--gui"], true, true),
+            (&["ludusavi", "validate"], false, false),
             (&["ludusavi", "complete", "bash"], false, false),
             (&["ludusavi", "backups"], false, false),
             (&["ludusavi", "find"], false, false),

@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    num::NonZeroU8,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -12,8 +13,8 @@ use crate::{
         button,
         common::{
             AutomaticBackupOutcome, BackupPhase, BrowseFileSubject, BrowseSubject, Flags, GameAction, GameSelection,
-            LastAutomaticBackup, Message, Operation, RestorePhase, Screen, ScrollSubject, UndoSubject, ValidatePhase,
-            WatchEvent, WatchStatus,
+            LastAutomaticBackup, LoadedManifest, Message, Operation, RestorePhase, Screen, ScrollSubject, UndoSubject,
+            ValidatePhase, WatchEvent, WatchStatus,
         },
         modal::{self, CloudModalState, Modal, ModalField, ModalInputKind},
         notification::Notification,
@@ -79,15 +80,96 @@ pub enum SaveKind {
     Backup(String),
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct LoadedManifest {
-    pub primary: Manifest,
-    pub extended: Manifest,
-}
-
 pub struct OperationStep {
     title: String,
     task: Task<Message>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LoadOutcome<E> {
+    Stale,
+    Loaded,
+    Failed(E),
+    Aborted,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AsyncResource<T> {
+    value: T,
+    loading: bool,
+    loaded: bool,
+    generation: u64,
+}
+
+impl<T> AsyncResource<T> {
+    fn get(&self) -> &T {
+        &self.value
+    }
+
+    fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    fn has_attempted_load(&self) -> bool {
+        self.generation > 0
+    }
+
+    fn begin_load(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.loading = true;
+        self.generation
+    }
+
+    fn finish_load<E>(&mut self, generation: u64, result: Option<Result<T, E>>) -> LoadOutcome<E> {
+        if generation != self.generation {
+            return LoadOutcome::Stale;
+        }
+        self.loading = false;
+        match result {
+            Some(Ok(value)) => {
+                self.value = value;
+                self.loaded = true;
+                LoadOutcome::Loaded
+            }
+            Some(Err(err)) => LoadOutcome::Failed(err),
+            None => LoadOutcome::Aborted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WindowState {
+    #[default]
+    Closed,
+    Opening(iced::window::Id),
+    Open(iced::window::Id),
+}
+
+impl WindowState {
+    fn id(&self) -> Option<iced::window::Id> {
+        match self {
+            Self::Closed => None,
+            Self::Opening(id) | Self::Open(id) => Some(*id),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
+
+    fn is_opening(&self) -> bool {
+        matches!(self, Self::Opening(_))
+    }
+
+    fn take_id(&mut self) -> Option<iced::window::Id> {
+        let id = self.id();
+        *self = Self::Closed;
+        id
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -152,7 +234,7 @@ impl WatchState {
 pub struct App {
     flags: Flags,
     config: Config,
-    manifest: LoadedManifest,
+    manifest: AsyncResource<LoadedManifest>,
     cache: Cache,
     operation: Operation,
     screen: Screen,
@@ -166,6 +248,8 @@ pub struct App {
     progress: Progress,
     backups_to_restore: HashMap<String, BackupId>,
     updating_manifest: bool,
+    finding_roots: bool,
+    pending_activations: Vec<single_instance::Activation>,
     notify_on_single_game_scanned: Option<(String, Screen)>,
     manifest_notification: Option<Notification>,
     timed_notification: Option<Notification>,
@@ -178,7 +262,7 @@ pub struct App {
     modifiers: keyboard::Modifiers,
     jump_to_game_after_scan: Option<String>,
     watch: WatchState,
-    window_id: Option<iced::window::Id>,
+    window: WindowState,
     window_size: Option<iced::Size>,
     tray: Option<tray::Tray>,
 }
@@ -204,17 +288,27 @@ impl App {
     }
 
     fn show_modal(&mut self, modal: Modal) -> Task<Message> {
-        let replace = self
-            .modals
-            .last()
-            .map(|last| last.kind() == modal.kind() && !modal.stackable())
-            .unwrap_or(false);
+        let pos = if matches!(modal.variant(), modal::ModalVariant::Loading) {
+            self.modals.len()
+        } else {
+            self.modals
+                .iter()
+                .rposition(|m| !matches!(m.variant(), modal::ModalVariant::Loading))
+                .map_or(0, |i| i + 1)
+        };
+
+        let replace = pos > 0
+            && self
+                .modals
+                .get(pos - 1)
+                .is_some_and(|last| last.kind() == modal.kind() && !modal.stackable());
 
         if replace {
-            self.modals.pop();
+            self.modals[pos - 1] = modal;
+        } else {
+            self.modals.insert(pos, modal);
         }
 
-        self.modals.push(modal);
         self.reset_scroll_position(ScrollSubject::Modal);
         self.refresh_scroll_position()
     }
@@ -382,7 +476,7 @@ impl App {
                         games = Some(GameSelection::group(self.backup_screen.log.visible_games(
                             SCAN_KIND,
                             &self.config,
-                            &self.manifest.extended,
+                            &self.manifest.get().extended,
                             &self.backup_screen.duplicate_detector,
                         )));
                     } else {
@@ -457,7 +551,7 @@ impl App {
                 }
                 self.progress.start();
 
-                let mut manifest = self.manifest.primary.clone();
+                let mut manifest = self.manifest.get().primary.clone();
                 let config = self.config.clone();
                 let previewed_games = self.backup_screen.previewed_games.clone();
 
@@ -552,7 +646,6 @@ impl App {
                 let force_new_full = self.operation.should_force_new_full_backups();
 
                 for key in subjects {
-                    let retention = config.backup.retention_for(&key).with_force_new_full(force_new_full);
                     let game = manifest.0[&key].clone();
                     let config = config.clone();
                     let roots = roots.clone();
@@ -614,7 +707,7 @@ impl App {
                                         &scan_info,
                                         &chrono::Utc::now(),
                                         &config.backup.format,
-                                        retention,
+                                        config.retention_for(&key).with_force_new_full(force_new_full),
                                         config.backup.only_constructive,
                                     )
                                 } else {
@@ -900,7 +993,7 @@ impl App {
                         games = Some(GameSelection::group(self.restore_screen.log.visible_games(
                             SCAN_KIND,
                             &self.config,
-                            &self.manifest.extended,
+                            &self.manifest.get().extended,
                             &self.restore_screen.duplicate_detector,
                         )));
                     } else {
@@ -951,7 +1044,7 @@ impl App {
                     .config
                     .scan
                     .redirect_wine
-                    .then(|| (self.config.clone(), self.manifest.extended.clone()));
+                    .then(|| (self.config.clone(), self.manifest.get().extended.clone()));
 
                 self.progress.start();
 
@@ -1117,7 +1210,7 @@ impl App {
                         self.restore_screen.log.update_game(
                             scan_info,
                             backup_info,
-                            &self.config.backup.sort,
+                            &self.config.restore.sort,
                             &self.restore_screen.duplicate_detector,
                             &duplicates,
                             Some(*game_layout),
@@ -1267,12 +1360,8 @@ impl App {
                                     return (name, true);
                                 }
 
-                                let Some(layout) = layout.try_game_layout(&name) else {
-                                    return (name, false);
-                                };
-
                                 // TODO: Add an option to validate all backups at once.
-                                let valid = layout.validate(backup_id);
+                                let valid = layout.validate_game(&name, backup_id);
                                 (name, valid)
                             },
                             move |(game, valid)| Message::ValidateBackups(ValidatePhase::GameScanned { game, valid }),
@@ -1400,9 +1489,13 @@ impl App {
                 let revision = self.watch.monitor.revision();
 
                 if self.watch.needs_index_build() {
+                    if self.is_manifest_pending() {
+                        return Task::none();
+                    }
+
                     self.watch.scanning = true;
                     let config = self.config.clone();
-                    let mut manifest = self.manifest.primary.clone();
+                    let mut manifest = self.manifest.get().primary.clone();
                     return Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
@@ -1522,7 +1615,7 @@ impl App {
                         log::debug!("Skipping automatic backup for disabled game: {game}");
                         continue;
                     }
-                    if let Some(meta) = self.manifest.extended.0.get(&game) {
+                    if let Some(meta) = self.manifest.get().extended.0.get(&game) {
                         let has_backup = BackupLayout::new(self.config.backup.path.clone())
                             .game_layout(&game)
                             .has_backups();
@@ -1583,6 +1676,64 @@ impl App {
         }
     }
 
+    fn is_manifest_pending(&self) -> bool {
+        self.manifest.is_loading() || (!self.manifest.is_loaded() && self.updating_manifest)
+    }
+
+    fn is_ready_for_activations(&self) -> bool {
+        !self.is_manifest_pending() && !self.window.is_opening()
+    }
+
+    fn queue_or_apply_activation_actions(&mut self, activation: single_instance::Activation) -> Task<Message> {
+        if self.is_ready_for_activations() {
+            self.apply_activation_actions(activation)
+        } else {
+            self.pending_activations.push(activation);
+            Task::none()
+        }
+    }
+
+    fn flush_pending_activations(&mut self) -> Vec<Task<Message>> {
+        if !self.is_ready_for_activations() {
+            return vec![];
+        }
+        let pending = std::mem::take(&mut self.pending_activations);
+        pending
+            .into_iter()
+            .map(|activation| self.apply_activation_actions(activation))
+            .collect()
+    }
+
+    fn apply_activation_actions(&mut self, activation: single_instance::Activation) -> Task<Message> {
+        let mut tasks = vec![];
+        if let Some(custom_game) = activation.custom_game {
+            tasks.push(self.open_custom_game(custom_game));
+        }
+        Task::batch(tasks)
+    }
+
+    fn start_load_manifest(&mut self) -> Task<Message> {
+        let generation = self.manifest.begin_load();
+        let config = self.config.clone();
+
+        Task::perform(
+            async move { tokio::task::spawn_blocking(move || LoadedManifest::load(&config)).await },
+            move |join| match join {
+                Ok(result) => Message::ManifestLoaded {
+                    generation,
+                    result: Some(result.map(Box::new)),
+                },
+                Err(e) => {
+                    log::error!("Manifest load task failed: {e}");
+                    Message::ManifestLoaded {
+                        generation,
+                        result: None,
+                    }
+                }
+            },
+        )
+    }
+
     fn cancel_operation(&mut self) -> Task<Message> {
         self.operation_should_cancel
             .swap(true, std::sync::atomic::Ordering::Relaxed);
@@ -1604,6 +1755,7 @@ impl App {
                 integration: config::Integration::Override,
                 alias: standard.alias.clone(),
                 prefer_alias: false,
+                retention: None,
                 files: standard.files.keys().cloned().collect(),
                 registry: standard.registry.keys().cloned().collect(),
                 install_dir: standard.install_dir.keys().filter(|x| *x != &name).cloned().collect(),
@@ -1618,6 +1770,7 @@ impl App {
                 integration: config::Integration::Override,
                 alias: None,
                 prefer_alias: false,
+                retention: None,
                 files: vec![],
                 registry: vec![],
                 install_dir: vec![],
@@ -1629,7 +1782,7 @@ impl App {
     }
 
     fn customize_game(&mut self, name: String) -> Task<Message> {
-        let game = Self::make_custom_game(name, &self.manifest);
+        let game = Self::make_custom_game(name, self.manifest.get());
 
         self.text_histories.add_custom_game(&game);
         self.config.custom_games.push(game);
@@ -1650,6 +1803,7 @@ impl App {
             integration: config::Integration::Override,
             alias: Some(name),
             prefer_alias: true,
+            retention: None,
             files: vec![],
             registry: vec![],
             install_dir: vec![],
@@ -1685,7 +1839,7 @@ impl App {
                 self.text_histories.custom_games_search_game_name.push("");
             }
         } else {
-            let game = Self::make_custom_game(custom_game.clone(), &self.manifest);
+            let game = Self::make_custom_game(custom_game.clone(), self.manifest.get());
             if !self.custom_games_screen.filter.qualifies(&game) {
                 self.custom_games_screen.filter.reset();
                 self.text_histories.custom_games_search_game_name.push("");
@@ -1705,6 +1859,22 @@ impl App {
         })
     }
 
+    fn find_missing_roots(config: Config, startup: bool) -> Task<Message> {
+        Task::perform(
+            async move { tokio::task::spawn_blocking(move || config.find_missing_roots()).await },
+            move |join| match join {
+                Ok(roots) => Message::FoundRoots {
+                    roots: Some(roots),
+                    startup,
+                },
+                Err(e) => {
+                    log::error!("Find missing roots task failed: {e}");
+                    Message::FoundRoots { roots: None, startup }
+                }
+            },
+        )
+    }
+
     fn update_manifest(
         config: config::ManifestConfig,
         cache: cache::Manifests,
@@ -1715,9 +1885,12 @@ impl App {
             async move {
                 tokio::task::spawn_blocking(move || Manifest::update(config, cache, force, network_security)).await
             },
-            |join| match join {
-                Ok(x) => Message::ManifestUpdated(x),
-                Err(_) => Message::Ignore,
+            move |join| match join {
+                Ok(updates) => Message::ManifestUpdated { updates, force },
+                Err(e) => {
+                    log::error!("Manifest update task failed: {e}");
+                    Message::ManifestUpdated { updates: vec![], force }
+                }
             },
         )
     }
@@ -1800,67 +1973,23 @@ impl App {
         })
     }
 
-    pub fn new(flags: Flags) -> (Self, Task<Message>) {
-        let mut errors = vec![];
+    pub fn new(flags: Flags, mut config: Config) -> (Self, Task<Message>) {
         let mut commands = vec![];
-
         let mut modals: Vec<Modal> = vec![];
 
-        let mut config = match Config::load() {
-            Ok(x) => x,
-            Err(x) => {
-                errors.push(x);
-                let _ = Config::archive_invalid();
-                Config::default()
-            }
-        };
-        let mut cache = Cache::load().unwrap_or_default().migrate_config(&mut config);
+        let cache = Cache::load().unwrap_or_default().migrate_config(&mut config);
         TRANSLATOR.set_language(config.language);
 
-        let manifest = if Manifest::path().exists() {
-            match Manifest::load() {
-                Ok(y) => LoadedManifest {
-                    primary: y.clone(),
-                    extended: y.with_extensions(&config),
-                },
-                Err(e) => {
-                    errors.push(e);
-                    LoadedManifest::default()
-                }
-            }
-        } else {
-            if flags.update_manifest {
-                modals.push(Modal::UpdatingManifest);
-            }
-            LoadedManifest::default()
-        };
+        let manifest_exists = Manifest::path().exists();
+        let should_load_manifest = manifest_exists || !config.manifest.enable;
 
-        if !errors.is_empty() {
-            modals.push(Modal::Errors { errors });
-        } else {
-            let missing: Vec<_> = config
-                .find_missing_roots()
-                .iter()
-                .filter(|x| !cache.has_root(x))
-                .cloned()
-                .collect();
-            if !missing.is_empty() {
-                cache.add_roots(&missing);
-                cache.save();
-                modals.push(Modal::ConfirmAddMissingRoots(missing));
-            }
+        if should_load_manifest {
+            modals.push(Modal::Loading);
+        } else if flags.update_manifest {
+            modals.push(Modal::UpdatingManifest);
         }
 
         let text_histories = TextHistories::new(&config);
-
-        if flags.update_manifest {
-            commands.push(Self::update_manifest(
-                config.manifest.clone(),
-                cache.manifests.clone(),
-                false,
-                config.runtime.network_security,
-            ));
-        }
 
         if config.release.check && cache.should_check_app_update() {
             commands.push(Task::future(async move {
@@ -1871,15 +2000,15 @@ impl App {
         }
 
         let watch = WatchState::new(&config.backup.automatic);
-        let custom_game = flags.custom_game.clone();
         let start_in_tray = flags.start_in_tray;
+        let activation = flags.to_activation();
         let tray = (config.runtime.close_to_tray || start_in_tray).then(tray::Tray::default);
 
         let mut app = Self {
             backup_screen: screen::Backup::new(&config, &cache),
             restore_screen: screen::Restore::new(&config, &cache),
             config,
-            manifest,
+            manifest: AsyncResource::default(),
             cache,
             modals,
             updating_manifest: flags.update_manifest,
@@ -1890,19 +2019,32 @@ impl App {
             ..Self::default()
         };
 
+        if should_load_manifest {
+            commands.push(app.start_load_manifest());
+        }
+
+        commands.push(Self::find_missing_roots(app.config.clone(), true));
+
+        if app.flags.update_manifest {
+            commands.push(Self::update_manifest(
+                app.config.manifest.clone(),
+                app.cache.manifests.clone(),
+                false,
+                app.config.runtime.network_security,
+            ));
+        }
+
         if start_in_tray {
-            if let Some(custom_game) = custom_game {
-                commands.push(app.open_custom_game(custom_game));
-            }
             commands.push(Task::done(Message::InitTray { startup: true }));
         } else {
-            let after_open = custom_game
-                .map(|game| app.open_custom_game(game))
-                .unwrap_or_else(Task::none);
-            commands.push(app.open_or_focus_window(after_open));
+            commands.push(app.open_or_focus_window(Task::none()));
             if app.tray.is_some() {
                 commands.push(Task::done(Message::InitTray { startup: false }));
             }
+        }
+
+        if activation.has_actions() {
+            commands.push(app.queue_or_apply_activation_actions(activation));
         }
 
         log::debug!("Config on startup: {:?}", app.config);
@@ -1915,7 +2057,7 @@ impl App {
             self.tray = None;
         }
 
-        if let Some(id) = self.window_id {
+        if let Some(id) = self.window.id() {
             Task::batch([
                 iced::window::minimize(id, false),
                 iced::window::gain_focus(id),
@@ -1923,9 +2065,15 @@ impl App {
             ])
         } else {
             let (id, open) = iced::window::open(crate::gui::window_settings(self.window_size));
-            self.window_id = Some(id);
+            self.window = WindowState::Opening(id);
             let mut after = Some(after_open);
-            open.then(move |id| Task::batch([iced::window::gain_focus(id), after.take().unwrap_or_else(Task::none)]))
+            open.then(move |id| {
+                Task::batch([
+                    iced::window::gain_focus(id),
+                    Task::done(Message::WindowOpened(id)),
+                    after.take().unwrap_or_else(Task::none),
+                ])
+            })
         }
     }
 
@@ -1938,7 +2086,7 @@ impl App {
         } else {
             self.exiting = true;
             let mut tasks = vec![self.show_modal(Modal::Exiting), self.cancel_operation()];
-            if self.window_id.is_none() {
+            if self.window.is_closed() {
                 tasks.push(self.open_or_focus_window(Task::none()));
             }
             Task::batch(tasks)
@@ -1958,24 +2106,27 @@ impl App {
             Message::Ignore => Task::none(),
             Message::Activate(activation) => {
                 log::info!("Activated by another Ludusavi instance: {activation:?}");
-                if !activation.show_window {
-                    return match activation.custom_game {
-                        Some(custom_game) => self.open_custom_game(custom_game),
-                        None => Task::none(),
+                let mut tasks = vec![];
+
+                if activation.show_window {
+                    let reopening = self.window.is_closed();
+                    let after_open = if reopening && !activation.has_actions() {
+                        self.refresh_scroll_position()
+                    } else {
+                        Task::none()
                     };
+                    tasks.push(self.open_or_focus_window(after_open));
                 }
 
-                let reopening = self.window_id.is_none();
-                let after_open = match activation.custom_game {
-                    Some(custom_game) => self.open_custom_game(custom_game),
-                    None if reopening => self.refresh_scroll_position(),
-                    None => Task::none(),
-                };
-                self.open_or_focus_window(after_open)
+                if activation.has_actions() {
+                    tasks.push(self.queue_or_apply_activation_actions(activation));
+                }
+
+                Task::batch(tasks)
             }
             Message::CloseRequested => {
                 if self.config.runtime.close_to_tray && self.tray.as_ref().is_some_and(tray::Tray::is_active) {
-                    if let Some(id) = self.window_id.take() {
+                    if let Some(id) = self.window.take_id() {
                         log::debug!("Closing window to system tray");
                         return iced::window::close(id);
                     }
@@ -1984,13 +2135,20 @@ impl App {
                     self.exit(true)
                 }
             }
+            Message::WindowOpened(id) => {
+                if self.window.id() == Some(id) {
+                    self.window = WindowState::Open(id);
+                    return Task::batch(self.flush_pending_activations());
+                }
+                Task::none()
+            }
             Message::WindowResized(size) => {
                 self.window_size = Some(size);
                 Task::none()
             }
             Message::WindowClosed(id) => {
-                if self.window_id == Some(id) {
-                    self.window_id = None;
+                if self.window.id() == Some(id) {
+                    self.window = WindowState::Closed;
                 }
                 Task::none()
             }
@@ -1998,14 +2156,14 @@ impl App {
                 if let Some(tray) = &mut self.tray {
                     tray.start(tray::Labels::current())
                         .map(move |result| Message::TrayInitialized { startup, result })
-                } else if startup && self.window_id.is_none() {
+                } else if startup && self.window.is_closed() {
                     self.open_or_focus_window(Task::none())
                 } else {
                     Task::none()
                 }
             }
             Message::TrayInitialized { startup, result } => {
-                if startup && result == tray::InitResult::Unavailable && self.window_id.is_none() {
+                if startup && result == tray::InitResult::Unavailable && self.window.is_closed() {
                     log::warn!("Starting with visible window because system tray is unavailable");
                     return self.open_or_focus_window(Task::none());
                 }
@@ -2013,7 +2171,7 @@ impl App {
             }
             Message::Tray(event) => match event {
                 tray::Event::Show => {
-                    let after_open = if self.window_id.is_none() {
+                    let after_open = if self.window.is_closed() {
                         self.refresh_scroll_position()
                     } else {
                         Task::none()
@@ -2541,11 +2699,20 @@ impl App {
                         }
                         _ => {}
                     },
-                    config::Event::FullRetention(value) => {
-                        self.config.backup.retention.full = value;
+                    config::Event::CustomGameRetention(index, enabled) => {
+                        self.config.custom_games[index].retention = enabled.then_some(self.config.backup.retention);
                     }
-                    config::Event::DiffRetention(value) => {
-                        self.config.backup.retention.differential = value;
+                    config::Event::FullRetention(game, value) => {
+                        if let Some(retention) = self.config.retention_mut(game)
+                            && let Some(value) = NonZeroU8::new(value)
+                        {
+                            retention.full = value;
+                        }
+                    }
+                    config::Event::DiffRetention(game, value) => {
+                        if let Some(retention) = self.config.retention_mut(game) {
+                            retention.differential = value;
+                        }
                     }
                     config::Event::BackupFormat(format) => {
                         self.config.backup.format.chosen = format;
@@ -2662,7 +2829,7 @@ impl App {
                 Task::none()
             }
             Message::UpdateManifest { force } => {
-                if self.updating_manifest {
+                if self.updating_manifest || self.manifest.is_loading() {
                     return Task::none();
                 }
 
@@ -2675,15 +2842,20 @@ impl App {
                     self.config.runtime.network_security,
                 )
             }
-            Message::ManifestUpdated(updates) => {
+            Message::ManifestUpdated { updates, force } => {
                 self.updating_manifest = false;
-                self.manifest_notification = None;
                 let mut errors = vec![];
+                let mut any_modified = false;
+                let mut updated_cache = false;
 
                 for update in updates {
                     match update {
                         Ok(Some(update)) => {
+                            if update.modified {
+                                any_modified = true;
+                            }
                             self.cache.update_manifest(update);
+                            updated_cache = true;
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -2692,25 +2864,53 @@ impl App {
                     }
                 }
 
-                self.save_cache();
-
-                match Manifest::load() {
-                    Ok(x) => {
-                        self.manifest = LoadedManifest {
-                            primary: x.clone(),
-                            extended: x.with_extensions(&self.config),
-                        };
-                        self.invalidate_watch_index();
-                    }
-                    Err(e) => {
-                        errors.push(e);
-                    }
+                if updated_cache {
+                    self.save_cache();
                 }
 
-                let mut tasks = vec![self.close_specific_modal(modal::Kind::UpdatingManifest)];
+                let should_reload =
+                    any_modified || force || (!self.manifest.has_attempted_load() && Manifest::path().exists());
+
+                let mut tasks = vec![];
+                if should_reload {
+                    tasks.push(self.start_load_manifest());
+                } else if !self.manifest.is_loading() {
+                    self.manifest_notification = None;
+                    tasks.push(self.close_specific_modal(modal::Kind::Loading));
+                    tasks.push(self.close_specific_modal(modal::Kind::UpdatingManifest));
+                    tasks.extend(self.flush_pending_activations());
+                }
+
                 if !errors.is_empty() {
                     tasks.push(self.show_modal(Modal::Errors { errors }));
                 }
+
+                Task::batch(tasks)
+            }
+            Message::ManifestLoaded { generation, result } => {
+                let outcome = self.manifest.finish_load(generation, result.map(|r| r.map(|x| *x)));
+                if matches!(outcome, LoadOutcome::Stale) {
+                    return Task::none();
+                }
+
+                let mut tasks = vec![self.close_specific_modal(modal::Kind::Loading)];
+
+                if !self.updating_manifest {
+                    self.manifest_notification = None;
+                    tasks.push(self.close_specific_modal(modal::Kind::UpdatingManifest));
+                }
+
+                match outcome {
+                    LoadOutcome::Loaded => {
+                        self.invalidate_watch_index();
+                    }
+                    LoadOutcome::Failed(e) => {
+                        tasks.push(self.show_error(e));
+                    }
+                    LoadOutcome::Aborted | LoadOutcome::Stale => {}
+                }
+
+                tasks.extend(self.flush_pending_activations());
 
                 Task::batch(tasks)
             }
@@ -2721,9 +2921,32 @@ impl App {
             Message::CancelOperation => self.cancel_operation(),
             Message::ShowGameNotes { game, notes } => self.show_modal(Modal::GameNotes { game, notes }),
             Message::FindRoots => {
-                let missing = self.config.find_missing_roots();
+                if self.finding_roots {
+                    return Task::none();
+                }
+                self.finding_roots = true;
+                Self::find_missing_roots(self.config.clone(), false)
+            }
+            Message::FoundRoots { roots, startup } => {
+                if !startup {
+                    self.finding_roots = false;
+                }
+                let Some(roots) = roots else {
+                    return Task::none();
+                };
+
+                let missing: Vec<_> = roots
+                    .into_iter()
+                    .filter(|x| !startup || !self.cache.has_root(x))
+                    .filter(|x| !self.config.has_root(x))
+                    .collect();
+
                 if missing.is_empty() {
-                    self.show_modal(Modal::NoMissingRoots)
+                    if startup {
+                        Task::none()
+                    } else {
+                        self.show_modal(Modal::NoMissingRoots)
+                    }
                 } else {
                     self.cache.add_roots(&missing);
                     self.save_cache();
@@ -2929,6 +3152,9 @@ impl App {
             }),
             Message::SelectedFile(subject, path) => {
                 match subject {
+                    BrowseFileSubject::CustomGameFile(i, j) => {
+                        return self.update(Message::picked_custom_game_path(i, j, path.raw()));
+                    }
                     BrowseFileSubject::RcloneExecutable => {
                         self.text_histories.rclone_executable.push(path.raw());
                         self.config.apps.rclone.path = path;
@@ -2959,7 +3185,7 @@ impl App {
                         for name in self.backup_screen.log.visible_games(
                             ScanKind::Backup,
                             &self.config,
-                            &self.manifest.extended,
+                            &self.manifest.get().extended,
                             &self.backup_screen.duplicate_detector,
                         ) {
                             self.config.enable_game_for_backup(&name);
@@ -2969,7 +3195,7 @@ impl App {
                         for name in self.restore_screen.log.visible_games(
                             ScanKind::Restore,
                             &self.config,
-                            &self.manifest.extended,
+                            &self.manifest.get().extended,
                             &self.restore_screen.duplicate_detector,
                         ) {
                             self.config.enable_game_for_restore(&name);
@@ -2992,7 +3218,7 @@ impl App {
                         for name in self.backup_screen.log.visible_games(
                             ScanKind::Backup,
                             &self.config,
-                            &self.manifest.extended,
+                            &self.manifest.get().extended,
                             &self.backup_screen.duplicate_detector,
                         ) {
                             self.config.disable_game_for_backup(&name);
@@ -3002,7 +3228,7 @@ impl App {
                         for name in self.restore_screen.log.visible_games(
                             ScanKind::Restore,
                             &self.config,
-                            &self.manifest.extended,
+                            &self.manifest.get().extended,
                             &self.restore_screen.duplicate_detector,
                         ) {
                             self.config.disable_game_for_restore(&name);
@@ -3037,13 +3263,15 @@ impl App {
                 let path = match subject {
                     BrowseSubject::BackupTarget => self.config.backup.path.clone(),
                     BrowseSubject::RestoreSource => self.config.restore.path.clone(),
-                    BrowseSubject::Root(i) => self.config.roots[i].path().clone(),
+                    BrowseSubject::Root(i) => self.config.roots[i].path().unescaped_glob(),
                     BrowseSubject::RedirectSource(i) => self.config.redirects[i].source.clone(),
                     BrowseSubject::RedirectTarget(i) => self.config.redirects[i].target.clone(),
                     BrowseSubject::CustomGameFile(i, j) => {
-                        StrictPath::new(self.config.custom_games[i].files[j].clone())
+                        StrictPath::new(self.config.custom_games[i].files[j].clone()).unescaped_glob()
                     }
-                    BrowseSubject::BackupFilterIgnoredPath(i) => self.config.backup.filter.ignored_paths[i].clone(),
+                    BrowseSubject::BackupFilterIgnoredPath(i) => {
+                        self.config.backup.filter.ignored_paths[i].unescaped_glob()
+                    }
                 };
 
                 match path.parent_if_file() {
@@ -3053,6 +3281,9 @@ impl App {
             }
             Message::OpenFileSubject(subject) => {
                 let path = match subject {
+                    BrowseFileSubject::CustomGameFile(i, j) => {
+                        return self.update(Message::OpenDirSubject(BrowseSubject::CustomGameFile(i, j)));
+                    }
                     BrowseFileSubject::RcloneExecutable => self.config.apps.rclone.path.clone(),
                     BrowseFileSubject::RootLutrisDatabase(i) => {
                         let Root::Lutris(root) = &self.config.roots[i] else {
@@ -3285,16 +3516,6 @@ impl App {
                         })
                     }
                 }
-                GameAction::Retention => self.show_modal(Modal::GameRetention {
-                    limits: self
-                        .config
-                        .backup
-                        .retention_overrides
-                        .get(&game)
-                        .copied()
-                        .unwrap_or_default(),
-                    game,
-                }),
                 GameAction::Customize => self.customize_game(game),
                 GameAction::Wiki => Self::open_wiki(game),
                 GameAction::Comment => self.toggle_backup_comment_editor(game),
@@ -3493,30 +3714,8 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ApplyGameRetention => {
-                if let Some(Modal::GameRetention { game, limits }) = self.modals.last() {
-                    if *limits == config::RetentionOverride::default() {
-                        self.config.backup.retention_overrides.remove(game);
-                    } else {
-                        self.config.backup.retention_overrides.insert(game.clone(), *limits);
-                    }
-                    self.save_config();
-                    return self.close_modal();
-                }
-                Task::none()
-            }
             Message::EditedModalField(field) => {
                 match field {
-                    ModalField::FullRetention(value) => {
-                        if let Some(Modal::GameRetention { limits, .. }) = self.modals.last_mut() {
-                            limits.full = value.and_then(std::num::NonZeroU8::new);
-                        }
-                    }
-                    ModalField::DifferentialRetention(value) => {
-                        if let Some(Modal::GameRetention { limits, .. }) = self.modals.last_mut() {
-                            limits.differential = value;
-                        }
-                    }
                     ModalField::Url(new) => {
                         self.text_histories.modal.url.push(&new);
                     }
@@ -3695,27 +3894,27 @@ impl App {
             .push(match self.screen {
                 Screen::Backup => self.backup_screen.view(
                     &self.config,
-                    &self.manifest.extended,
+                    &self.manifest.get().extended,
                     &self.operation,
                     &self.text_histories,
                     &self.modifiers,
                 ),
                 Screen::Restore => self.restore_screen.view(
                     &self.config,
-                    &self.manifest.extended,
+                    &self.manifest.get().extended,
                     &self.operation,
                     &self.text_histories,
                     &self.modifiers,
                 ),
                 Screen::CustomGames => self.custom_games_screen.view(
                     &self.config,
-                    &self.manifest.extended,
+                    &self.manifest.get().extended,
                     !self.operation.idle(),
                     &self.text_histories,
                     &self.modifiers,
                 ),
                 Screen::Other => screen::other(
-                    self.updating_manifest,
+                    self.updating_manifest || self.manifest.is_loading(),
                     &self.config,
                     &self.cache,
                     &self.operation,
@@ -3753,47 +3952,6 @@ mod tests {
         gui::game_list::GameListEntry,
         scan::{Duplication, ScanChange, ScanInfo, ScannedFile},
     };
-
-    #[test]
-    fn game_retention_changes_are_staged_until_confirmed_and_reset_independently() {
-        let mut app = App::default();
-        let open = Message::GameAction {
-            action: GameAction::Retention,
-            game: "Game".into(),
-        };
-        let full = |x| Message::EditedModalField(ModalField::FullRetention(x));
-        let diff = |x| Message::EditedModalField(ModalField::DifferentialRetention(x));
-        let _ = app.update(open.clone());
-        let _ = app.update(full(Some(3)));
-        let _ = app.update(Message::CloseModal);
-        assert!(app.config.backup.retention_overrides.is_empty());
-        assert!(!app.pending_save.contains_key(&SaveKind::Config));
-
-        let _ = app.update(open.clone());
-        let _ = app.update(full(Some(1)));
-        let _ = app.update(diff(Some(0)));
-        let confirm = app.modals.last().unwrap().message(&app.text_histories).unwrap();
-        let _ = app.update(confirm);
-        assert!(app.modals.is_empty());
-        assert!(app.pending_save.contains_key(&SaveKind::Config));
-        app.config.backup.retention = config::Retention {
-            full: 4,
-            differential: 2,
-            force_new_full: false,
-        };
-        assert_eq!(config::Retention::default(), app.config.backup.retention_for("Game"));
-
-        let _ = app.update(open.clone());
-        let _ = app.update(full(None));
-        let _ = app.update(Message::ApplyGameRetention);
-        assert_eq!(4, app.config.backup.retention_for("Game").full);
-        assert_eq!(0, app.config.backup.retention_for("Game").differential);
-        let _ = app.update(open);
-        let _ = app.update(diff(None));
-        let _ = app.update(Message::ApplyGameRetention);
-        assert!(app.config.backup.retention_overrides.is_empty());
-        assert_eq!(app.config.backup.retention, app.config.backup.retention_for("Game"));
-    }
 
     #[test]
     fn clearing_duplicates_filter_restores_visible_games_after_disabling_all_matches() {
@@ -3838,7 +3996,7 @@ mod tests {
                     ScanKind::Backup => (&app.backup_screen.log, &app.backup_screen.duplicate_detector),
                     ScanKind::Restore => (&app.restore_screen.log, &app.restore_screen.duplicate_detector),
                 };
-                log.visible_games(scan_kind, &app.config, &app.manifest.extended, detector)
+                log.visible_games(scan_kind, &app.config, &app.manifest.get().extended, detector)
             };
             let _ = app.update(Message::FilterDuplicates {
                 scan_kind,
@@ -4127,14 +4285,14 @@ mod tests {
             startup: true,
             result: tray::InitResult::Ready,
         });
-        assert!(app.window_id.is_none());
+        assert!(app.window.is_closed());
 
         // A secondary `--tray` activation does not open the window (even with `--custom-game`).
         let _ = app.update(Message::Activate(single_instance::Activation {
             custom_game: Some("My Custom Game".to_string()),
             show_window: false,
         }));
-        assert!(app.window_id.is_none());
+        assert!(app.window.is_closed());
         assert_eq!(app.screen, Screen::CustomGames);
         assert!(app.config.custom_games.iter().any(|x| x.name == "My Custom Game"));
 
@@ -4144,7 +4302,7 @@ mod tests {
             startup: true,
             result: tray::InitResult::Unavailable,
         });
-        let id = app.window_id.expect("fallback window should open");
+        let id = app.window.id().expect("fallback window should open");
         assert!(app.tray.is_none());
 
         // Resizing remembers window dimensions; closing clears the active window id.
@@ -4153,21 +4311,21 @@ mod tests {
         assert_eq!(app.window_size, Some(size));
 
         let _ = app.update(Message::WindowClosed(id));
-        assert!(app.window_id.is_none());
+        assert!(app.window.is_closed());
 
         // With `close_to_tray` enabled, reopening from tray keeps the tray active.
         app.config.runtime.close_to_tray = true;
         app.tray = Some(tray::Tray::default());
         let _ = app.update(Message::Tray(tray::Event::Show));
-        let reopened = app.window_id.expect("tray Show should reopen window");
+        let reopened = app.window.id().expect("tray Show should reopen window");
         assert!(app.tray.is_some());
         let _ = app.update(Message::WindowClosed(reopened));
-        assert!(app.window_id.is_none());
+        assert!(app.window.is_closed());
 
         // With `close_to_tray` disabled, reopening from tray removes the temporary tray.
         app.config.runtime.close_to_tray = false;
         let _ = app.update(Message::Activate(single_instance::Activation::default()));
-        assert!(app.window_id.is_some());
+        assert!(!app.window.is_closed());
         assert!(app.tray.is_none());
 
         // Disabling close-to-tray updates config, drops tray, and queues save.
@@ -4538,6 +4696,40 @@ mod tests {
     }
 
     #[test]
+    fn picking_a_custom_game_file_preserves_literal_names_and_undoes_to_the_typed_glob() {
+        use crate::gui::undoable::Action;
+
+        let mut app = App::default();
+        for event in [
+            config::Event::CustomGame(EditAction::Add),
+            config::Event::CustomGame(EditAction::Add),
+            config::Event::CustomGameFile(1, EditAction::Add),
+            config::Event::CustomGameFile(1, EditAction::Add),
+            config::Event::CustomGameFile(1, EditAction::Add),
+            config::Event::CustomGameFile(1, EditAction::Change(2, "saves/*.ini".into())),
+        ] {
+            let _ = app.update(Message::Config { event });
+        }
+        app.pending_save.clear();
+
+        let subject = BrowseFileSubject::CustomGameFile(1, 2);
+        let _ = app.update(Message::browsed_file(subject.clone(), None));
+        assert_eq!("saves/*.ini", app.config.custom_games[1].files[2]);
+        assert!(!app.pending_save.contains_key(&SaveKind::Config));
+
+        let path = "saves/client [1].ini";
+        let _ = app.update(Message::browsed_file(subject, Some(path.into())));
+        let selected = &app.config.custom_games[1].files[2];
+        assert_eq!("saves/client [[]1[]].ini", selected);
+        assert_eq!(path, StrictPath::new(selected).unescaped_glob().raw());
+        assert_eq!(selected, &app.text_histories.custom_games[1].files[2].current());
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+
+        let _ = app.update(Message::UndoRedo(Action::Undo, UndoSubject::CustomGameFile(1, 2)));
+        assert_eq!("saves/*.ini", app.config.custom_games[1].files[2]);
+    }
+
+    #[test]
     fn undo_redo_handles_lutris_database_modal_fields_and_custom_game_executable() {
         use crate::{gui::undoable::Action, resource::manifest::Store};
 
@@ -4647,6 +4839,43 @@ mod tests {
     }
 
     #[test]
+    fn customize_seeds_and_resets_both_retention_limits_together() {
+        use config::Event;
+
+        let mut app = App::default();
+        let global = config::Retention {
+            full: NonZeroU8::new(4).unwrap(),
+            differential: 2,
+            ..Default::default()
+        };
+        app.config.backup.retention = global;
+        let _ = app.update(Message::GameAction {
+            action: GameAction::Customize,
+            game: "Game".into(),
+        });
+        assert_eq!(None, app.config.custom_games[0].retention);
+        let _ = app.update(Event::CustomGameRetention(0, true).into());
+        assert_eq!(Some(global), app.config.custom_games[0].retention);
+
+        let _ = app.update(Event::FullRetention(Some(0), 3).into());
+        let _ = app.update(Event::FullRetention(Some(0), 0).into());
+        let _ = app.update(Event::DiffRetention(Some(0), 0).into());
+        assert_eq!(
+            global.with_limits(NonZeroU8::new(3), Some(0)),
+            app.config.retention_for("Game")
+        );
+        assert_eq!(global, app.config.backup.retention);
+        let _ = app.update(Event::FullRetention(None, 5).into());
+        let _ = app.update(Event::CustomGameRetention(0, false).into());
+        assert_eq!(None, app.config.custom_games[0].retention);
+        assert_eq!(
+            global.with_limits(NonZeroU8::new(5), None),
+            app.config.retention_for("Game")
+        );
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+    }
+
+    #[test]
     fn custom_game_helpers_create_alias_and_open_respecting_filter() {
         use crate::resource::manifest;
 
@@ -4676,6 +4905,7 @@ mod tests {
                 integration: config::Integration::Override,
                 alias: Some("Chrono Alias".to_string()),
                 prefer_alias: false,
+                retention: None,
                 files: vec!["<base>/save.dat".to_string()],
                 registry: vec!["HKEY_CURRENT_USER/Software/Chrono".to_string()],
                 install_dir: vec!["ChronoAlt".to_string()],
@@ -4696,7 +4926,10 @@ mod tests {
 
         // `customize_game_as_alias` adds a prefer_alias entry, invalidates watch, queues save, and switches screen.
         let mut app = App {
-            manifest,
+            manifest: AsyncResource {
+                value: manifest,
+                ..Default::default()
+            },
             ..App::default()
         };
         let _ = app.update(Message::GameAction {
@@ -5317,5 +5550,412 @@ mod tests {
         assert!(!app.operation_should_cancel.load(Ordering::Relaxed));
         assert!(app.notify_on_single_game_scanned.is_none());
         assert!(app.watch.active_backup.is_none());
+    }
+
+    #[test]
+    fn handle_restore_game_scanned_uses_restore_sort_order() {
+        use crate::resource::config::{Sort, SortKey};
+
+        let mut app = App {
+            operation: Operation::new_restore(Finality::Preview, None),
+            ..Default::default()
+        };
+        app.config.backup.sort = Sort {
+            key: SortKey::Name,
+            reversed: false,
+        };
+        app.config.restore.sort = Sort {
+            key: SortKey::Name,
+            reversed: true,
+        };
+
+        let make_scan = |name: &str| ScanInfo {
+            game_name: name.to_string(),
+            found_files: HashMap::from([(
+                StrictPath::from(format!("/{name}.sav").as_str()),
+                ScannedFile {
+                    size: 1,
+                    hash: "h".to_string(),
+                    original_path: Some(StrictPath::from(format!("/{name}.sav").as_str())),
+                    change: ScanChange::New,
+                    ..Default::default()
+                },
+            )]),
+            backup: Some(crate::scan::layout::Backup::Full(Default::default())),
+            has_backups: true,
+            ..Default::default()
+        };
+
+        for name in ["Alpha", "Zeta"] {
+            app.operation_steps_active += 1;
+            let _ = app.update(Message::Restore(RestorePhase::GameScanned {
+                scan_info: Some(make_scan(name)),
+                backup_info: None,
+                game_layout: Box::default(),
+            }));
+        }
+
+        let names: Vec<_> = app
+            .restore_screen
+            .log
+            .entries
+            .iter()
+            .map(|e| e.scan_info.game_name.as_str())
+            .collect();
+        assert_eq!(vec!["Zeta", "Alpha"], names);
+    }
+
+    #[test]
+    fn async_resource_tracks_generations_and_outcomes() {
+        let mut resource = AsyncResource::<String>::default();
+        assert!(!resource.is_loading());
+        assert!(!resource.is_loaded());
+        assert!(!resource.has_attempted_load());
+
+        let gen1 = resource.begin_load();
+        assert_eq!(gen1, 1);
+        assert!(resource.is_loading());
+        assert!(resource.has_attempted_load());
+
+        let gen2 = resource.begin_load();
+        assert_eq!(gen2, 2);
+
+        // Stale completion is ignored without clearing `loading`.
+        assert_eq!(
+            resource.finish_load::<&str>(gen1, Some(Ok("stale".to_string()))),
+            LoadOutcome::Stale,
+        );
+        assert!(resource.is_loading());
+        assert!(!resource.is_loaded());
+
+        // Matching completion updates value and marks loaded.
+        assert_eq!(
+            resource.finish_load::<&str>(gen2, Some(Ok("fresh".to_string()))),
+            LoadOutcome::Loaded,
+        );
+        assert!(!resource.is_loading());
+        assert!(resource.is_loaded());
+        assert_eq!(resource.get(), "fresh");
+
+        // Failure and abort clear `loading` while keeping previously loaded value.
+        let gen3 = resource.begin_load();
+        assert_eq!(
+            resource.finish_load(gen3, Some(Err("boom"))),
+            LoadOutcome::Failed("boom")
+        );
+        assert!(!resource.is_loading());
+        assert_eq!(resource.get(), "fresh");
+
+        let gen4 = resource.begin_load();
+        assert_eq!(resource.finish_load::<&str>(gen4, None), LoadOutcome::Aborted);
+        assert!(!resource.is_loading());
+    }
+
+    #[test]
+    fn manifest_updated_skips_reload_when_unmodified_and_reloads_when_modified_or_forced() {
+        use crate::resource::manifest::ManifestUpdate;
+
+        let url = "https://example.com/manifest.yaml".to_string();
+        let now = chrono::Utc::now();
+
+        // Already loaded (generation 1): `Ok(None)` does not reload or schedule a cache save.
+        let mut app = App {
+            updating_manifest: true,
+            manifest: AsyncResource {
+                loaded: true,
+                generation: 1,
+                ..Default::default()
+            },
+            manifest_notification: Some(Notification::new("updating".to_string())),
+            modals: vec![Modal::UpdatingManifest],
+            ..Default::default()
+        };
+        let _ = app.update(Message::ManifestUpdated {
+            updates: vec![Ok(None)],
+            force: false,
+        });
+        assert!(!app.updating_manifest);
+        assert!(!app.manifest.is_loading());
+        assert_eq!(app.manifest.generation, 1);
+        assert!(app.manifest_notification.is_none());
+        assert!(app.modals.is_empty());
+        assert!(!app.pending_save.contains_key(&SaveKind::Cache));
+
+        // 304 Not Modified (`modified: false`, `force: false`): updates cache metadata without reloading.
+        app.updating_manifest = true;
+        let _ = app.update(Message::ManifestUpdated {
+            updates: vec![Ok(Some(ManifestUpdate {
+                url: url.clone(),
+                etag: Some("etag-1".to_string()),
+                timestamp: now,
+                modified: false,
+            }))],
+            force: false,
+        });
+        assert!(!app.updating_manifest);
+        assert!(!app.manifest.is_loading());
+        assert_eq!(app.manifest.generation, 1);
+        assert!(app.pending_save.contains_key(&SaveKind::Cache));
+        assert_eq!(
+            app.cache.manifests.get(&url).and_then(|x| x.etag.as_deref()),
+            Some("etag-1"),
+        );
+
+        // Modified download (`modified: true`): triggers background reload and keeps modal/notification until loaded.
+        app.updating_manifest = true;
+        app.manifest_notification = Some(Notification::new("updating".to_string()));
+        app.modals.push(Modal::UpdatingManifest);
+        let _ = app.update(Message::ManifestUpdated {
+            updates: vec![Ok(Some(ManifestUpdate {
+                url: url.clone(),
+                etag: Some("etag-2".to_string()),
+                timestamp: now,
+                modified: true,
+            }))],
+            force: false,
+        });
+        assert!(!app.updating_manifest);
+        assert!(app.manifest.is_loading());
+        assert_eq!(app.manifest.generation, 2);
+        assert!(app.manifest_notification.is_some());
+        assert_eq!(app.modals, vec![Modal::UpdatingManifest]);
+
+        // Manual refresh (`force: true`) triggers reload even when unmodified.
+        app.manifest.loading = false;
+        app.updating_manifest = true;
+        let _ = app.update(Message::ManifestUpdated {
+            updates: vec![Ok(Some(ManifestUpdate {
+                url,
+                etag: Some("etag-2".to_string()),
+                timestamp: now,
+                modified: false,
+            }))],
+            force: true,
+        });
+        assert!(!app.updating_manifest);
+        assert!(app.manifest.is_loading());
+        assert_eq!(app.manifest.generation, 3);
+    }
+
+    #[test]
+    fn manifest_loaded_ignores_stale_generation_closes_loading_modal_and_opens_pending_custom_game() {
+        use crate::resource::manifest;
+
+        let mut loaded = LoadedManifest::default();
+        loaded.extended.0.insert(
+            "Chrono".to_string(),
+            manifest::Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), Default::default())]),
+                ..Default::default()
+            },
+        );
+
+        let mut app = App {
+            manifest: AsyncResource {
+                loading: true,
+                generation: 2,
+                ..Default::default()
+            },
+            manifest_notification: Some(Notification::new("updating".to_string())),
+            modals: vec![Modal::NoMissingRoots, Modal::Loading],
+            ..Default::default()
+        };
+        app.config.backup.automatic.enabled = true;
+
+        // Watch tick waits while manifest load is pending.
+        let _ = app.update(Message::Watch(WatchEvent::Tick));
+        assert!(!app.watch.scanning);
+
+        // Activation with custom game defers until manifest loads.
+        let activation = single_instance::Activation {
+            custom_game: Some("Chrono".to_string()),
+            show_window: false,
+        };
+        let _ = app.update(Message::Activate(activation.clone()));
+        assert!(app.config.custom_games.is_empty());
+        assert_eq!(app.pending_activations, vec![activation]);
+
+        // Stale generation is ignored and keeps the loading modal up.
+        let _ = app.update(Message::ManifestLoaded {
+            generation: 1,
+            result: Some(Ok(Box::new(LoadedManifest::default()))),
+        });
+        assert!(app.manifest.is_loading());
+        assert!(!app.manifest.is_loaded());
+        assert_eq!(app.modals, vec![Modal::NoMissingRoots, Modal::Loading]);
+        assert!(app.config.custom_games.is_empty());
+
+        // Matching generation applies manifest, removes only Modal::Loading, and flushes pending activation.
+        let _ = app.update(Message::ManifestLoaded {
+            generation: 2,
+            result: Some(Ok(Box::new(loaded))),
+        });
+        assert!(!app.manifest.is_loading());
+        assert!(app.manifest.is_loaded());
+        assert!(app.watch.index_dirty);
+        assert!(app.manifest_notification.is_none());
+        assert_eq!(app.modals, vec![Modal::NoMissingRoots]);
+        assert!(app.pending_activations.is_empty());
+        assert_eq!(app.screen, Screen::CustomGames);
+        assert_eq!(app.config.custom_games.len(), 1);
+        assert_eq!(app.config.custom_games[0].name, "Chrono");
+        assert_eq!(app.config.custom_games[0].files, vec!["<base>/save.dat"]);
+    }
+
+    #[test]
+    fn pending_activation_waits_for_window_open_when_manifest_loads_first() {
+        use crate::resource::manifest;
+
+        let mut loaded = LoadedManifest::default();
+        loaded.extended.0.insert(
+            "Chrono".to_string(),
+            manifest::Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), Default::default())]),
+                ..Default::default()
+            },
+        );
+
+        let window_id = iced::window::Id::unique();
+        let mut app = App {
+            manifest: AsyncResource {
+                loading: true,
+                generation: 1,
+                ..Default::default()
+            },
+            window: WindowState::Opening(window_id),
+            modals: vec![Modal::Loading],
+            ..Default::default()
+        };
+
+        let activation = single_instance::Activation {
+            custom_game: Some("Chrono".to_string()),
+            show_window: true,
+        };
+        let _ = app.queue_or_apply_activation_actions(activation.clone());
+        assert_eq!(app.pending_activations, vec![activation.clone()]);
+
+        // Manifest finishes before window finishes opening: modal closes, but activation waits for WindowOpened.
+        let _ = app.update(Message::ManifestLoaded {
+            generation: 1,
+            result: Some(Ok(Box::new(loaded))),
+        });
+        assert!(app.modals.is_empty());
+        assert_eq!(app.pending_activations, vec![activation]);
+        assert!(app.config.custom_games.is_empty());
+
+        // Window finishes opening: pending activation runs with the loaded manifest.
+        let _ = app.update(Message::WindowOpened(window_id));
+        assert_eq!(app.window, WindowState::Open(window_id));
+        assert!(app.pending_activations.is_empty());
+        assert_eq!(app.screen, Screen::CustomGames);
+        assert_eq!(app.config.custom_games.len(), 1);
+        assert_eq!(app.config.custom_games[0].name, "Chrono");
+        assert_eq!(app.config.custom_games[0].files, vec!["<base>/save.dat"]);
+    }
+
+    #[test]
+    fn manifest_load_error_closes_loading_modal_shows_error_and_opens_pending_custom_game() {
+        let mut app = App {
+            manifest: AsyncResource {
+                loading: true,
+                generation: 1,
+                ..Default::default()
+            },
+            manifest_notification: Some(Notification::new("updating".to_string())),
+            modals: vec![Modal::Loading],
+            ..Default::default()
+        };
+
+        let _ = app.queue_or_apply_activation_actions(single_instance::Activation {
+            custom_game: Some("Unknown".to_string()),
+            show_window: false,
+        });
+        assert!(app.config.custom_games.is_empty());
+
+        let _ = app.update(Message::ManifestLoaded {
+            generation: 1,
+            result: Some(Err(Error::ManifestInvalid {
+                why: "bad yaml".to_string(),
+                identifier: None,
+            })),
+        });
+        assert!(!app.manifest.is_loading());
+        assert!(!app.manifest.is_loaded());
+        assert!(app.manifest_notification.is_none());
+        assert!(app.pending_activations.is_empty());
+        assert_eq!(app.config.custom_games.len(), 1);
+        assert_eq!(app.config.custom_games[0].name, "Unknown");
+        assert!(matches!(
+            app.modals.as_slice(),
+            [Modal::Error {
+                variant: Error::ManifestInvalid { .. }
+            }]
+        ));
+    }
+
+    #[test]
+    fn found_roots_handles_startup_filtering_manual_results_and_loading_modal_ordering() {
+        use crate::{resource::manifest::Store, testing::absolute_path};
+
+        let configured = Root::new(absolute_path("/games/configured"), Store::Steam);
+        let cached = Root::new(absolute_path("/games/cached"), Store::Epic);
+        let discovered = Root::new(absolute_path("/games/new"), Store::Gog);
+
+        let mut app = App {
+            modals: vec![Modal::Loading],
+            ..Default::default()
+        };
+        app.config.roots.push(configured.clone());
+        app.cache.add_roots(&vec![cached.clone()]);
+
+        // Startup with only already-configured/cached roots shows no modal.
+        let _ = app.update(Message::FoundRoots {
+            roots: Some(vec![configured.clone(), cached.clone()]),
+            startup: true,
+        });
+        assert_eq!(app.modals, vec![Modal::Loading]);
+        assert!(!app.pending_save.contains_key(&SaveKind::Cache));
+
+        // Startup with a new root inserts ConfirmAddMissingRoots beneath Modal::Loading.
+        let _ = app.update(Message::FoundRoots {
+            roots: Some(vec![configured.clone(), cached.clone(), discovered.clone()]),
+            startup: true,
+        });
+        assert_eq!(
+            app.modals,
+            vec![Modal::ConfirmAddMissingRoots(vec![discovered.clone()]), Modal::Loading],
+        );
+        assert!(app.cache.has_root(&discovered));
+        assert!(app.pending_save.contains_key(&SaveKind::Cache));
+
+        // Manual search sets `finding_roots` and clears it cleanly on aborted task without showing NoMissingRoots.
+        app.modals.clear();
+        let _ = app.update(Message::FindRoots);
+        assert!(app.finding_roots);
+        let _ = app.update(Message::FoundRoots {
+            roots: None,
+            startup: false,
+        });
+        assert!(!app.finding_roots);
+        assert!(app.modals.is_empty());
+
+        // Manual search with no missing roots shows NoMissingRoots.
+        app.finding_roots = true;
+        let _ = app.update(Message::FoundRoots {
+            roots: Some(vec![configured]),
+            startup: false,
+        });
+        assert!(!app.finding_roots);
+        assert_eq!(app.modals, vec![Modal::NoMissingRoots]);
+
+        // Manual search still prompts for roots already recorded in cache (unlike startup).
+        app.modals.clear();
+        app.finding_roots = true;
+        let _ = app.update(Message::FoundRoots {
+            roots: Some(vec![cached.clone()]),
+            startup: false,
+        });
+        assert!(!app.finding_roots);
+        assert_eq!(app.modals, vec![Modal::ConfirmAddMissingRoots(vec![cached])]);
     }
 }
