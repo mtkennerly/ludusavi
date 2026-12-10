@@ -262,12 +262,51 @@ pub struct DirectorySemantics {
     pub kind: SemanticDirKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SemanticDirKind {
     /// A Wine/Proton prefix. Redirect logic uses heuristics to find
     /// the wine user and drive mappings at restore time.
     Wine,
+    /// Preserve newer kinds when rewriting the mapping, without treating them as Wine.
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl<'de> serde::Deserialize<'de> for SemanticDirKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KindVisitor;
+
+        impl serde::de::Visitor<'_> for KindVisitor {
+            type Value = SemanticDirKind;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a non-blank directory kind that can be preserved as a YAML string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, kind: &str) -> Result<Self::Value, E> {
+                if kind == "wine" {
+                    return Ok(SemanticDirKind::Wine);
+                }
+
+                // The YAML writer can drop quotes from strings like "0b101", turning them into
+                // numbers on the next read. Check the actual encoding of unfamiliar names.
+                let preserved = serde_yaml::to_string(kind)
+                    .and_then(|yaml| serde_yaml::from_str::<serde_yaml::Value>(&yaml))
+                    .is_ok_and(|value| value.as_str() == Some(kind));
+                if kind.trim().is_empty() || !preserved {
+                    return Err(E::invalid_value(serde::de::Unexpected::Str(kind), &self));
+                }
+                Ok(SemanticDirKind::Other(kind.to_owned()))
+            }
+        }
+
+        // Deserializing directly into a String would also accept YAML numbers and booleans.
+        deserializer.deserialize_any(KindVisitor)
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -4711,6 +4750,82 @@ children: []
 
             let back: FullBackup = serde_yaml::from_str(&yaml).unwrap();
             assert_eq!(full.semantics, back.semantics);
+        }
+
+        #[test]
+        fn unknown_directory_kinds_survive_mapping_rewrites() {
+            let yaml = r#"
+name: game
+backups:
+  - name: full
+    semantics:
+      directories:
+        /prefix: { kind: wine }
+        /other: { kind: futureKind }
+    children:
+      - name: diff
+        semantics:
+          directories:
+            /other: { kind: anotherKind }
+"#;
+            let mut mapping = IndividualMapping::load_from_string(yaml).unwrap();
+            mapping.backups[0].locked = true;
+            let saved = mapping.serialize();
+            assert!(saved.contains("kind: futureKind"));
+            assert!(saved.contains("kind: anotherKind"));
+            assert_eq!(mapping, IndividualMapping::load_from_string(&saved).unwrap());
+
+            let semantics = &mapping.backups[0].semantics;
+            let context = semantic::Wine {
+                preferred_prefix: None,
+                detected: false,
+                known_folders: Some(semantic::KnownFolders {
+                    program_data: Some(s("C:/ProgramData")),
+                    ..Default::default()
+                }),
+            };
+            let redirect = |dir: &str| {
+                let file = StrictPath::new(format!("{dir}/drive_c/ProgramData/game/save.dat"));
+                semantic::generate_restore_redirect(&file, semantics, &context)
+            };
+            assert_eq!(
+                Some(StrictPath::new("C:/ProgramData/game/save.dat")),
+                redirect("/prefix")
+            );
+            assert_eq!(None, redirect("/other"));
+        }
+
+        #[test]
+        fn preserves_quoted_directory_kind_names() {
+            for kind in [
+                "true", "false", "null", "yes", "no", "Wine", "WINE", "2fa", "123", "_prefix", "@prefix", "a: b",
+            ] {
+                let directory: DirectorySemantics = serde_yaml::from_str(&format!("kind: '{kind}'")).unwrap();
+                assert_eq!(SemanticDirKind::Other(s(kind)), directory.kind);
+                let saved = serde_yaml::to_string(&directory).unwrap();
+                assert_eq!(directory, serde_yaml::from_str(&saved).unwrap(), "{kind}");
+            }
+        }
+
+        #[test]
+        fn rejects_invalid_directory_kinds() {
+            for yaml in [
+                "{}",
+                "kind: ''",
+                "kind: '  '",
+                "kind: null",
+                "kind: true",
+                "kind: 0",
+                "kind: '0b101'",
+                "kind: '0o17'",
+                "kind: '+0x2a'",
+                "kind: '+.inf'",
+                "kind: [wine]",
+                "kind: {}",
+                "kind: {0: null}",
+            ] {
+                assert!(serde_yaml::from_str::<DirectorySemantics>(yaml).is_err(), "{yaml}");
+            }
         }
 
         #[test]
