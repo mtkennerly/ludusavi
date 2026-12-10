@@ -2,7 +2,7 @@ pub mod root;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    num::NonZeroUsize,
+    num::{NonZeroU8, NonZeroUsize},
     sync::{Arc, Mutex},
 };
 
@@ -10,7 +10,7 @@ use crate::{
     cloud::Remote,
     lang::{Language, TRANSLATOR},
     path::CommonPath,
-    prelude::{AVAILABLE_PARALELLISM, EditAction, Error, RedirectEditActionField, Security, StrictPath, app_dir},
+    prelude::{AVAILABLE_PARALELLISM, AnyError, EditAction, Error, RedirectEditActionField, Security, StrictPath},
     resource::{
         ResourceFile, SaveableResourceFile,
         manifest::{self, CloudMetadata, Manifest, Store},
@@ -988,8 +988,8 @@ pub struct Sort {
 #[serde(default, rename_all = "camelCase")]
 pub struct Retention {
     /// Full backups to keep. Range: 1-255.
-    #[schemars(range(min = 1, max = 255))]
-    pub full: u8,
+    #[serde(deserialize_with = "Retention::deserialize_full")]
+    pub full: NonZeroU8,
     /// Differential backups to keep. Range: 0-255.
     pub differential: u8,
     #[serde(skip)]
@@ -997,27 +997,45 @@ pub struct Retention {
 }
 
 impl Retention {
+    // Report the range at the offending YAML value, including its key and location.
+    fn deserialize_full<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<NonZeroU8, D::Error> {
+        struct FullLimit;
+
+        impl serde::de::Visitor<'_> for FullLimit {
+            type Value = NonZeroU8;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an integer in the range 1–255")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                u8::try_from(value)
+                    .ok()
+                    .and_then(NonZeroU8::new)
+                    .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Unsigned(value), &self))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                u8::try_from(value)
+                    .ok()
+                    .and_then(NonZeroU8::new)
+                    .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Signed(value), &self))
+            }
+        }
+
+        deserializer.deserialize_u8(FullLimit)
+    }
+
     #[cfg(test)]
     pub fn new(full: u8, differential: u8) -> Self {
         Self {
-            full,
+            full: NonZeroU8::new(full).unwrap(),
             differential,
             ..Default::default()
         }
     }
 
-    /// Check the effective limits before backing up. Rejecting zero during loading
-    /// would cause the GUI to archive the entire config and use default limits.
-    pub fn validate(&self) -> Result<(), Error> {
-        if self.full == 0 {
-            return Err(Error::ConfigInvalid {
-                why: "backup.retention.full must be between 1 and 255".to_string(),
-            });
-        }
-        Ok(())
-    }
-
-    pub fn with_limits(self, full: Option<u8>, differential: Option<u8>) -> Self {
+    pub fn with_limits(self, full: Option<NonZeroU8>, differential: Option<u8>) -> Self {
         Self {
             full: full.unwrap_or(self.full),
             differential: differential.unwrap_or(self.differential),
@@ -1036,7 +1054,7 @@ impl Retention {
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            full: 1,
+            full: NonZeroU8::MIN,
             differential: 0,
             force_new_full: false,
         }
@@ -1588,6 +1606,13 @@ impl Default for RestoreConfig {
 impl ResourceFile for Config {
     const FILE_NAME: &'static str = "config.yaml";
 
+    fn load_from(path: &StrictPath) -> Result<Self, AnyError> {
+        match Self::read_config(path)? {
+            Some(content) => Self::load_from_string(&content),
+            None => Ok(Self::default().initialize()),
+        }
+    }
+
     fn initialize(mut self) -> Self {
         self.add_common_roots();
         self.rebase_paths();
@@ -1627,16 +1652,76 @@ impl ResourceFile for Config {
 impl SaveableResourceFile for Config {}
 
 impl Config {
-    fn file_archived_invalid() -> StrictPath {
-        app_dir().joined("config.invalid.yaml")
+    fn read_config(path: &StrictPath) -> Result<Option<String>, AnyError> {
+        // A broken link or a failed lookup must not select the default retention limit.
+        let metadata = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(metadata) if metadata.is_symlink() => path.metadata()?,
+            Ok(metadata) => metadata,
+        };
+        if !metadata.is_file() {
+            return Err("Expected a regular configuration file".into());
+        }
+        Self::load_raw(path).map(Some)
     }
 
     pub fn load() -> Result<Self, Error> {
-        ResourceFile::load().map_err(|e| Error::ConfigInvalid { why: format!("{e}") })
+        let path = Self::path();
+        Self::load_from(&path).map_err(|e| Error::ConfigInvalid {
+            why: format!("{}\n{e}", path.render()),
+        })
     }
 
-    pub fn archive_invalid() -> Result<(), Box<dyn std::error::Error>> {
-        Self::path().move_to(&Self::file_archived_invalid())?;
+    /// Only offer to reset a readable config that failed to parse.
+    /// A declined reset leaves the original file in place.
+    pub fn load_with_recovery(path: &StrictPath, confirm: impl FnOnce(&str) -> bool) -> Result<Option<Self>, AnyError> {
+        let Some(content) = Self::read_config(path)? else {
+            return Ok(Some(Self::default().initialize()));
+        };
+        let error = match Self::load_from_string(&content) {
+            Ok(config) => return Ok(Some(config)),
+            Err(error) => error,
+        };
+        let target = std::fs::canonicalize(path.resolve())?;
+        if !confirm(&format!("{}\n{error}", path.render())) {
+            return Ok(None);
+        }
+
+        let defaults = Self::default().initialize();
+        Self::replace_invalid(path, &target, &content, &defaults)?;
+        Ok(Some(defaults))
+    }
+
+    fn replace_invalid(
+        path: &StrictPath,
+        target: &std::path::Path,
+        original: &str,
+        defaults: &Self,
+    ) -> Result<(), AnyError> {
+        use std::io::Write;
+
+        // Stage beside the resolved target so that replacement preserves a config symlink.
+        let parent = target.parent().ok_or("Missing configuration directory")?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        serde_yaml::to_writer(&mut staged, defaults)?;
+        staged.as_file().sync_all()?;
+
+        // Never remove the live config or overwrite an earlier archive.
+        let mut archive = tempfile::Builder::new()
+            .prefix("config.invalid.")
+            .suffix(".yaml")
+            .tempfile_in(parent)?;
+        archive.write_all(original.as_bytes())?;
+        archive.as_file().sync_all()?;
+
+        // The user may have repaired or redirected the file while the prompt was open.
+        if std::fs::canonicalize(path.resolve())? != target || std::fs::read(target)? != original.as_bytes() {
+            return Err("The configuration changed during recovery. Please try again.".into());
+        }
+        let (_, archived) = archive.keep()?;
+        log::info!("Preserved invalid configuration at {}", archived.display());
+        staged.persist(target)?;
         Ok(())
     }
 
@@ -2318,6 +2403,127 @@ mod tests {
 
     use super::*;
     use crate::testing::s;
+
+    #[test]
+    fn config_load_distinguishes_missing_files_from_invalid_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = StrictPath::from(tmp.path()).joined("config.yaml");
+        assert_eq!(Retention::default(), Config::load_from(&path).unwrap().backup.retention);
+
+        let fresh = Config::load_with_recovery(&path, |_| panic!("missing config"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(Retention::default(), fresh.backup.retention);
+
+        std::fs::create_dir(path.as_std_path_buf().unwrap()).unwrap();
+        assert!(Config::load_from(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_load_follows_valid_links_and_rejects_broken_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        let target = tmp.path().join("settings.yaml");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(Config::load_from(&StrictPath::from(path.as_path())).is_err());
+        assert!(!target.exists());
+
+        std::fs::write(&target, "backup:\n  retention: { full: 7 }").unwrap();
+        let config = Config::load_from(&StrictPath::from(path.as_path())).unwrap();
+        assert_eq!(Retention::new(7, 0), config.backup.retention);
+    }
+
+    #[test]
+    fn config_recovery_requires_consent_and_preserves_previous_archives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = StrictPath::from(tmp.path()).joined("config.yaml");
+        let original = "backup:\r\n  retention: { full: 0 }\r\n";
+        path.write_with_content(original).unwrap();
+        let previous = tmp.path().join("config.invalid.yaml");
+        std::fs::write(&previous, "previous").unwrap();
+
+        let result = Config::load_with_recovery(&path, |why| {
+            assert!(why.contains(&path.render()));
+            assert!(why.contains("backup.retention.full"));
+            false
+        });
+        assert!(result.unwrap().is_none());
+        assert_eq!(original, path.try_read().unwrap());
+        assert_eq!(2, std::fs::read_dir(tmp.path()).unwrap().count());
+
+        let reset = Config::load_with_recovery(&path, |_| true).unwrap().unwrap();
+        assert_eq!(Retention::default(), reset.backup.retention);
+        assert!(!reset.backup.automatic.enabled);
+        assert!(reset.cloud.remote.is_none());
+        assert_eq!("previous", std::fs::read_to_string(&previous).unwrap());
+        let archives: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("config.invalid.") && p != &previous)
+            .collect();
+        assert_eq!(1, archives.len());
+        assert_eq!(original, std::fs::read_to_string(&archives[0]).unwrap());
+
+        let restarted = Config::load_with_recovery(&path, |_| panic!("valid config"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reset.backup.retention, restarted.backup.retention);
+        assert_eq!(reset.backup.path, restarted.backup.path);
+    }
+
+    #[test]
+    fn config_recovery_does_not_overwrite_a_repair_made_during_the_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = StrictPath::from(tmp.path()).joined("config.yaml");
+        path.write_with_content("backup: [").unwrap();
+        let repair = "backup: { retention: { full: 8 } }";
+        let result = Config::load_with_recovery(&path, |_| {
+            path.write_with_content(repair).unwrap();
+            true
+        });
+        assert!(result.is_err());
+        assert_eq!(repair, path.try_read().unwrap());
+        assert_eq!(1, std::fs::read_dir(tmp.path()).unwrap().count());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_recovery_preserves_symlinks_and_refuses_broken_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("config.yaml");
+        let target = tmp.path().join("real.yaml");
+        std::os::unix::fs::symlink("real.yaml", &link).unwrap();
+        let path = StrictPath::from(link.as_path());
+        assert!(Config::load_with_recovery(&path, |_| panic!("broken link")).is_err());
+        assert!(!target.exists());
+
+        std::fs::write(&target, "backup: [").unwrap();
+        assert!(Config::load_with_recovery(&path, |_| true).unwrap().is_some());
+        assert!(link.is_symlink());
+        assert!(Config::load_from_existing(&StrictPath::from(target)).is_ok());
+    }
+
+    #[test]
+    fn full_retention_must_be_nonzero_but_differential_can_be_zero() {
+        for full in ["0", "-1", "256"] {
+            let yaml = format!("backup:\n  retention:\n    full: {full}");
+            let error = Config::load_from_string(&yaml).unwrap_err().to_string();
+            assert!(error.contains("backup.retention.full"), "{error}");
+            assert!(error.contains("1–255"), "{error}");
+            assert!(error.contains("line 3"), "{error}");
+        }
+
+        for full in [1, 255] {
+            let yaml = format!("backup:\n  retention: {{ full: {full}, differential: 0 }}");
+            let config = Config::load_from_string(&yaml).unwrap();
+            assert_eq!(Retention::new(full, 0), config.backup.retention);
+            let saved = serde_yaml::to_string(&config).unwrap();
+            let reloaded = Config::load_from_string(&saved).unwrap();
+            assert_eq!(config.backup.retention, reloaded.backup.retention);
+        }
+    }
 
     #[test]
     fn can_parse_minimal_config() {

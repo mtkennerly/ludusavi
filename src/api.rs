@@ -131,12 +131,12 @@ impl Ludusavi {
 
         let roots = self.config.expanded_roots();
         let backup_dir = self.target().clone();
-        let retention = self.config.backup.retention;
 
         if !finality.preview() {
-            retention.validate()?;
             prepare_backup_target(&backup_dir)?;
         }
+
+        let retention = self.config.backup.retention;
 
         let games_specified = !games.is_empty();
         let games = evaluate_games(self.manifest.primary_titles(), games, &self.title_finder)?;
@@ -725,18 +725,11 @@ mod tests {
     }
 
     #[test]
-    fn zero_full_retention_fails_before_creating_the_backup_target() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = StrictPath::from(tmp.path()).joined("backups");
-        let mut api = Ludusavi::new(make_config(target.clone()), Manifest::default());
-        api.config.backup.retention.full = 0;
-
-        let result = api.back_up(parameters::BackUp {
-            finality: Finality::Final,
-            ..Default::default()
+    fn load_rejects_zero_full_retention() {
+        crate::resource::with_temp_config_dir(|dir| {
+            write_file(&dir.joined("config.yaml"), b"backup:\n  retention: { full: 0 }\n");
+            assert!(matches!(Ludusavi::load(), Err(Error::ConfigInvalid { .. })));
         });
-        assert!(matches!(result, Err(Error::ConfigInvalid { .. })));
-        assert!(!target.exists());
     }
 
     #[test]
@@ -934,11 +927,7 @@ mod tests {
 
         let manifest = make_manifest(vec![("Game 1", game_with_file(&save)), ("Game 2", Game::default())]);
         let mut config = make_config(backup_dir);
-        config.backup.retention = Retention {
-            full: 1,
-            differential: 1,
-            force_new_full: false,
-        };
+        config.backup.retention = Retention::new(1, 1);
         let mut api = Ludusavi::new(config, manifest);
 
         // Named backup requires exactly 1 game (rejects 0 and 2+).
@@ -1075,11 +1064,7 @@ mod tests {
             ),
         ]);
         let mut config = make_config(backup_dir);
-        config.backup.retention = Retention {
-            full: 1,
-            differential: 1,
-            force_new_full: false,
-        };
+        config.backup.retention = Retention::new(1, 1);
         let mut api = Ludusavi::new(config, manifest);
 
         // Errors before any backups exist:

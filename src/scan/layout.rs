@@ -1119,7 +1119,7 @@ impl GameLayout {
         retention: Retention,
     ) -> String {
         if *kind == BackupKind::Full
-            && retention.full == 1
+            && retention.full.get() == 1
             && format.chosen == BackupFormat::Simple
             && self.mapping.backups.iter().all(|full| !full.is_protected())
         {
@@ -1182,7 +1182,7 @@ impl GameLayout {
             .map(|x| x.children.iter().filter(|diff| !diff.locked).count())
             .unwrap_or(0) as u8;
 
-        if fulls > 0 && (diffs < retention.differential || (retention.full == 1 && retention.differential > 0)) {
+        if fulls > 0 && (diffs < retention.differential || (retention.full.get() == 1 && retention.differential > 0)) {
             BackupKind::Differential
         } else {
             BackupKind::Full
@@ -1636,7 +1636,7 @@ impl GameLayout {
         let mut excess = vec![];
 
         let unlocked_fulls = self.mapping.backups.iter().filter(|full| !full.is_protected()).count();
-        let mut excess_fulls = unlocked_fulls.saturating_sub(retention.full as usize);
+        let mut excess_fulls = unlocked_fulls.saturating_sub(retention.full.get() as usize);
 
         for (i, full) in self.mapping.backups.iter_mut().enumerate() {
             if excess_fulls > 0 && !full.is_protected() {
@@ -1809,13 +1809,6 @@ impl GameLayout {
         retention: Retention,
         only_constructive: bool,
     ) -> Option<BackupInfo> {
-        if let Err(error) = retention.validate() {
-            return Some(BackupInfo {
-                discarded: true,
-                ..BackupInfo::total_failure(scan, BackupError::App(error))
-            });
-        }
-
         if !scan.found_anything() || scan.all_ignored() {
             log::trace!("[{}] nothing to back up", scan.game_name);
             return None;
@@ -4820,38 +4813,6 @@ children: []
         }
 
         #[test]
-        fn zero_full_retention_preserves_the_previous_backup() {
-            let tmp = tempfile::tempdir().unwrap();
-            let (good, bad) = save_files(tmp.path());
-            let mut layout = game_layout(tmp.path());
-            let formats = BackupFormats::default();
-            let first = scan(&good, &bad);
-            assert!(
-                layout
-                    .back_up(&first, &when(0), &formats, Retention::new(1, 0), false)
-                    .unwrap()
-                    .successful()
-            );
-            let mapping = GameLayout::mapping_file(&layout.path);
-            let before = mapping.try_read().unwrap();
-            let original = layout.mapping.game_file(&layout.path, &good, SOLO);
-
-            good.write_with_content("changed").unwrap();
-            let changed = scan_with_good_content(&good, &bad, "changed");
-            let info = layout
-                .back_up(&changed, &when(1), &formats, Retention::new(0, 1), false)
-                .unwrap();
-            assert!(!info.successful());
-            assert!(matches!(
-                info.failed_files.get(&good),
-                Some(BackupError::App(Error::ConfigInvalid { .. }))
-            ));
-            assert!(!changed.needs_cloud_sync(&info));
-            assert_eq!(before, mapping.try_read().unwrap());
-            assert_eq!("good", original.try_read().unwrap());
-        }
-
-        #[test]
         fn keeps_the_previous_copy_and_mapping_when_a_file_cannot_be_read() {
             let tmp = tempfile::tempdir().unwrap();
             let (good, bad) = save_files(tmp.path());
@@ -5911,11 +5872,7 @@ children: []
                         &second_scan,
                         &(chrono::Utc::now() + chrono::Duration::seconds(5)),
                         &formats,
-                        Retention {
-                            full: 1,
-                            differential: 0,
-                            force_new_full: true,
-                        },
+                        Retention::new(1, 0).with_force_new_full(true),
                         false,
                     )
                     .unwrap();
@@ -6447,11 +6404,7 @@ children: []
                     chosen,
                     ..Default::default()
                 };
-                let retention = Retention {
-                    full: 1,
-                    differential: 3,
-                    force_new_full: false,
-                };
+                let retention = Retention::new(1, 3);
                 let mut layout = BackupLayout::new(backup_root.clone()).game_layout("game");
 
                 // Full backup: a=v1, b=b1
@@ -6821,11 +6774,7 @@ children: []
                         &initial_scan,
                         &timestamp("2024-06-15T12:00:00Z"),
                         &zip_formats,
-                        Retention {
-                            full: 1,
-                            differential: 0,
-                            force_new_full: false,
-                        },
+                        Retention::new(1, 0),
                         false,
                     )
                     .unwrap()
@@ -6851,11 +6800,7 @@ children: []
                     &unchanged_scan,
                     &timestamp("2024-06-15T12:05:00Z"),
                     &zip_formats,
-                    Retention {
-                        full: 1,
-                        differential: 0,
-                        force_new_full: true,
-                    },
+                    Retention::new(1, 0).with_force_new_full(true),
                     false,
                 )
                 .unwrap();

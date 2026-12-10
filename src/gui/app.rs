@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    num::NonZeroU8,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -467,15 +468,6 @@ impl App {
             } => {
                 if !self.operation.idle() {
                     return Task::none();
-                }
-
-                if !preview && let Err(error) = self.config.backup.retention.validate() {
-                    if self.watch.active_backup.is_some() {
-                        self.operation = Operation::new_backup(Finality::Final, games);
-                        self.operation.push_error(error);
-                        return self.handle_backup(BackupPhase::Done);
-                    }
-                    return self.show_error(error);
                 }
 
                 let mut cleared_log = false;
@@ -1981,30 +1973,15 @@ impl App {
         })
     }
 
-    pub fn new(flags: Flags) -> (Self, Task<Message>) {
-        let mut errors = vec![];
+    pub fn new(flags: Flags, mut config: Config) -> (Self, Task<Message>) {
         let mut commands = vec![];
+        let mut modals = vec![];
 
-        let mut modals: Vec<Modal> = vec![];
-
-        let mut config = match Config::load() {
-            Ok(x) => x,
-            Err(x) => {
-                errors.push(x);
-                let _ = Config::archive_invalid();
-                Config::default()
-            }
-        };
         let cache = Cache::load().unwrap_or_default().migrate_config(&mut config);
         TRANSLATOR.set_language(config.language);
 
         let manifest_exists = Manifest::path().exists();
         let should_load_manifest = manifest_exists || !config.manifest.enable;
-        let should_find_roots = errors.is_empty();
-
-        if !errors.is_empty() {
-            modals.push(Modal::Errors { errors });
-        }
 
         if should_load_manifest {
             modals.push(Modal::Loading);
@@ -2046,9 +2023,7 @@ impl App {
             commands.push(app.start_load_manifest());
         }
 
-        if should_find_roots {
-            commands.push(Self::find_missing_roots(app.config.clone(), true));
-        }
+        commands.push(Self::find_missing_roots(app.config.clone(), true));
 
         if app.flags.update_manifest {
             commands.push(Self::update_manifest(
@@ -2725,7 +2700,9 @@ impl App {
                         _ => {}
                     },
                     config::Event::FullRetention(value) => {
-                        self.config.backup.retention.full = value;
+                        if let Some(value) = NonZeroU8::new(value) {
+                            self.config.backup.retention.full = value;
+                        }
                     }
                     config::Event::DiffRetention(value) => {
                         self.config.backup.retention.differential = value;
@@ -4048,28 +4025,6 @@ mod tests {
             };
             assert!(!log.is_filtered());
         }
-    }
-
-    #[test]
-    fn zero_full_retention_reports_automatic_backup_failure() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::default();
-        app.config.backup.path = StrictPath::from(tmp.path()).joined("backups");
-        app.config.backup.retention.full = 0;
-        app.watch.active_backup = Some(ActiveAutomaticBackup {
-            requested_games: vec!["Example".to_string()],
-            ..Default::default()
-        });
-
-        let _ = app.handle_backup(BackupPhase::Start {
-            preview: false,
-            repair: false,
-            jump: false,
-            games: Some(GameSelection::single("Example".to_string())),
-        });
-        assert!(app.operation.idle());
-        assert!(!app.config.backup.path.exists());
-        assert_eq!(AutomaticBackupOutcome::Failed, app.watch.last_backup.unwrap().outcome);
     }
 
     #[test]

@@ -22,6 +22,8 @@ mod widget;
 
 use iced::Size;
 
+use crate::resource::config::Config;
+
 use self::app::App;
 pub use self::common::Flags;
 
@@ -51,13 +53,19 @@ pub(crate) fn window_settings(size: Option<Size>) -> iced::window::Settings {
     settings
 }
 
-pub fn run(flags: Flags) {
+pub fn run(flags: Flags) -> Result<(), ()> {
     let activation = flags.to_activation();
     if !single_instance::acquire(&activation) {
-        return;
+        return Ok(());
     }
 
-    let app = iced::daemon(move || App::new(flags.clone()), App::update, App::view)
+    let result = crate::load_config(None).map(|config| run_app(flags, config));
+    single_instance::cleanup();
+    result
+}
+
+fn run_app(flags: Flags, config: Config) {
+    let app = iced::daemon(move || App::new(flags.clone(), config.clone()), App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
         .title(App::title)
@@ -78,8 +86,6 @@ pub fn run(flags: Flags) {
             .set_buttons(rfd::MessageButtons::Ok)
             .show();
     }
-
-    single_instance::cleanup();
 }
 
 #[cfg(test)]

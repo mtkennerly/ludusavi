@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{num::NonZeroU8, path::PathBuf};
 
 use crate::{
     cloud::WebDavProvider,
@@ -193,8 +193,8 @@ pub enum Subcommand {
         /// Maximum number of full backups to retain per game.
         /// Must be between 1 and 255 (inclusive).
         /// When not specified, this defers to the config file.
-        #[clap(long, value_parser = clap::value_parser!(u8).range(1..))]
-        full_limit: Option<u8>,
+        #[clap(long)]
+        full_limit: Option<NonZeroU8>,
 
         /// Maximum number of differential backups to retain per full backup.
         /// Must be between 0 and 255 (inclusive).
@@ -510,8 +510,8 @@ pub enum Subcommand {
         /// Maximum number of full backups to retain per game.
         /// Must be between 1 and 255 (inclusive).
         /// When not specified, this defers to the config file.
-        #[clap(long, value_parser = clap::value_parser!(u8).range(1..))]
-        full_limit: Option<u8>,
+        #[clap(long)]
+        full_limit: Option<NonZeroU8>,
 
         /// Maximum number of differential backups to retain per full backup.
         /// Must be between 0 and 255 (inclusive).
@@ -576,8 +576,8 @@ pub enum Subcommand {
         /// Maximum number of full backups to retain per game.
         /// Must be between 1 and 255 (inclusive).
         /// When not specified, this defers to the config file.
-        #[clap(long, value_parser = clap::value_parser!(u8).range(1..))]
-        full_limit: Option<u8>,
+        #[clap(long)]
+        full_limit: Option<NonZeroU8>,
 
         /// Maximum number of differential backups to retain per full backup.
         /// Must be between 0 and 255 (inclusive).
@@ -688,6 +688,34 @@ impl Subcommand {
             Self::Api { .. } => false,
             Self::Schema { .. } => false,
             Self::Gui { .. } => false,
+        }
+    }
+
+    pub fn allows_config_prompt(&self) -> bool {
+        // Watch suppresses prompts for automatic batches, but startup may be interactive.
+        if self.force() && !matches!(self, Self::Watch { .. }) {
+            return false;
+        }
+        match self {
+            Self::Backup { api, .. }
+            | Self::Restore { api, .. }
+            | Self::Backups { api, .. }
+            | Self::Validate { api, .. }
+            | Self::Find { api, .. }
+            | Self::Config {
+                sub: ConfigSubcommand::Show { api, .. },
+            }
+            | Self::Manifest {
+                sub: ManifestSubcommand::Show { api },
+            }
+            | Self::Cloud {
+                sub: CloudSubcommand::Upload { api, .. } | CloudSubcommand::Download { api, .. },
+            } => !api,
+            Self::Manifest {
+                sub: ManifestSubcommand::Update { force },
+            } => !force,
+            Self::Api { .. } | Self::Complete { .. } | Self::Schema { .. } => false,
+            _ => true,
         }
     }
 
@@ -1123,7 +1151,7 @@ mod tests {
                     format: Some(BackupFormat::Zip),
                     compression: Some(ZipCompression::Bzip2),
                     compression_level: Some(5),
-                    full_limit: Some(1),
+                    full_limit: Some(NonZeroU8::MIN),
                     differential_limit: Some(2),
                     cloud_sync: true,
                     no_cloud_sync: false,
@@ -1336,6 +1364,24 @@ mod tests {
     }
 
     #[test]
+    fn config_recovery_is_disabled_for_forced_and_machine_readable_commands() {
+        for (args, allowed) in [
+            (vec!["backup"], true),
+            (vec!["backup", "--force"], false),
+            (vec!["backup", "--api"], false),
+            (vec!["restore", "--force"], false),
+            (vec!["wrap", "--force", "--name", "game", "--", "game"], false),
+            (vec!["watch"], true),
+            (vec!["manifest", "update", "--force"], false),
+            (vec!["cloud", "upload", "--api"], false),
+            (vec!["api"], false),
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("ludusavi").chain(args.iter().copied())).unwrap();
+            assert_eq!(allowed, cli.sub.unwrap().allows_config_prompt(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn rejects_cli_backup_with_full_limit_of_zero() {
         check_args_err(
             &["ludusavi", "backup", "--full-limit", "0"],
@@ -1347,6 +1393,14 @@ mod tests {
     fn rejects_cli_wrap_with_full_limit_of_zero() {
         check_args_err(
             &["ludusavi", "wrap", "--name", "game1", "--full-limit", "0"],
+            clap::error::ErrorKind::ValueValidation,
+        );
+    }
+
+    #[test]
+    fn rejects_cli_watch_with_full_limit_of_zero() {
+        check_args_err(
+            &["ludusavi", "watch", "--full-limit", "0"],
             clap::error::ErrorKind::ValueValidation,
         );
     }

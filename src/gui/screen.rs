@@ -555,7 +555,7 @@ pub fn other<'a>(
                                         .align_y(Alignment::Center)
                                         .push({
                                             number_input(
-                                                config.backup.retention.full as i32,
+                                                config.backup.retention.full.get() as i32,
                                                 TRANSLATOR.full_retention(),
                                                 1..=255,
                                                 Message::config(|x| config::Event::FullRetention(x as u8)),
