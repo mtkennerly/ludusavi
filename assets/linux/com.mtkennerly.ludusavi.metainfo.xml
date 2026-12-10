@@ -1,14 +1,25 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<component type="desktop">
+<component type="desktop-application">
     <id>com.mtkennerly.ludusavi</id>
     <metadata_license>CC0-1.0</metadata_license>
     <project_license>MIT</project_license>
     <name>Ludusavi</name>
-    <developer_name>mtkennerly</developer_name>
+    <developer id="com.mtkennerly">
+        <name>mtkennerly</name>
+    </developer>
     <summary>Back up your PC video game save data</summary>
     <url type="homepage">https://github.com/mtkennerly/ludusavi/</url>
     <url type="bugtracker">https://github.com/mtkennerly/ludusavi/issues</url>
+    <url type="vcs-browser">https://github.com/mtkennerly/ludusavi/</url>
     <url type="translate">https://crowdin.com/project/ludusavi</url>
+    <content_rating type="oars-1.1" />
+    <launchable type="desktop-id">com.mtkennerly.ludusavi.desktop</launchable>
+    <provides>
+        <id>com.github.mtkennerly.ludusavi</id>
+    </provides>
+    <replaces>
+        <id>com.github.mtkennerly.ludusavi</id>
+    </replaces>    
     <description>
         <p>Ludusavi is a tool for backing up your PC video game save data, written in Rust. It is cross-platform and supports multiple game stores.</p>
         <p>Features:</p>
@@ -21,50 +32,12 @@
             <li>Support for saves that are stored as files and in the Windows registry, Proton saves with Steam, and Steam screenshots.</li>
         </ul>
     </description>
-    <provides>
-        <id>com.github.mtkennerly.ludusavi</id>
-    </provides>
-    <replaces>
-        <id>com.github.mtkennerly.ludusavi</id>
-    </replaces>
-    <categories>
-        <category>Game</category>
-        <category>GameTool</category>
-        <category>Utility</category>
-        <category>Archiving</category>
-    </categories>
-    <keywords>
-        <keyword>archive</keyword>
-        <keyword>backup</keyword>
-        <keyword>backups</keyword>
-        <keyword>cloud</keyword>
-        <keyword>saves</keyword>
-
-        <keyword>game</keyword>
-        <keyword>games</keyword>
-        <keyword>gaming</keyword>
-        <keyword>videogame</keyword>
-        <keyword>videogames</keyword>
-
-        <keyword>CLI</keyword>
-        <keyword>GUI</keyword>
-        <keyword translate="no">zip</keyword>
-
-        <keyword translate="no">Epic</keyword>
-        <keyword translate="no">GOG</keyword>
-        <keyword translate="no">Heroic</keyword>
-        <keyword translate="no">Lutris</keyword>
-        <keyword translate="no">Proton</keyword>
-        <keyword translate="no">Steam</keyword>
-    </keywords>
     <screenshots>
         <screenshot type="default">
             <image type="source">https://raw.githubusercontent.com/mtkennerly/ludusavi/v0.31.0/docs/sample-gui-linux.png</image>
             <caption>Graphical user interface</caption>
         </screenshot>
     </screenshots>
-    <content_rating type="oars-1.1" />
-    <launchable type="desktop-id">com.mtkennerly.ludusavi.desktop</launchable>
     <releases>
         <release version="0.31.0" date="2026-04-04"/>
         <release version="0.30.0" date="2025-11-09"/>
