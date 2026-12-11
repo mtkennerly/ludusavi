@@ -474,18 +474,46 @@ impl IndividualMapping {
         full.map(|x| (x, x.children.back()))
     }
 
-    pub fn save(&self, file: &StrictPath) {
-        let new_content = serde_yaml::to_string(&self).unwrap();
-
-        if let Ok(old_content) = Self::load_raw(file)
-            && old_content == new_content
-        {
-            return;
+    pub fn save(&self, file: &StrictPath) -> std::io::Result<()> {
+        let content = serde_yaml::to_string(self).map_err(std::io::Error::other)?;
+        if Self::load_raw(file).is_ok_and(|old| old == content) {
+            return Ok(());
         }
 
-        if file.create_parent_dir().is_ok() {
-            let _ = file.write_with_content(&self.serialize());
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        let existing = Self::writable_metadata(file)?;
+        let staged = file.stage()?;
+        staged.path().write_with_content(&content)?;
+        #[cfg(unix)]
+        if let Some(existing) = existing {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+
+            let path = staged.path().as_std_path_buf()?;
+            let mode = existing.mode() & 0o777;
+            // Keep group-specific access attached to the original group.
+            let group_access = (mode >> 3) & 0o7;
+            let other_access = mode & 0o7;
+            if group_access != other_access && existing.gid() != std::fs::metadata(&path)?.gid() {
+                chown(&path, None, Some(existing.gid()))?;
+            }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
         }
+        staged.commit()?;
+        Ok(())
+    }
+
+    // Renaming over an existing mapping can bypass its write permissions.
+    // Check the file itself without truncating it or clearing its read-only flag.
+    fn writable_metadata(file: &StrictPath) -> std::io::Result<Option<std::fs::Metadata>> {
+        let file_handle = match std::fs::OpenOptions::new().write(true).open(file.as_std_path_buf()?) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !file.is_symlink() => return Ok(None),
+            result => result?,
+        };
+        let metadata = file_handle.metadata()?;
+        if metadata.permissions().readonly() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Some(metadata))
     }
 
     pub fn serialize(&self) -> String {
@@ -662,8 +690,29 @@ impl GameLayout {
         })
     }
 
-    pub fn save(&self) {
-        self.mapping.save(&Self::mapping_file(&self.path))
+    pub fn save(&mut self) -> Result<(), Error> {
+        let path = Self::mapping_file(&self.path);
+        if let MappingState::Unreadable(why) = &self.mapping_state {
+            return Err(Error::UnreadableBackupMapping { path, why: why.clone() });
+        }
+
+        if let Err(e) = self.mapping.save(&path) {
+            // A failed rename can still have taken effect. Neither the previous
+            // mapping nor our pending edits are safe to use without reloading.
+            match Self::load(self.path.clone()) {
+                Ok(layout) => *self = layout,
+                Err(why) => {
+                    self.mapping = IndividualMapping::new(self.mapping.name.clone());
+                    self.mapping_state = MappingState::Unreadable(why.to_string());
+                }
+            }
+            return Err(Error::UnableToSaveBackupMapping {
+                path,
+                why: e.to_string(),
+            });
+        }
+        self.mapping_state = MappingState::Ok;
+        Ok(())
     }
 
     pub fn verify_id(&self, id: &BackupId) -> BackupId {
@@ -1309,7 +1358,7 @@ impl GameLayout {
         }
     }
 
-    fn execute_backup_as_simple(&mut self, backup: &Backup, scan: &ScanInfo) -> BackupInfo {
+    fn execute_backup_as_simple(&mut self, backup: &Backup, scan: &ScanInfo) -> (BackupInfo, Option<Vec<StrictPath>>) {
         let mut backup_info = BackupInfo::default();
 
         // Stage every copy beside its target and only move them into place once
@@ -1382,14 +1431,11 @@ impl GameLayout {
             drop(staged);
             #[cfg(target_os = "windows")]
             drop(staged_registry);
-            if backup.name() == SOLO {
-                self.remove_empty_backup_subdirs(backup.name());
-            }
             log::error!(
                 "[{}] backup failed; keeping the previous backup untouched",
                 self.mapping.name
             );
-            return backup_info;
+            return (backup_info, None);
         }
 
         for (staged_file, scan_key) in staged {
@@ -1424,14 +1470,9 @@ impl GameLayout {
             }
         }
 
-        if backup.full() && backup.name() == SOLO {
-            if backup_info.successful() {
-                self.remove_irrelevant_backup_files(backup.name(), &relevant_files);
-            }
-            self.remove_empty_backup_subdirs(backup.name());
-        }
-
-        backup_info
+        // Leave cleanup of obsolete files and empty directories until after publication.
+        let solo_files = (backup.full() && backup.name() == SOLO && backup_info.successful()).then_some(relevant_files);
+        (backup_info, solo_files)
     }
 
     fn execute_backup_as_zip(&mut self, backup: &Backup, scan: &ScanInfo, format: &BackupFormats) -> BackupInfo {
@@ -1673,13 +1714,18 @@ impl GameLayout {
         }
     }
 
-    fn execute_backup(&mut self, backup: &Backup, scan: &ScanInfo, format: &BackupFormats) -> BackupInfo {
+    fn execute_backup(
+        &mut self,
+        backup: &Backup,
+        scan: &ScanInfo,
+        format: &BackupFormats,
+    ) -> (BackupInfo, Option<Vec<StrictPath>>) {
         if backup.only_inherits_and_overrides() {
-            BackupInfo::default()
+            (BackupInfo::default(), None)
         } else {
             match format.chosen {
                 BackupFormat::Simple => self.execute_backup_as_simple(backup, scan),
-                BackupFormat::Zip => self.execute_backup_as_zip(backup, scan, format),
+                BackupFormat::Zip => (self.execute_backup_as_zip(backup, scan, format), None),
             }
         }
     }
@@ -1710,17 +1756,28 @@ impl GameLayout {
     }
 
     /// Handle legacy/irregular backups.
-    pub fn migrate_backups(&mut self, save: bool) {
-        self.migrate_legacy_backup(save);
-        self.migrate_initial_empty_backup(save);
+    pub fn migrate_backups(&mut self, save: bool) -> Result<(), Error> {
+        self.migrate_legacy_backup(save)?;
+        if self.migrate_initial_empty_backup().is_some() && save {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn migrate_for_restore(&mut self) {
+        if let Err(e) = self.migrate_backups(true) {
+            log::warn!("[{}] Unable to save migrated backup history: {e:?}", self.mapping.name);
+            // Saving reloaded the mapping. A read-only backup can still be restored.
+            let _ = self.migrate_backups(false);
+        }
     }
 
     /// Handle legacy backups from before multi-backup support.
-    pub fn migrate_legacy_backup(&mut self, save: bool) {
+    pub fn migrate_legacy_backup(&mut self, save: bool) -> Result<(), Error> {
         if !self.mapping.backups.is_empty() || self.mapping.drives.is_empty() {
             // If `backups` are not empty, then we've already migrated and have backups.
             // If `drives` is empty, then this is a brand new mapping and there are no backups yet.
-            return;
+            return Ok(());
         }
 
         let mut backup = FullBackup {
@@ -1751,13 +1808,14 @@ impl GameLayout {
         if !backup.files.is_empty() || backup.registry.hash.is_some() {
             self.mapping.backups.push_back(backup);
             if save {
-                self.save();
+                self.save()?;
             }
         }
+        Ok(())
     }
 
     /// See: https://github.com/mtkennerly/ludusavi/issues/360
-    fn migrate_initial_empty_backup(&mut self, save: bool) -> Option<()> {
+    fn migrate_initial_empty_backup(&mut self) -> Option<()> {
         let initial = self.mapping.backups.front_mut()?;
         if !initial.files.is_empty() || initial.registry.hash.is_some() {
             // Initial backup is not empty.
@@ -1766,9 +1824,6 @@ impl GameLayout {
 
         if initial.children.is_empty() {
             self.mapping.backups.pop_front();
-            if save {
-                self.save();
-            }
             return Some(());
         }
 
@@ -1794,10 +1849,6 @@ impl GameLayout {
             initial.registry = registry;
         }
 
-        if save {
-            self.save();
-        }
-
         Some(())
     }
 
@@ -1809,7 +1860,7 @@ impl GameLayout {
         retention: Retention,
         only_constructive: bool,
     ) -> Option<BackupInfo> {
-        if !scan.found_anything() || scan.all_ignored() {
+        if !scan.can_report_game() || scan.all_ignored() {
             log::trace!("[{}] nothing to back up", scan.game_name);
             return None;
         }
@@ -1838,7 +1889,16 @@ impl GameLayout {
             return Some(BackupInfo::total_failure(scan, BackupError::App(e)));
         }
 
-        self.migrate_backups(true);
+        let publication_failed = |error| {
+            log::error!("[{}] Failed to save backup history: {error:?}", scan.game_name);
+            Some(BackupInfo {
+                discarded: true,
+                ..BackupInfo::total_failure(scan, BackupError::App(error))
+            })
+        };
+        if let Err(error) = self.migrate_backups(true) {
+            return publication_failed(error);
+        }
         match self.plan_backup(scan, now, format, retention) {
             None => {
                 log::info!("[{}] no need for new backup", scan.game_name);
@@ -1864,8 +1924,19 @@ impl GameLayout {
                     backup.kind(),
                     backup.name()
                 );
+                // SOLO replaces files in place, so catch known permission failures
+                // before changing them. A later publication failure is still possible.
+                if backup.name() == SOLO {
+                    let path = Self::mapping_file(&self.path);
+                    if let Err(e) = IndividualMapping::writable_metadata(&path) {
+                        return publication_failed(Error::UnableToSaveBackupMapping {
+                            path,
+                            why: e.to_string(),
+                        });
+                    }
+                }
                 let original_drives = self.mapping.drives.clone();
-                let mut backup_info = self.execute_backup(&backup, scan, format);
+                let (mut backup_info, solo_files) = self.execute_backup(&backup, scan, format);
                 backup.prune_failures(&backup_info, scan);
                 let failed = !backup_info.successful();
                 // A failed backup is missing the files it could not read, so it must
@@ -1879,13 +1950,38 @@ impl GameLayout {
                     if !failed {
                         self.forget_excess_backups(retention);
                     }
-                    self.save();
-                    self.mapping_state = MappingState::Ok;
+                    if let Err(error) = self.save() {
+                        // Either generation may be referenced on disk. Keep both,
+                        // including any orphans, until a later successful backup.
+                        return publication_failed(error);
+                    }
+                    if let Some(files) = solo_files {
+                        self.remove_irrelevant_backup_files(SOLO, &files);
+                    }
+                    self.prune_irrelevant_parents();
                 } else {
                     self.mapping.drives = original_drives;
                     backup_info.discarded = true;
+                    // The timestamped path was unused before this attempt. Other
+                    // orphans may be complete backups with an unpublished mapping.
+                    if backup.name() != SOLO
+                        && let Ok(dir) = self.path.as_std_path_buf()
+                    {
+                        let path = dir.join(backup.name());
+                        match format.chosen {
+                            BackupFormat::Simple => {
+                                let _ = std::fs::remove_dir_all(path);
+                            }
+                            BackupFormat::Zip if !keep_previous => {
+                                let _ = std::fs::remove_file(path);
+                            }
+                            BackupFormat::Zip => (), // Its staging file was discarded.
+                        }
+                    }
                 }
-                self.prune_irrelevant_parents();
+                if backup.name() == SOLO {
+                    self.remove_empty_backup_subdirs(SOLO);
+                }
                 Some(backup_info)
             }
         }
@@ -1895,7 +1991,7 @@ impl GameLayout {
         let mut available_backups = vec![];
 
         if self.path.is_dir() {
-            self.migrate_backups(true);
+            self.migrate_for_restore();
             available_backups = self.restorable_backups_flattened();
         }
 
@@ -1929,7 +2025,7 @@ impl GameLayout {
         let id = self.verify_id(id);
 
         if self.path.is_dir() {
-            self.migrate_backups(true);
+            self.migrate_for_restore();
             found_files = self.restorable_files(
                 &id,
                 ScanKind::Restore,
@@ -2611,10 +2707,9 @@ impl BackupLayout {
 
     pub fn validate_game(&self, name: &str, backup_id: BackupId) -> bool {
         self.contains_game(name)
-            && self.try_game_layout(name).is_some_and(|mut layout| {
-                layout.migrate_backups(false);
-                layout.validate(backup_id)
-            })
+            && self
+                .try_game_layout(name)
+                .is_some_and(|mut layout| layout.migrate_backups(false).is_ok() && layout.validate(backup_id))
     }
 
     /// An empty directory list would tell Rclone to sync everything.
@@ -4512,16 +4607,16 @@ mod tests {
             let mut game_layout = layout.game_layout("migrate-legacy-backup");
             assert_eq!(before, game_layout.mapping);
 
-            game_layout.migrate_legacy_backup(false);
+            game_layout.migrate_legacy_backup(false).unwrap();
             assert_eq!(after, game_layout.mapping);
 
             // Idempotent:
-            game_layout.migrate_legacy_backup(false);
+            game_layout.migrate_legacy_backup(false).unwrap();
             assert_eq!(after, game_layout.mapping);
 
             // No-op with default data:
             let mut game_layout = GameLayout::default();
-            game_layout.migrate_legacy_backup(false);
+            game_layout.migrate_legacy_backup(false).unwrap();
             assert_eq!(GameLayout::default().mapping, game_layout.mapping);
         }
 
@@ -4573,16 +4668,16 @@ mod tests {
             };
             assert_eq!(before, game_layout.mapping);
 
-            game_layout.migrate_initial_empty_backup(false);
+            game_layout.migrate_initial_empty_backup();
             assert_eq!(after, game_layout.mapping);
 
             // Idempotent:
-            game_layout.migrate_initial_empty_backup(false);
+            game_layout.migrate_initial_empty_backup();
             assert_eq!(after, game_layout.mapping);
 
             // No-op with default data:
             let mut game_layout = GameLayout::default();
-            game_layout.migrate_initial_empty_backup(false);
+            game_layout.migrate_initial_empty_backup();
             assert_eq!(GameLayout::default().mapping, game_layout.mapping);
         }
 
@@ -4632,16 +4727,16 @@ mod tests {
             };
             assert_eq!(before, game_layout.mapping);
 
-            game_layout.migrate_initial_empty_backup(false);
+            game_layout.migrate_initial_empty_backup();
             assert_eq!(after, game_layout.mapping);
 
             // Idempotent:
-            game_layout.migrate_initial_empty_backup(false);
+            game_layout.migrate_initial_empty_backup();
             assert_eq!(after, game_layout.mapping);
 
             // No-op with default data:
             let mut game_layout = GameLayout::default();
-            game_layout.migrate_initial_empty_backup(false);
+            game_layout.migrate_initial_empty_backup();
             assert_eq!(GameLayout::default().mapping, game_layout.mapping);
         }
     }
@@ -4886,6 +4981,310 @@ children: []
                 std::fs::read(target.interpret().unwrap()).unwrap().as_slice(),
                 "the recovered file was not copied over the previous one"
             );
+        }
+
+        // A non-empty directory in place of mapping.yaml blocks both writes and
+        // atomic replacement, independently of permissions or the current user.
+        fn block_mapping_publication(layout: &GameLayout) -> std::path::PathBuf {
+            let path = GameLayout::mapping_file(&layout.path).as_std_path_buf().unwrap();
+            if path.is_file() {
+                std::fs::remove_file(&path).unwrap();
+            }
+            std::fs::create_dir_all(path.join("blocker")).unwrap();
+            path
+        }
+
+        fn assert_publication_failed(scan: &ScanInfo, info: &BackupInfo) {
+            assert!(!info.successful());
+            assert!(info.discarded);
+            assert!(!scan.needs_cloud_sync(info));
+            assert_eq!(0, scan.sum_bytes(Some(info)));
+            assert_eq!(scan.found_files.len(), info.failed_files.len());
+            assert!(
+                info.failed_files
+                    .values()
+                    .all(|e| matches!(e, BackupError::App(Error::UnableToSaveBackupMapping { .. })))
+            );
+        }
+
+        #[test]
+        fn failed_publication_keeps_both_generations_until_retry() {
+            for chosen in [BackupFormat::Simple, BackupFormat::Zip] {
+                for retention in [Retention::new(2, 0), Retention::new(1, 1)] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let (good, bad) = save_files(tmp.path());
+                    let mut layout = game_layout(tmp.path());
+                    let formats = BackupFormats {
+                        chosen,
+                        ..Default::default()
+                    };
+                    let backup = |layout: &mut GameLayout, version: i64| {
+                        let content = format!("version {version}");
+                        good.write_with_content(&content).unwrap();
+                        let scan = scan_with_good_content(&good, &bad, &content);
+                        let info = layout
+                            .back_up(&scan, &when(version), &formats, retention, false)
+                            .unwrap();
+                        (scan, info)
+                    };
+                    assert!(backup(&mut layout, 0).1.successful());
+                    let (healthy_scan, healthy_info) = backup(&mut layout, 1);
+                    assert!(healthy_info.successful());
+                    let mapping = GameLayout::mapping_file(&layout.path);
+                    let original = mapping.try_read().unwrap();
+                    let previous = layout.mapping.clone();
+                    let oldest = if retention.differential == 0 {
+                        &previous.backups[0].name
+                    } else {
+                        &previous.backups[0].children[0].name
+                    };
+                    let retired = layout.path.joined(oldest);
+                    let payload = match chosen {
+                        BackupFormat::Simple => previous.game_file_immutable(&layout.path, &good, oldest),
+                        BackupFormat::Zip => retired.clone(),
+                    };
+                    let bytes = std::fs::read(payload.as_std_path_buf().unwrap()).unwrap();
+                    let orphan = layout.path.joined("backup-untracked");
+                    let stale = layout.path.joined(format!("{}old", StrictPath::TEMP_FILE_PREFIX));
+                    orphan.write_with_content("keep").unwrap();
+                    stale.write_with_content("keep").unwrap();
+
+                    let blocked = block_mapping_publication(&layout);
+                    let (scan, info) = backup(&mut layout, 2);
+                    assert_publication_failed(&scan, &info);
+                    let cloud_layout = BackupLayout::new(layout.path.popped());
+                    for even_if_unchanged in [false, true] {
+                        let eligible: Vec<_> = [(&healthy_scan, &healthy_info), (&scan, &info)]
+                            .into_iter()
+                            .map(|(scan, backup)| {
+                                crate::cloud::should_upload_after_backup(
+                                    &cloud_layout,
+                                    scan,
+                                    Some(backup),
+                                    &crate::scan::OperationStepDecision::Processed,
+                                    even_if_unchanged,
+                                )
+                            })
+                            .collect();
+                        assert_eq!(vec![true, false], eligible);
+                    }
+                    assert_eq!(bytes, std::fs::read(payload.as_std_path_buf().unwrap()).unwrap());
+                    assert!(orphan.is_file() && stale.is_file());
+                    assert!(blocked.join("blocker").is_dir());
+                    let unpublished = previous
+                        .irrelevant_parents(&layout.path)
+                        .into_iter()
+                        .find(|x| x.exists() && x != &orphan)
+                        .unwrap();
+
+                    // The old layout could not reload the mapping. It must not
+                    // overwrite a repaired file with a guess about what landed.
+                    std::fs::remove_dir_all(blocked).unwrap();
+                    mapping.write_with_content(&original).unwrap();
+                    assert!(layout.save().is_err());
+                    assert!(!backup(&mut layout, 3).1.successful());
+                    assert_eq!(original, mapping.try_read().unwrap());
+                    assert!(unpublished.exists());
+
+                    let mut fresh = GameLayout::load(layout.path).unwrap();
+                    assert_eq!(previous, fresh.mapping);
+                    assert!(fresh.validate(BackupId::Latest));
+                    // A failed payload retry must not sweep the completed,
+                    // unpublished generation along with its own partial output.
+                    let scan = scan_with_good_content(&good, &bad, "unreadable");
+                    std::fs::remove_file(good.as_std_path_buf().unwrap()).unwrap();
+                    let retry = fresh.back_up(&scan, &when(4), &formats, retention, false).unwrap();
+                    assert!(retry.discarded && retry.failed_files.contains_key(&good));
+                    assert!(unpublished.exists() && orphan.is_file() && stale.is_file());
+                    assert_eq!(original, mapping.try_read().unwrap());
+                    assert_eq!(bytes, std::fs::read(payload.as_std_path_buf().unwrap()).unwrap());
+
+                    assert!(backup(&mut fresh, 5).1.successful());
+                    assert!(!retired.exists() && !unpublished.exists());
+                    assert!(!orphan.exists() && !stale.exists());
+                    assert!(fresh.validate(BackupId::Latest));
+                }
+            }
+        }
+
+        #[test]
+        fn failed_first_publication_does_not_let_a_retry_prune_untracked_data() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+            let root = BackupLayout::new(StrictPath::from(tmp.path().join("backups")));
+            let mut layout = root.game_layout("game");
+            let formats = BackupFormats {
+                chosen: BackupFormat::Zip,
+                ..Default::default()
+            };
+            let scan = scan(&good, &bad);
+            let retention = Retention::new(1, 0);
+            let blocked = block_mapping_publication(&layout);
+            let info = layout.back_up(&scan, &when(0), &formats, retention, false).unwrap();
+            assert_publication_failed(&scan, &info);
+            let zip = layout.path.joined("backup-20260101T000000Z.zip");
+            let bytes = std::fs::read(zip.as_std_path_buf().unwrap()).unwrap();
+            std::fs::remove_dir_all(blocked).unwrap();
+
+            let mut fresh = root.game_layout("game");
+            assert!(matches!(
+                fresh.mapping_error_before_backup(),
+                Some(Error::MissingBackupMapping { .. })
+            ));
+            let retry = fresh.back_up(&scan, &when(1), &formats, retention, false).unwrap();
+            assert!(!retry.successful());
+            assert!(!scan.needs_cloud_sync(&retry));
+            assert_eq!(bytes, std::fs::read(zip.as_std_path_buf().unwrap()).unwrap());
+        }
+
+        #[test]
+        fn copying_a_partial_first_solo_backup_leaves_cleanup_for_publication() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+            let mut layout = game_layout(tmp.path());
+            let scan = scan(&good, &bad);
+            let backup = layout
+                .plan_backup(&scan, &when(0), &BackupFormats::default(), Retention::new(1, 0))
+                .unwrap();
+            let empty = layout.path.joined("drive-0/empty");
+            empty.create_dirs().unwrap();
+            make_bad_unreadable(tmp.path());
+
+            let (info, _) = layout.execute_backup_as_simple(&backup, &scan);
+            assert!(info.failed_files.contains_key(&bad));
+            assert!(empty.is_dir());
+        }
+
+        #[test]
+        fn wholly_failed_first_backup_does_not_block_retry_with_its_empty_container() {
+            for chosen in [BackupFormat::Simple, BackupFormat::Zip] {
+                let tmp = tempfile::tempdir().unwrap();
+                let (good, bad) = save_files(tmp.path());
+                let scan = scan(&good, &bad);
+                let mut layout = game_layout(tmp.path());
+                let formats = BackupFormats {
+                    chosen,
+                    ..Default::default()
+                };
+                let retention = Retention::new(2, 0);
+
+                std::fs::remove_file(good.as_std_path_buf().unwrap()).unwrap();
+                std::fs::remove_file(bad.as_std_path_buf().unwrap()).unwrap();
+                let info = layout.back_up(&scan, &when(0), &formats, retention, false).unwrap();
+                assert!(info.discarded);
+                assert_eq!(2, info.failed_files.len());
+                assert!(layout.path.read_dir().unwrap().next().is_none());
+
+                save_files(tmp.path());
+                let mut fresh = BackupLayout::new(layout.path.popped()).game_layout("game");
+                assert!(
+                    fresh
+                        .back_up(&scan, &when(1), &formats, retention, false)
+                        .unwrap()
+                        .successful()
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn mapping_replacement_preserves_unix_access_bits_through_symlinks() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("mapping.yaml");
+            let link = tmp.path().join("link.yaml");
+            symlink(&target, &link).unwrap();
+            let mut mapping = IndividualMapping::new("original".to_owned());
+            mapping.save(&StrictPath::from(target.as_path())).unwrap();
+            assert_eq!(0, std::fs::metadata(&target).unwrap().permissions().mode() & 0o077);
+            for (file, name) in [(&target, "regular"), (&link, "symlink")] {
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o4640)).unwrap();
+                mapping.name = name.to_owned();
+                mapping.save(&StrictPath::from(file.as_path())).unwrap();
+                assert_eq!(0o640, std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777);
+                assert_eq!(
+                    name,
+                    IndividualMapping::load(&StrictPath::from(target.as_path()))
+                        .unwrap()
+                        .name
+                );
+                assert!(link.is_symlink());
+            }
+        }
+
+        #[test]
+        fn readonly_mapping_allows_noop_but_rejects_edits_and_solo_replacement() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+            let mut layout = game_layout(tmp.path());
+            let formats = BackupFormats::default();
+            let retention = Retention::new(1, 0);
+            layout
+                .back_up(&scan(&good, &bad), &when(0), &formats, retention, false)
+                .unwrap();
+            let mapping = GameLayout::mapping_file(&layout.path);
+            let previous = layout.mapping.clone();
+            let mut permissions = mapping.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(mapping.as_std_path_buf().unwrap(), permissions).unwrap();
+            layout.save().unwrap();
+            layout.set_backup_locked(&BackupId::Latest, true);
+            assert!(matches!(layout.save(), Err(Error::UnableToSaveBackupMapping { .. })));
+            assert_eq!(previous, layout.mapping);
+            assert!(mapping.metadata().unwrap().permissions().readonly());
+
+            good.write_with_content("changed").unwrap();
+            let mut scan = scan_with_good_content(&good, &bad, "changed");
+            scan.found_files.get_mut(&bad).unwrap().change = ScanChange::Removed;
+            let a = previous.game_file_immutable(&layout.path, &good, SOLO);
+            let b = previous.game_file_immutable(&layout.path, &bad, SOLO);
+            let info = layout.back_up(&scan, &when(1), &formats, retention, false).unwrap();
+            assert_publication_failed(&scan, &info);
+            assert_eq!("good", a.try_read().unwrap());
+            assert_eq!("bad", b.try_read().unwrap());
+            assert_eq!(previous, IndividualMapping::load(&mapping).unwrap());
+            assert!(partial_files(tmp.path()).is_empty());
+
+            mapping.unset_readonly().unwrap();
+            assert!(
+                layout
+                    .back_up(&scan, &when(2), &formats, retention, false)
+                    .unwrap()
+                    .successful()
+            );
+            assert_eq!("changed", a.try_read().unwrap());
+            assert!(!b.exists());
+        }
+
+        #[test]
+        fn failed_migration_aborts_backup_but_keeps_readonly_history_available() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (good, bad) = save_files(tmp.path());
+            let mut layout = game_layout(tmp.path());
+            let file = layout.mapping.game_file(&layout.path, &good, SOLO);
+            file.create_parent_dir().unwrap();
+            file.write_with_content("legacy").unwrap();
+            layout.save().unwrap();
+            let mapping = GameLayout::mapping_file(&layout.path);
+            let before = mapping.try_read().unwrap();
+            let mut permissions = mapping.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(mapping.as_std_path_buf().unwrap(), permissions).unwrap();
+
+            let scan = scan(&good, &bad);
+            let info = layout
+                .back_up(&scan, &when(1), &BackupFormats::default(), Retention::new(1, 0), false)
+                .unwrap();
+            assert_publication_failed(&scan, &info);
+            assert_eq!("legacy", file.try_read().unwrap());
+            assert_eq!(1, layout.get_backups().len());
+            assert_eq!(before, mapping.try_read().unwrap());
+            mapping.unset_readonly().unwrap();
+            let mut fresh = GameLayout::load(layout.path).unwrap();
+            fresh.migrate_backups(true).unwrap();
+            assert_eq!(fresh.mapping.serialize(), mapping.try_read().unwrap());
+            assert!(fresh.validate(BackupId::Latest));
         }
 
         #[test]
@@ -5926,7 +6325,7 @@ children: []
                 },
             );
 
-            layout.migrate_legacy_backup(false);
+            layout.migrate_legacy_backup(false).unwrap();
             assert_eq!(1, layout.mapping.backups.len());
             assert_eq!(SOLO, layout.mapping.backups[0].name);
             assert_eq!(
@@ -6003,7 +6402,7 @@ children: []
                         let backup = layout.find_by_id_flattened(&BackupId::Latest).unwrap();
                         if version == 1 {
                             layout.set_backup_locked(&backup.id(), true);
-                            layout.save();
+                            layout.save().unwrap();
                         }
                         if version > 0 {
                             names.push(backup.name().to_string());
@@ -6119,7 +6518,7 @@ children: []
                     let parent = layout.mapping.backups.back().unwrap();
                     let id = BackupId::Named(parent.children[0].name.clone());
                     layout.set_backup_locked(&id, true);
-                    layout.save();
+                    layout.save().unwrap();
                     id
                 };
 
@@ -6925,7 +7324,7 @@ children: []
                     let child = layout.mapping.backups[0].children[0].name.clone();
                     let locked = BackupId::Named(child.clone());
                     layout.set_backup_locked(&locked, true);
-                    layout.save();
+                    layout.save().unwrap();
 
                     // A new full changes b and removes c. Both must still restore from the old full.
                     write_file(&a, b"a3");
@@ -6959,7 +7358,7 @@ children: []
                     // Unlocking allows the old chain to be pruned and in-place backups to resume.
                     let previous_full = layout.mapping.backups[1].name.clone();
                     layout.set_backup_locked(&locked, false);
-                    layout.save();
+                    layout.save().unwrap();
                     write_file(&a, b"a5");
                     write_file(&b, b"b5");
                     c.remove().unwrap();

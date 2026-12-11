@@ -427,6 +427,7 @@ impl Translator {
             Error::SomeEntriesFailed => self.some_entries_failed(),
             Error::CannotPrepareBackupTarget { path } => self.cannot_prepare_backup_target(path),
             Error::UnreadableBackupMapping { path, why } => self.unreadable_backup_mapping(path, why),
+            Error::UnableToSaveBackupMapping { path, why } => self.unable_to_save_backup_mapping(path, why),
             Error::MissingBackupMapping { path } => self.missing_backup_mapping(path),
             Error::RestorationSourceInvalid { path } => self.restoration_source_is_invalid(path),
             Error::RegistryIssue => self.registry_issue(),
@@ -922,6 +923,13 @@ impl Translator {
         let mut args = FluentArgs::new();
         args.set(PATH, path.render());
         let message = translate_args("unreadable-backup-mapping", &args);
+        format!("{message} ({why})")
+    }
+
+    pub fn unable_to_save_backup_mapping(&self, path: &StrictPath, why: &str) -> String {
+        let mut args = FluentArgs::new();
+        args.set(PATH, path.render());
+        let message = translate_args("unable-to-save-backup-mapping", &args);
         format!("{message} ({why})")
     }
 
@@ -1829,6 +1837,10 @@ extra-blank-lines =
             Error::UnreadableBackupMapping {
                 path: StrictPath::new("/tmp/mapping.yaml"),
                 why: "corrupt".to_string(),
+            },
+            Error::UnableToSaveBackupMapping {
+                path: StrictPath::new("/tmp/mapping.yaml"),
+                why: "read-only".to_string(),
             },
             Error::MissingBackupMapping {
                 path: StrictPath::new("/tmp/mapping.yaml"),

@@ -119,6 +119,10 @@ pub enum Error {
         path: StrictPath,
         why: String,
     },
+    UnableToSaveBackupMapping {
+        path: StrictPath,
+        why: String,
+    },
     MissingBackupMapping {
         path: StrictPath,
     },
