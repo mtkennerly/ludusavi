@@ -148,13 +148,43 @@ pub fn windows_physical_to_semantic(physical: &StrictPath, known_folders: &Known
         });
     }
 
-    static USER_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^C:/Users/[^/]+/(.+)$").unwrap());
+    static USER_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^C:/Users/([^/]+)/(.+)$").unwrap());
+    static PROGRAM_DATA_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^C:/ProgramData/(.+)$").unwrap());
+    static WINDOWS_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^C:/Windows/(.+)$").unwrap());
 
     let normalized = normalize_path(&rendered);
     if let Some(captures) = USER_PATH.captures(&normalized)
+        && let Some(user) = captures.get(1)
+        && let Some(tail) = captures.get(2)
+    {
+        let user_lower = user.as_str().to_ascii_lowercase();
+        if user_lower == "public" {
+            return Some(semantic::Path {
+                base: semantic::Base::WinPublic,
+                tail: tail.as_str().to_string(),
+            });
+        }
+        if !semantic::prefix::SYSTEM_USERS.contains(&user_lower.as_str()) {
+            return classify_windows_user_subpath(tail.as_str());
+        }
+    }
+
+    if let Some(captures) = PROGRAM_DATA_PATH.captures(&normalized)
         && let Some(tail) = captures.get(1)
     {
-        return classify_windows_user_subpath(tail.as_str());
+        return Some(semantic::Path {
+            base: semantic::Base::WinProgramData,
+            tail: tail.as_str().to_string(),
+        });
+    }
+
+    if let Some(captures) = WINDOWS_PATH.captures(&normalized)
+        && let Some(tail) = captures.get(1)
+    {
+        return Some(semantic::Path {
+            base: semantic::Base::WinDir,
+            tail: tail.as_str().to_string(),
+        });
     }
 
     extract_drive_path(&rendered)
@@ -671,6 +701,27 @@ mod tests {
                 "C:/Users/Bob/CustomFolder/save.dat",
                 semantic::Base::WinHome,
                 "CustomFolder/save.dat",
+            ),
+            (
+                "C:/Users/Public/Documents/Game/save.dat",
+                semantic::Base::WinPublic,
+                "Documents/Game/save.dat",
+            ),
+            ("C:/Users/Public/save.dat", semantic::Base::WinPublic, "save.dat"),
+            (
+                "C:/Users/Default/AppData/Roaming/Game/save.dat",
+                semantic::Base::WinDrive('c'),
+                "Users/Default/AppData/Roaming/Game/save.dat",
+            ),
+            (
+                "C:/ProgramData/Game/save.dat",
+                semantic::Base::WinProgramData,
+                "Game/save.dat",
+            ),
+            (
+                "C:/Windows/System32/config.dat",
+                semantic::Base::WinDir,
+                "System32/config.dat",
             ),
         ] {
             let result = windows_physical_to_semantic(&StrictPath::new(raw), &empty_kf).unwrap();
