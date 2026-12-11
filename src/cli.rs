@@ -487,14 +487,17 @@ fn run_inner(
             if should_sync_cloud_after {
                 let changed_games: Vec<_> = info
                     .iter()
-                    .filter(|(_, scan_info, backup_info, _)| {
-                        backup_info
-                            .as_ref()
-                            .is_some_and(|backup_info| scan_info.needs_cloud_sync(backup_info))
+                    .filter(|(_, scan_info, backup_info, decision)| match backup_info {
+                        Some(backup_info) => scan_info.needs_cloud_sync(backup_info),
+                        None => {
+                            should_sync_cloud_after_even_if_unchanged
+                                && *decision == OperationStepDecision::Processed
+                                && layout.can_upload_unchanged(scan_info)
+                        }
                     })
                     .map(|(_, scan_info, _, _)| scan_info.game_name.clone())
                     .collect();
-                if !changed_games.is_empty() || should_sync_cloud_after_even_if_unchanged {
+                if !changed_games.is_empty() {
                     let sync_result = sync_cloud(
                         &config,
                         &backup_dir,
@@ -1699,8 +1702,7 @@ fn sync_cloud(
 
     let games = if !games.is_empty() {
         let layout = BackupLayout::new(local.clone());
-        let games: Vec<_> = games.iter().filter_map(|x| layout.game_folder(x).leaf()).collect();
-        games
+        layout.cloud_game_folders(games.iter())?
     } else {
         vec![]
     };
