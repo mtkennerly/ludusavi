@@ -426,11 +426,7 @@ impl App {
         let remote = crate::cloud::validate_cloud_config(&self.config, &self.config.cloud.path)?;
 
         let games = match games {
-            Some(games) => {
-                let layout = BackupLayout::new(local.clone());
-                let games: Vec<_> = games.iter().filter_map(|x| layout.game_folder(x).leaf()).collect();
-                games
-            }
+            Some(games) => BackupLayout::new(local.clone()).cloud_game_folders(games.iter())?,
             None => vec![],
         };
 
@@ -5283,6 +5279,26 @@ mod tests {
             running: Some(BTreeSet::from(["OldRevGame".to_string()])),
         }));
         assert!(app.watch.status().running_games.is_empty());
+    }
+
+    #[test]
+    fn empty_cloud_selection_cannot_start_a_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        app.config.cloud.remote = Some(Remote::Custom { id: "test".into() });
+        let stub = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+        app.config.apps.rclone.path = StrictPath::from(stub.path());
+
+        assert_eq!(
+            Err(Error::NoSaveDataFound),
+            app.start_sync_cloud(
+                &StrictPath::from(tmp.path()),
+                SyncDirection::Upload,
+                Finality::Preview,
+                Some(GameSelection::group(HashSet::new())),
+                false,
+            ),
+        );
     }
 
     #[test]

@@ -15,8 +15,8 @@ use crate::{
         manifest::Os,
     },
     scan::{
-        BackupError, BackupId, BackupInfo, ScanChange, ScanInfo, ScanKind, ScannedFile, game_file_target,
-        prepare_backup_target, registry, semantic,
+        BackupError, BackupId, BackupInfo, OperationStepDecision, ScanChange, ScanInfo, ScanKind, ScannedFile,
+        game_file_target, prepare_backup_target, registry, semantic,
     },
 };
 
@@ -2615,6 +2615,40 @@ impl BackupLayout {
                 layout.migrate_backups(false);
                 layout.validate(backup_id)
             })
+    }
+
+    pub fn should_upload_after_backup(
+        &self,
+        scan: &ScanInfo,
+        backup: Option<&BackupInfo>,
+        decision: &OperationStepDecision,
+        upload_unchanged: bool,
+    ) -> bool {
+        if *decision != OperationStepDecision::Processed {
+            return false;
+        }
+
+        match backup {
+            Some(backup) => scan.needs_cloud_sync(backup),
+            // Resolving a conflict by uploading can reuse an existing backup.
+            // A matching scan alone doesn't guarantee the payload is still there.
+            None => {
+                upload_unchanged
+                    && scan.has_backups
+                    && !scan.all_ignored()
+                    && scan.overall_change() == ScanChange::Same
+                    && self.validate_game(&scan.game_name, BackupId::Latest)
+            }
+        }
+    }
+
+    /// An empty directory list would tell Rclone to sync everything.
+    pub fn cloud_game_folders<'a>(&self, games: impl Iterator<Item = &'a String>) -> Result<Vec<String>, Error> {
+        games
+            .map(|game| self.game_folder(game).leaf())
+            .collect::<Option<Vec<_>>>()
+            .filter(|folders| !folders.is_empty())
+            .ok_or(Error::NoSaveDataFound)
     }
 
     fn contains_game(&self, name: &str) -> bool {

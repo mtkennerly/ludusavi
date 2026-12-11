@@ -72,7 +72,12 @@ impl Ludusavi {
         &self.config.backup.path
     }
 
-    fn sync_cloud(&self, sync: SyncDirection, finality: Finality, games: &[String]) -> Result<Vec<CloudChange>, Error> {
+    fn sync_cloud(
+        &self,
+        sync: SyncDirection,
+        finality: Finality,
+        games: Option<&[String]>,
+    ) -> Result<Vec<CloudChange>, Error> {
         match finality {
             Finality::Preview => log::info!("checking cloud sync"),
             Finality::Final => log::info!("performing cloud sync"),
@@ -80,10 +85,9 @@ impl Ludusavi {
 
         let remote = crate::cloud::validate_cloud_config(&self.config, &self.config.cloud.path)?;
 
-        let games = if !games.is_empty() {
-            games.iter().filter_map(|x| self.layout.game_folder(x).leaf()).collect()
-        } else {
-            vec![]
+        let games = match games {
+            Some(games) => self.layout.cloud_game_folders(games.iter())?,
+            None => vec![],
         };
 
         let rclone = Rclone::new(self.config.apps.rclone.clone(), remote);
@@ -154,13 +158,10 @@ impl Ludusavi {
             && !finality.preview()
             && crate::cloud::validate_cloud_config(&self.config, &self.config.cloud.path).is_ok();
         let mut should_sync_cloud_after = cloud_sync && !finality.preview();
-        let mut should_sync_cloud_after_even_if_unchanged = false;
+        let mut upload_unchanged = false;
         if cloud_sync {
-            let changes = self.sync_cloud(
-                SyncDirection::Upload,
-                Finality::Preview,
-                if games_specified { &games } else { &[] },
-            );
+            let scope = games_specified.then_some(games.as_slice());
+            let changes = self.sync_cloud(SyncDirection::Upload, Finality::Preview, scope);
             match changes {
                 Ok(changes) => {
                     if !changes.is_empty() {
@@ -168,11 +169,7 @@ impl Ludusavi {
                             Some(direction @ SyncDirection::Download) => {
                                 // We need to download before the new backup
                                 // to keep mapping.yaml in a coherent state.
-                                if let Err(e) = self.sync_cloud(
-                                    direction,
-                                    Finality::Final,
-                                    if games_specified { &games } else { &[] },
-                                ) {
+                                if let Err(e) = self.sync_cloud(direction, Finality::Final, scope) {
                                     log::error!(
                                         "Failed to resolve save conflict pre-backup with direction {direction:?}: {e:?}"
                                     );
@@ -182,7 +179,7 @@ impl Ludusavi {
                             }
                             Some(SyncDirection::Upload) => {
                                 // We'll make the new backup first and then sync after.
-                                should_sync_cloud_after_even_if_unchanged = true;
+                                upload_unchanged = true;
                             }
                             None => {
                                 should_sync_cloud_after = false;
@@ -279,17 +276,16 @@ impl Ludusavi {
         log::info!("completed backup");
 
         if should_sync_cloud_after {
-            let changed_games: Vec<_> = info
+            let games_to_upload: Vec<_> = info
                 .iter()
-                .filter(|(_, scan_info, backup_info, _)| {
-                    backup_info
-                        .as_ref()
-                        .is_some_and(|backup_info| scan_info.needs_cloud_sync(backup_info))
+                .filter(|(_, scan, backup, decision)| {
+                    self.layout
+                        .should_upload_after_backup(scan, backup.as_ref(), decision, upload_unchanged)
                 })
-                .map(|(_, scan_info, _, _)| scan_info.game_name.clone())
+                .map(|(_, scan, _, _)| scan.game_name.clone())
                 .collect();
-            if !changed_games.is_empty() || should_sync_cloud_after_even_if_unchanged {
-                let sync_result = self.sync_cloud(SyncDirection::Upload, Finality::Final, &changed_games);
+            if !games_to_upload.is_empty() {
+                let sync_result = self.sync_cloud(SyncDirection::Upload, Finality::Final, Some(&games_to_upload));
                 if sync_result.is_err() {
                     reporter.trip_cloud_sync_failed();
                 }
@@ -349,21 +345,14 @@ impl Ludusavi {
             && !finality.preview()
             && crate::cloud::validate_cloud_config(&self.config, &self.config.cloud.path).is_ok();
         if cloud_sync {
-            let changes = self.sync_cloud(
-                SyncDirection::Upload,
-                Finality::Preview,
-                if games_specified { &games } else { &[] },
-            );
+            let scope = games_specified.then_some(games.as_slice());
+            let changes = self.sync_cloud(SyncDirection::Upload, Finality::Preview, scope);
             match changes {
                 Ok(changes) => {
                     if !changes.is_empty() {
                         match resolve_cloud_conflict {
                             Some(direction) => {
-                                if let Err(e) = self.sync_cloud(
-                                    direction,
-                                    Finality::Final,
-                                    if games_specified { &games } else { &[] },
-                                ) {
+                                if let Err(e) = self.sync_cloud(direction, Finality::Final, scope) {
                                     log::error!(
                                         "Failed to resolve save conflict pre-restore with direction {direction:?}: {e:?}"
                                     );
@@ -729,6 +718,101 @@ mod tests {
             write_file(&dir.joined("config.yaml"), b"backup:\n  retention: { full: 0 }\n");
             assert!(matches!(Ludusavi::load(), Err(Error::ConfigInvalid { .. })));
         });
+    }
+
+    #[cfg(unix)]
+    fn conflict_upload(games: &[&str]) -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let target = root.joined("backups");
+        let mut manifest = Manifest::default();
+        for name in ["Alpha", "Beta", "Gamma"] {
+            let save = root.joined(name);
+            write_file(&save, b"original");
+            manifest.0.insert(s(name), game_with_file(&save));
+        }
+
+        let mut api = Ludusavi::new(make_config(target.clone()), manifest);
+        api.back_up(parameters::BackUp {
+            finality: Finality::Final,
+            ..Default::default()
+        })
+        .unwrap();
+        write_file(&root.joined("Beta"), b"changed");
+        write_file(&target.joined("Gamma/mapping.yaml"), b"invalid: [");
+
+        // Record each invocation and report a conflict on preview.
+        let script = root.joined("rclone.sh");
+        write_file(
+            &script,
+            br#"printf '%s\n' "$@" >> "$0.log"
+for arg do
+    if [ "$arg" = --dry-run ]; then
+        echo '{"skipped":"copy","object":"mapping.yaml"}' >&2
+    fi
+done
+"#,
+        );
+        api.config.apps.rclone.path = StrictPath::new("/bin/sh");
+        api.config.apps.rclone.arguments = format!(r#""{}""#, script.render());
+        api.config.cloud.remote = Some(crate::cloud::Remote::Custom { id: s("test") });
+        api.back_up(parameters::BackUp {
+            games: games.iter().map(|name| s(name)).collect(),
+            finality: Finality::Final,
+            resolve_cloud_conflict: Some(SyncDirection::Upload),
+            ..Default::default()
+        })
+        .unwrap();
+
+        root.joined("rclone.sh.log")
+            .read()
+            .unwrap()
+            .lines()
+            .filter(|arg| matches!(*arg, "sync" | "--dry-run") || arg.starts_with("--include="))
+            .map(s)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflict_upload_keeps_unchanged_game_scoped() {
+        assert_eq!(
+            vec![
+                "sync",
+                "--dry-run",
+                "--include=/Alpha/**",
+                "sync",
+                "--include=/Alpha/**"
+            ],
+            conflict_upload(&["Alpha"]),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflict_upload_skips_failed_backup() {
+        assert_eq!(
+            vec!["sync", "--dry-run", "--include=/Gamma/**"],
+            conflict_upload(&["Gamma"]),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflict_upload_only_includes_eligible_games() {
+        assert_eq!(
+            vec![
+                "sync",
+                "--dry-run",
+                "--include=/Alpha/**",
+                "--include=/Beta/**",
+                "--include=/Gamma/**",
+                "sync",
+                "--include=/Alpha/**",
+                "--include=/Beta/**",
+            ],
+            conflict_upload(&["Alpha", "Beta", "Gamma"]),
+        );
     }
 
     #[test]
