@@ -71,6 +71,11 @@
   * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) as downgraded.
   * Rclone sync did not work when the `RCLONE_PROGRESS` environment variable was set.
     ([Contributed by bm1016bm-svg](https://github.com/mtkennerly/ludusavi/pull/635))
+  * Choosing to upload during a cloud conflict when backing up specific games
+    could sync unrelated games if the selected backup failed or had no changes.
+    Scoped cloud syncs also now escape glob characters in game folder names
+    and guard against conflicting custom Rclone filter flags.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/686))
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.

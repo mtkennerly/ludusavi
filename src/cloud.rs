@@ -643,14 +643,34 @@ impl Rclone {
 
     // Rclone combines include rules and lets filter rules reset earlier ones.
     // File lists override ordinary filters. Reject conflicts to preserve user exclusions.
-    fn conflicting_filter(args: &[String]) -> Option<&str> {
-        for arg in args {
-            let flag = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
+    fn conflicting_filter(args: &[String], env_var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<&str> {
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let (flag, inline_value) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
             match flag {
-                "--include" | "--include-from" | "--filter" | "--filter-from" | "--files-from" | "--files-from-raw"
+                "--include" | "--include-from" | "--filter-from" | "--files-from" | "--files-from-raw"
                 | "--files-from0" => return Some(flag),
-                // Short options can be grouped, e.g. -vf.
-                _ if flag.starts_with('-') && !flag.starts_with("--") && flag.contains('f') => return Some("-f"),
+                "--filter" => {
+                    let rule = inline_value.or_else(|| iter.next().map(String::as_str));
+                    if !rule.is_some_and(|r| r.starts_with("- ")) {
+                        return Some(flag);
+                    }
+                }
+                // Consume the value of allowed filter flags so `--exclude -foo` isn't mistaken for `-f`.
+                "--exclude" | "--exclude-from" | "--exclude-if-present" if inline_value.is_none() => {
+                    let _ = iter.next();
+                }
+                // Short options can be grouped, e.g. -vf or -vvf'+ /Beta/**'.
+                _ if flag.starts_with('-') && !flag.starts_with("--") => {
+                    if let Some((_, after_f)) = flag[1..].split_once('f') {
+                        let rule = (!after_f.is_empty())
+                            .then_some(after_f)
+                            .or_else(|| iter.next().map(String::as_str));
+                        if !rule.is_some_and(|r| r.starts_with("- ")) {
+                            return Some("-f");
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -664,7 +684,7 @@ impl Rclone {
             "RCLONE_FILES_FROM0",
         ]
         .into_iter()
-        .find(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+        .find(|key| env_var(key).is_some_and(|value| !value.is_empty()))
     }
 
     fn sync_args(
@@ -674,6 +694,20 @@ impl Rclone {
         direction: SyncDirection,
         finality: Finality,
         game_dirs: &[String],
+    ) -> Result<Vec<String>, CommandError> {
+        self.sync_args_with_env(local, remote_path, direction, finality, game_dirs, |key| {
+            std::env::var_os(key)
+        })
+    }
+
+    fn sync_args_with_env(
+        &self,
+        local: &StrictPath,
+        remote_path: &str,
+        direction: SyncDirection,
+        finality: Finality,
+        game_dirs: &[String],
+        env_var: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Vec<String>, CommandError> {
         let mut args = self.args(&[
             "sync".to_string(),
@@ -690,7 +724,7 @@ impl Rclone {
         }
 
         if !game_dirs.is_empty() {
-            if let Some(flag) = Self::conflicting_filter(&args) {
+            if let Some(flag) = Self::conflicting_filter(&args, env_var) {
                 return Err(CommandError::Launched {
                     program: self.app.path.raw().into(),
                     args: vec![],
@@ -759,12 +793,13 @@ mod tests {
         );
 
         let args = rclone
-            .sync_args(
+            .sync_args_with_env(
                 &StrictPath::new("local".to_string()),
                 "backups",
                 SyncDirection::Upload,
                 Finality::Final,
                 &[],
+                |_| None,
             )
             .unwrap();
 
@@ -792,7 +827,14 @@ mod tests {
             for finality in [Finality::Preview, Finality::Final] {
                 let filter_flags = |game_dirs: &[String]| {
                     rclone
-                        .sync_args(&StrictPath::new("local"), "backups", direction, finality, game_dirs)
+                        .sync_args_with_env(
+                            &StrictPath::new("local"),
+                            "backups",
+                            direction,
+                            finality,
+                            game_dirs,
+                            |_| None,
+                        )
                         .unwrap()
                         .into_iter()
                         .filter(|arg| arg.starts_with("--delete-excluded") || arg.starts_with("--ignore-case"))
@@ -820,6 +862,9 @@ mod tests {
             "--files-from0 list",
             "-f '+ /Beta/**'",
             "-vvf'+ /Beta/**'",
+            "--filter '! '",
+            "--filter",
+            "-f",
         ] {
             let rclone = Rclone::new(
                 App {
@@ -831,12 +876,13 @@ mod tests {
                 },
             );
             let args = |dirs: &[String]| {
-                rclone.sync_args(
+                rclone.sync_args_with_env(
                     &StrictPath::new("local"),
                     "backups",
                     SyncDirection::Download,
                     Finality::Final,
                     dirs,
+                    |_| None,
                 )
             };
             assert!(
@@ -845,9 +891,67 @@ mod tests {
             );
             assert!(
                 args(&[]).unwrap().starts_with(&shlex::split(custom).unwrap()),
-                "{custom}"
+                "{custom}",
             );
         }
+    }
+
+    #[test]
+    fn scoped_sync_allows_exclude_only_custom_rules_and_rejects_env_filters() {
+        for custom in [
+            "--exclude -foo",
+            "--exclude-from -filters.txt",
+            "--exclude-if-present -flag",
+            "--filter '- *.tmp'",
+            "--filter='- *.tmp'",
+            "-f '- *.tmp'",
+            "-vvf'- *.tmp'",
+        ] {
+            let rclone = Rclone::new(
+                App {
+                    path: StrictPath::new("rclone"),
+                    arguments: custom.to_string(),
+                },
+                Remote::Custom {
+                    id: "cloud".to_string(),
+                },
+            );
+            assert!(
+                rclone
+                    .sync_args_with_env(
+                        &StrictPath::new("local"),
+                        "backups",
+                        SyncDirection::Upload,
+                        Finality::Final,
+                        &["Alpha".to_string()],
+                        |_| None,
+                    )
+                    .unwrap()
+                    .starts_with(&shlex::split(custom).unwrap()),
+                "{custom}",
+            );
+        }
+
+        let rclone = Rclone::new(
+            App {
+                path: StrictPath::new("rclone"),
+                arguments: String::new(),
+            },
+            Remote::Custom {
+                id: "cloud".to_string(),
+            },
+        );
+        assert!(matches!(
+            rclone.sync_args_with_env(
+                &StrictPath::new("local"),
+                "backups",
+                SyncDirection::Upload,
+                Finality::Final,
+                &["Alpha".to_string()],
+                |key| (key == "RCLONE_FILTER").then(|| std::ffi::OsString::from("+ /Beta/**")),
+            ),
+            Err(CommandError::Launched { raw, .. }) if raw.contains("RCLONE_FILTER"),
+        ));
     }
 
     #[test]
@@ -996,12 +1100,13 @@ mod tests {
 
         // Upload preview with game filters.
         let upload_preview = rclone
-            .sync_args(
+            .sync_args_with_env(
                 &StrictPath::new("/tmp/local".to_string()),
                 r#"folder\sub"#,
                 SyncDirection::Upload,
                 Finality::Preview,
                 &["Game A".to_string(), "Game [AB] {1,2}".to_string()],
+                |_| None,
             )
             .unwrap();
         assert_eq!(
@@ -1028,12 +1133,13 @@ mod tests {
 
         // Download final swaps source/destination and omits --dry-run.
         let download_final = rclone
-            .sync_args(
+            .sync_args_with_env(
                 &StrictPath::new("/tmp/local".to_string()),
                 "backups",
                 SyncDirection::Download,
                 Finality::Final,
                 &[],
+                |_| None,
             )
             .unwrap();
         assert!(!download_final.contains(&"--dry-run".to_string()));

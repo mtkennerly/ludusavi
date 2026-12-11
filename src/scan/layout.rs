@@ -2610,7 +2610,7 @@ impl BackupLayout {
     }
 
     pub fn validate_game(&self, name: &str, backup_id: BackupId) -> bool {
-        self.games.contains_key(name)
+        self.contains_game(name)
             && self.try_game_layout(name).is_some_and(|mut layout| {
                 layout.migrate_backups(false);
                 layout.validate(backup_id)
@@ -2677,19 +2677,23 @@ impl BackupLayout {
     }
 
     pub fn game_folder(&self, game_name: &str) -> StrictPath {
-        match self.games.get::<str>(game_name) {
-            Some(game) => game.clone(),
-            None => {
-                let mut safe_name = escape_folder_name(game_name);
-
-                if safe_name.matches(SAFE).count() == safe_name.len() {
-                    // It's unreadable now, so do a total rename.
-                    safe_name = Self::generate_total_rename(game_name);
-                }
-
-                self.base.joined(&safe_name)
-            }
+        if let Some(game) = self.games.get::<str>(game_name) {
+            return game.clone();
         }
+        if !Os::HOST.is_case_sensitive()
+            && let Some(game) = self.games_lowercase.get(&game_name.to_lowercase())
+        {
+            return game.clone();
+        }
+
+        let mut safe_name = escape_folder_name(game_name);
+
+        if safe_name.matches(SAFE).count() == safe_name.len() {
+            // It's unreadable now, so do a total rename.
+            safe_name = Self::generate_total_rename(game_name);
+        }
+
+        self.base.joined(&safe_name)
     }
 
     pub fn restorable_games(&self) -> Vec<String> {
@@ -7351,6 +7355,42 @@ backups:
 
             write_file(&GameLayout::mapping_file(&game_dir), b"[");
             assert!(!layout.validate_game("Game", BackupId::Latest));
+        }
+
+        #[test]
+        fn validate_game_handles_case_mismatch_on_case_insensitive_os() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = StrictPath::from(tmp.path());
+            let game_dir = base.joined("game");
+            let drive = if cfg!(windows) { "C:" } else { "" };
+            write_file(&game_dir.joined("drive/save.txt"), b"save");
+            write_file(
+                &GameLayout::mapping_file(&game_dir),
+                format!(
+                    r#"---
+name: game
+drives:
+  drive: "{drive}"
+backups:
+  - name: "."
+    files:
+      "{drive}/save.txt":
+        hash: abc
+        size: 4
+"#
+                )
+                .as_bytes(),
+            );
+
+            let layout = BackupLayout::new(base);
+            assert!(layout.validate_game("game", BackupId::Latest));
+            assert_eq!(
+                !Os::HOST.is_case_sensitive(),
+                layout.validate_game("Game", BackupId::Latest)
+            );
+            if !Os::HOST.is_case_sensitive() {
+                assert_eq!(Some("game".to_string()), layout.game_folder("Game").leaf());
+            }
         }
     }
 }
