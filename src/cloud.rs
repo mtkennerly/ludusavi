@@ -4,7 +4,7 @@ use crate::{
     lang::TRANSLATOR,
     prelude::{CommandError, CommandOutput, Error, Finality, Privacy, StrictPath, SyncDirection, run_command},
     resource::config::{App, Config},
-    scan::ScanChange,
+    scan::{BackupId, BackupInfo, OperationStepDecision, ScanChange, ScanInfo, layout::BackupLayout},
 };
 
 pub fn validate_cloud_config(config: &Config, cloud_path: &str) -> Result<Remote, Error> {
@@ -23,6 +23,25 @@ pub fn validate_cloud_path(path: &str) -> Result<(), Error> {
         Err(Error::CloudPathInvalid)
     } else {
         Ok(())
+    }
+}
+
+pub fn should_upload_after_backup(
+    layout: &BackupLayout,
+    scan_info: &ScanInfo,
+    backup_info: Option<&BackupInfo>,
+    decision: &OperationStepDecision,
+    even_if_unchanged: bool,
+) -> bool {
+    match backup_info {
+        Some(backup_info) => scan_info.needs_cloud_sync(backup_info),
+        None => {
+            even_if_unchanged
+                && *decision == OperationStepDecision::Processed
+                && !scan_info.all_ignored()
+                && scan_info.overall_change() == ScanChange::Same
+                && layout.validate_game(&scan_info.game_name, BackupId::Latest)
+        }
     }
 }
 
@@ -951,6 +970,154 @@ mod tests {
                 |key| (key == "RCLONE_FILTER").then(|| std::ffi::OsString::from("+ /Beta/**")),
             ),
             Err(CommandError::Launched { raw, .. }) if raw.contains("RCLONE_FILTER"),
+        ));
+    }
+
+    #[test]
+    fn should_upload_after_backup_filters_eligible_games() {
+        use velcro::hash_map;
+
+        use crate::{
+            scan::{BackupError, ScannedFile},
+            testing::s,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = StrictPath::from(tmp.path());
+        let drive = if cfg!(windows) { "C:" } else { "" };
+
+        let write_file = |path: &StrictPath, content: &[u8]| {
+            path.create_parent_dir().unwrap();
+            std::fs::write(path.as_std_path_buf().unwrap(), content).unwrap();
+        };
+
+        let write_backup = |name: &str, with_payload: bool| {
+            let game_dir = base.joined(name);
+            if with_payload {
+                write_file(&game_dir.joined("drive/save.txt"), b"save");
+            }
+            write_file(
+                &game_dir.joined("mapping.yaml"),
+                format!(
+                    r#"---
+name: {name}
+drives:
+  drive: "{drive}"
+backups:
+  - name: "."
+    files:
+      "{drive}/save.txt":
+        hash: abc
+        size: 4
+"#
+                )
+                .as_bytes(),
+            );
+        };
+
+        write_backup("Alpha", true);
+        write_backup("Beta", true);
+        write_backup("MissingPayload", false);
+        write_file(&base.joined("Gamma/mapping.yaml"), b"invalid: [");
+
+        let layout = BackupLayout::new(base);
+        let make_scan = |name: &str, change: ScanChange, ignored: bool| ScanInfo {
+            game_name: s(name),
+            found_files: hash_map! {
+                StrictPath::new(format!("{drive}/save.txt")): ScannedFile {
+                    size: 4,
+                    hash: s("abc"),
+                    change,
+                    ignored,
+                    ..Default::default()
+                }
+            },
+            ..Default::default()
+        };
+
+        // Unchanged game with valid backup: uploaded only when conflict resolution requests it
+        // and the game was processed and not ignored.
+        let alpha = make_scan("Alpha", ScanChange::Same, false);
+        assert!(!should_upload_after_backup(
+            &layout,
+            &alpha,
+            None,
+            &OperationStepDecision::Processed,
+            false
+        ));
+        assert!(should_upload_after_backup(
+            &layout,
+            &alpha,
+            None,
+            &OperationStepDecision::Processed,
+            true
+        ));
+        assert!(!should_upload_after_backup(
+            &layout,
+            &alpha,
+            None,
+            &OperationStepDecision::Ignored,
+            true
+        ));
+
+        let alpha_ignored = make_scan("Alpha", ScanChange::Same, true);
+        assert!(!should_upload_after_backup(
+            &layout,
+            &alpha_ignored,
+            None,
+            &OperationStepDecision::Processed,
+            true
+        ));
+
+        // Unchanged game whose backup is missing a recorded file is not uploaded.
+        let missing_payload = make_scan("MissingPayload", ScanChange::Same, false);
+        assert!(!should_upload_after_backup(
+            &layout,
+            &missing_payload,
+            None,
+            &OperationStepDecision::Processed,
+            true
+        ));
+
+        // Changed game with succeeded backup is uploaded regardless of `even_if_unchanged`.
+        let beta = make_scan("Beta", ScanChange::Different, false);
+        let ok_backup = BackupInfo::default();
+        assert!(should_upload_after_backup(
+            &layout,
+            &beta,
+            Some(&ok_backup),
+            &OperationStepDecision::Processed,
+            false
+        ));
+        assert!(should_upload_after_backup(
+            &layout,
+            &beta,
+            Some(&ok_backup),
+            &OperationStepDecision::Processed,
+            true
+        ));
+
+        // Discarded or totally failed backups are never uploaded, even on conflict resolution.
+        let discarded = BackupInfo {
+            discarded: true,
+            ..Default::default()
+        };
+        assert!(!should_upload_after_backup(
+            &layout,
+            &beta,
+            Some(&discarded),
+            &OperationStepDecision::Processed,
+            true
+        ));
+
+        let gamma = make_scan("Gamma", ScanChange::New, false);
+        let failed = BackupInfo::total_failure(&gamma, BackupError::Raw(s("corrupt mapping")));
+        assert!(!should_upload_after_backup(
+            &layout,
+            &gamma,
+            Some(&failed),
+            &OperationStepDecision::Processed,
+            true
         ));
     }
 

@@ -487,13 +487,14 @@ fn run_inner(
             if should_sync_cloud_after {
                 let changed_games: Vec<_> = info
                     .iter()
-                    .filter(|(_, scan_info, backup_info, decision)| match backup_info {
-                        Some(backup_info) => scan_info.needs_cloud_sync(backup_info),
-                        None => {
-                            should_sync_cloud_after_even_if_unchanged
-                                && *decision == OperationStepDecision::Processed
-                                && layout.can_upload_unchanged(scan_info)
-                        }
+                    .filter(|(_, scan_info, backup_info, decision)| {
+                        crate::cloud::should_upload_after_backup(
+                            &layout,
+                            scan_info,
+                            backup_info.as_ref(),
+                            decision,
+                            should_sync_cloud_after_even_if_unchanged,
+                        )
                     })
                     .map(|(_, scan_info, _, _)| scan_info.game_name.clone())
                     .collect();

@@ -2617,12 +2617,6 @@ impl BackupLayout {
             })
     }
 
-    pub fn can_upload_unchanged(&self, scan_info: &ScanInfo) -> bool {
-        !scan_info.all_ignored()
-            && scan_info.overall_change() == ScanChange::Same
-            && self.validate_game(&scan_info.game_name, BackupId::Latest)
-    }
-
     /// An empty directory list would tell Rclone to sync everything.
     pub fn cloud_game_folders<'a>(&self, games: impl Iterator<Item = &'a String>) -> Result<Vec<String>, Error> {
         games
