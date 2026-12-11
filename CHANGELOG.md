@@ -43,6 +43,7 @@
     ([Contributed by a1156883061](https://github.com/mtkennerly/ludusavi/pull/641))
   * GUI: Next to a custom game save path, you can now browse to select an individual file in addition to a folder.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/678))
+  * GUI: You can now set the theme to `System` to match the computer's light/dark mode.
   * CLI: You can now validate backups from the command line with `ludusavi validate`.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/677))
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.

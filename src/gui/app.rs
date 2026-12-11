@@ -258,6 +258,7 @@ pub struct App {
     active_text_input: Option<(UndoSubject, usize)>,
     rclone_monitor_sender: Option<iced::futures::channel::mpsc::Sender<rclone_monitor::Input>>,
     exiting: bool,
+    system_theme: iced::theme::Mode,
     pending_save: HashMap<SaveKind, Instant>,
     modifiers: keyboard::Modifiers,
     jump_to_game_after_scan: Option<String>,
@@ -2027,6 +2028,7 @@ impl App {
         }
 
         commands.push(Self::find_missing_roots(app.config.clone(), true));
+        commands.push(iced::system::theme().map(Message::SystemThemeChanged));
 
         if app.flags.update_manifest {
             commands.push(Self::update_manifest(
@@ -2101,7 +2103,7 @@ impl App {
     }
 
     pub fn theme(&self, _window: iced::window::Id) -> crate::gui::style::Theme {
-        crate::gui::style::Theme::from(self.config.theme)
+        crate::gui::style::Theme::new(self.config.theme, self.system_theme)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -2185,6 +2187,10 @@ impl App {
             },
             Message::CloseModal => self.close_modal(),
             Message::Exit { user } => self.exit(user),
+            Message::SystemThemeChanged(mode) => {
+                self.system_theme = mode;
+                Task::none()
+            }
             Message::Save => {
                 self.save();
                 Task::none()
@@ -3843,6 +3849,7 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
+            iced::system::theme_changes().map(Message::SystemThemeChanged),
             iced::event::listen_with(|event, _status, window| match event {
                 iced::Event::Keyboard(event) => Some(Message::KeyboardEvent(event)),
                 iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::CloseRequested),

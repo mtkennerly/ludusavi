@@ -50,8 +50,22 @@ impl Default for Theme {
 
 impl From<config::Theme> for Theme {
     fn from(source: config::Theme) -> Self {
+        Self::new(source, iced::theme::Mode::None)
+    }
+}
+
+impl Theme {
+    pub fn new(source: config::Theme, system: iced::theme::Mode) -> Self {
+        let source = match source {
+            config::Theme::System => match system {
+                iced::theme::Mode::Dark => config::Theme::Dark,
+                iced::theme::Mode::Light | iced::theme::Mode::None => config::Theme::Light,
+            },
+            other => other,
+        };
+
         match source {
-            config::Theme::Light => Self {
+            config::Theme::Light | config::Theme::System => Self {
                 source,
                 background: Color::WHITE,
                 field: rgb8!(230, 230, 230),
@@ -88,6 +102,7 @@ impl iced::theme::Base for Theme {
 
     fn mode(&self) -> iced::theme::Mode {
         match self.source {
+            config::Theme::System => iced::theme::Mode::None,
             config::Theme::Light => iced::theme::Mode::Light,
             config::Theme::Dark => iced::theme::Mode::Dark,
         }
@@ -106,6 +121,7 @@ impl iced::theme::Base for Theme {
 
     fn name(&self) -> &str {
         match self.source {
+            config::Theme::System => "system",
             config::Theme::Light => "light",
             config::Theme::Dark => "dark",
         }

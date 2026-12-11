@@ -172,6 +172,9 @@ label-installed-name = Installed name
 label-retention = Retention
 label-running = Running
 label-pending = Pending
+# This refers to a computer system,
+# such as in the context of matching the system's light/dark theme.
+label-system = System
 
 store-ea = EA
 store-epic = Epic

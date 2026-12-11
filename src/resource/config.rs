@@ -460,13 +460,15 @@ impl Default for SecondaryManifestConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Theme {
+    /// Follow the system's light/dark setting.
     #[default]
+    System,
     Light,
     Dark,
 }
 
 impl Theme {
-    pub const ALL: &'static [Self] = &[Self::Light, Self::Dark];
+    pub const ALL: &'static [Self] = &[Self::System, Self::Light, Self::Dark];
 }
 
 impl ToString for Theme {
@@ -2391,7 +2393,7 @@ mod tests {
                     secondary: vec![]
                 },
                 language: Language::English,
-                theme: Theme::Light,
+                theme: Theme::System,
                 roots: vec![],
                 redirects: vec![],
                 backup: BackupConfig {
@@ -2525,7 +2527,7 @@ mod tests {
                     }]
                 },
                 language: Language::English,
-                theme: Theme::Light,
+                theme: Theme::System,
                 roots: vec![Root::new("~/steam", Store::Steam), Root::new("~/other", Store::Other),],
                 redirects: vec![RedirectConfig {
                     kind: RedirectKind::Restore,

@@ -202,6 +202,7 @@ pub enum Message {
         user: bool,
     },
     Save,
+    SystemThemeChanged(iced::theme::Mode),
     CloseModal,
     UpdateTime,
     PruneNotifications,
