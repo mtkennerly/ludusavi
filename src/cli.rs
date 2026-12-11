@@ -323,16 +323,15 @@ fn run_inner(
                     && crate::cloud::validate_cloud_config(&config, &config.cloud.path).is_ok(),
             );
             let mut should_sync_cloud_after = cloud_sync && !preview;
-            let mut upload_unchanged = false;
+            let mut should_sync_cloud_after_even_if_unchanged = false;
             if cloud_sync {
-                let scope = games_specified.then_some(games.as_slice());
                 let changes = sync_cloud(
                     &config,
                     &backup_dir,
                     &config.cloud.path,
                     SyncDirection::Upload,
                     Finality::Preview,
-                    scope,
+                    if games_specified { &games } else { &[] },
                 );
                 match changes {
                     Ok(changes) => {
@@ -347,7 +346,7 @@ fn run_inner(
                                         &config.cloud.path,
                                         direction,
                                         Finality::Final,
-                                        scope,
+                                        if games_specified { &games } else { &[] },
                                     ) {
                                         log::error!(
                                             "Failed to resolve save conflict pre-backup with direction {direction:?}: {e:?}"
@@ -364,7 +363,7 @@ fn run_inner(
                                 }
                                 Some(SyncDirection::Upload) => {
                                     // We'll make the new backup first and then sync after.
-                                    upload_unchanged = true;
+                                    should_sync_cloud_after_even_if_unchanged = true;
                                 }
                                 None => {
                                     should_sync_cloud_after = false;
@@ -486,21 +485,26 @@ fn run_inner(
             log::info!("completed backup");
 
             if should_sync_cloud_after {
-                let games_to_upload: Vec<_> = info
+                let changed_games: Vec<_> = info
                     .iter()
-                    .filter(|(_, scan, backup, decision)| {
-                        layout.should_upload_after_backup(scan, backup.as_ref(), decision, upload_unchanged)
+                    .filter(|(_, scan_info, backup_info, decision)| match backup_info {
+                        Some(backup_info) => scan_info.needs_cloud_sync(backup_info),
+                        None => {
+                            should_sync_cloud_after_even_if_unchanged
+                                && *decision == OperationStepDecision::Processed
+                                && layout.can_upload_unchanged(scan_info)
+                        }
                     })
-                    .map(|(_, scan, _, _)| scan.game_name.clone())
+                    .map(|(_, scan_info, _, _)| scan_info.game_name.clone())
                     .collect();
-                if !games_to_upload.is_empty() {
+                if !changed_games.is_empty() {
                     let sync_result = sync_cloud(
                         &config,
                         &backup_dir,
                         &config.cloud.path,
                         SyncDirection::Upload,
                         Finality::Final,
-                        Some(&games_to_upload),
+                        &changed_games,
                     );
                     if sync_result.is_err() {
                         reporter.trip_cloud_sync_failed();
@@ -624,14 +628,13 @@ fn run_inner(
                     && crate::cloud::validate_cloud_config(&config, &config.cloud.path).is_ok(),
             );
             if cloud_sync {
-                let scope = games_specified.then_some(games.as_slice());
                 let changes = sync_cloud(
                     &config,
                     &restore_dir,
                     &config.cloud.path,
                     SyncDirection::Upload,
                     Finality::Preview,
-                    scope,
+                    if games_specified { &games } else { &[] },
                 );
                 match changes {
                     Ok(changes) => {
@@ -644,7 +647,7 @@ fn run_inner(
                                         &config.cloud.path,
                                         direction,
                                         Finality::Final,
-                                        scope,
+                                        if games_specified { &games } else { &[] },
                                     ) {
                                         log::error!(
                                             "Failed to resolve save conflict pre-restore with direction {direction:?}: {e:?}"
@@ -1162,8 +1165,7 @@ fn run_inner(
                     return Ok(());
                 }
 
-                let scope = (!games.is_empty()).then_some(games.as_slice());
-                let changes = sync_cloud(&config, &local, &cloud, direction, finality, scope)?;
+                let changes = sync_cloud(&config, &local, &cloud, direction, finality, &games)?;
                 report_cloud_changes(&changes, api);
             }
             parse::CloudSubcommand::Download {
@@ -1207,8 +1209,7 @@ fn run_inner(
                     return Ok(());
                 }
 
-                let scope = (!games.is_empty()).then_some(games.as_slice());
-                let changes = sync_cloud(&config, &local, &cloud, direction, finality, scope)?;
+                let changes = sync_cloud(&config, &local, &cloud, direction, finality, &games)?;
                 report_cloud_changes(&changes, api);
             }
         },
@@ -1690,7 +1691,7 @@ fn sync_cloud(
     cloud: &str,
     sync: SyncDirection,
     finality: Finality,
-    games: Option<&[String]>,
+    games: &[String],
 ) -> Result<Vec<CloudChange>, Error> {
     match finality {
         Finality::Preview => log::info!("checking cloud sync"),
@@ -1699,9 +1700,11 @@ fn sync_cloud(
 
     let remote = crate::cloud::validate_cloud_config(config, cloud)?;
 
-    let games = match games {
-        Some(games) => BackupLayout::new(local.clone()).cloud_game_folders(games.iter())?,
-        None => vec![],
+    let games = if !games.is_empty() {
+        let layout = BackupLayout::new(local.clone());
+        layout.cloud_game_folders(games.iter())?
+    } else {
+        vec![]
     };
 
     let rclone = Rclone::new(config.apps.rclone.clone(), remote);

@@ -15,8 +15,8 @@ use crate::{
         manifest::Os,
     },
     scan::{
-        BackupError, BackupId, BackupInfo, OperationStepDecision, ScanChange, ScanInfo, ScanKind, ScannedFile,
-        game_file_target, prepare_backup_target, registry, semantic,
+        BackupError, BackupId, BackupInfo, ScanChange, ScanInfo, ScanKind, ScannedFile, game_file_target,
+        prepare_backup_target, registry, semantic,
     },
 };
 
@@ -2617,29 +2617,10 @@ impl BackupLayout {
             })
     }
 
-    pub fn should_upload_after_backup(
-        &self,
-        scan: &ScanInfo,
-        backup: Option<&BackupInfo>,
-        decision: &OperationStepDecision,
-        upload_unchanged: bool,
-    ) -> bool {
-        if *decision != OperationStepDecision::Processed {
-            return false;
-        }
-
-        match backup {
-            Some(backup) => scan.needs_cloud_sync(backup),
-            // Resolving a conflict by uploading can reuse an existing backup.
-            // A matching scan alone doesn't guarantee the payload is still there.
-            None => {
-                upload_unchanged
-                    && scan.has_backups
-                    && !scan.all_ignored()
-                    && scan.overall_change() == ScanChange::Same
-                    && self.validate_game(&scan.game_name, BackupId::Latest)
-            }
-        }
+    pub fn can_upload_unchanged(&self, scan_info: &ScanInfo) -> bool {
+        !scan_info.all_ignored()
+            && scan_info.overall_change() == ScanChange::Same
+            && self.validate_game(&scan_info.game_name, BackupId::Latest)
     }
 
     /// An empty directory list would tell Rclone to sync everything.
