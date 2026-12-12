@@ -254,8 +254,27 @@ impl StrictPath {
         Self::from(std::env::current_dir().unwrap())
     }
 
+    /// Preserve Windows prefixes while retaining historical separator syntax in user input.
+    pub fn normalize_user_input(raw: &str) -> String {
+        if typed_path::Utf8TypedPath::derive(raw).is_windows() {
+            raw.to_owned()
+        } else {
+            raw.replace('\\', "/")
+        }
+    }
+
+    pub fn deserialize_native_optional<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        <Option<String> as serde::Deserialize>::deserialize(deserializer).map(|raw| raw.map(Self::new))
+    }
+
+    pub fn can_toggle(&self) -> bool {
+        !self.analyze().parts.iter().any(|part| part.contains('\\'))
+    }
+
     pub fn reset(&mut self, raw: String) {
-        self.raw = raw;
+        self.raw = Self::normalize_user_input(&raw);
         self.invalidate_cache();
     }
 
@@ -264,7 +283,10 @@ impl StrictPath {
     }
 
     fn from_std_path_buf(path_buf: &std::path::Path) -> Self {
-        Self::new(render_pathbuf(path_buf))
+        let raw = render_pathbuf(path_buf);
+        #[cfg(windows)]
+        let raw = Self::normalize_user_input(&raw);
+        Self::new(raw)
     }
 
     pub fn as_std_path_buf(&self) -> Result<std::path::PathBuf, std::io::Error> {
@@ -312,7 +334,8 @@ impl StrictPath {
             }};
         }
 
-        for (i, component) in TypedPath::derive(self.raw.trim()).components().enumerate() {
+        let typed = TypedPath::derive(self.raw.trim());
+        for (i, component) in typed.components().enumerate() {
             match component {
                 Component::Windows(WComponent::Prefix(prefix)) => {
                     let mapped = match prefix.kind() {
@@ -381,7 +404,7 @@ impl StrictPath {
 
                     // On Unix, Unix-style path segments may contain a backslash.
                     // On Windows, verbatim paths can end up with internal forward slashes.
-                    if part.contains(['/', '\\']) {
+                    if typed.is_windows() && part.contains(['/', '\\']) {
                         for part in part.split(['/', '\\']) {
                             if !part.trim().is_empty() {
                                 analysis.parts.push(part.to_string());
@@ -737,7 +760,11 @@ impl StrictPath {
 
     pub fn joined(&self, other: impl AsRef<str>) -> Self {
         Self {
-            raw: format!("{}/{}", self.raw, other.as_ref()).replace('\\', "/"),
+            raw: if typed_path::Utf8TypedPath::derive(&self.raw).is_windows() {
+                format!("{}/{}", self.raw, other.as_ref()).replace('\\', "/")
+            } else {
+                format!("{}/{}", self.raw, other.as_ref())
+            },
             basis: self.basis.clone(),
             canonical: Arc::new(Mutex::new(None)),
         }
@@ -801,6 +828,9 @@ impl StrictPath {
         }
 
         let mut new = new.analyze();
+        if new.drive != Some(Drive::Root) && tail.iter().any(|part| part.contains('\\')) {
+            return self.clone();
+        }
         new.parts.extend(tail);
         new.into()
     }
@@ -1395,7 +1425,8 @@ impl<'de> serde::Deserialize<'de> for StrictPath {
     where
         D: serde::Deserializer<'de>,
     {
-        serde::Deserialize::deserialize(deserializer).map(|raw: String| StrictPath::new(raw))
+        serde::Deserialize::deserialize(deserializer)
+            .map(|raw: String| StrictPath::new(Self::normalize_user_input(&raw)))
     }
 }
 
@@ -2444,8 +2475,67 @@ mod tests {
         }
 
         #[test]
+        fn literal_unix_paths_preserve_components() {
+            let path = StrictPath::new(r"/a/b\c.dat");
+            assert_eq!(vec!["a", r"b\c.dat"], path.analyze().parts);
+            assert_eq!(r"/a/b\c.dat/x", path.joined("x").raw());
+            assert_eq!(StrictPathError::Unsupported, path.access_windows().unwrap_err());
+            assert_eq!(path, path.replace(&StrictPath::new("/a"), &StrictPath::new("C:/a")));
+            assert_eq!(
+                r"/z/b\c.dat",
+                path.replace(&StrictPath::new("/a"), &StrictPath::new("/z")).render()
+            );
+            assert!(!path.can_toggle());
+            assert!(!StrictPath::new(r"/Sub\Dir/inner.dat").can_toggle());
+            assert!(StrictPath::new("/a").can_toggle());
+        }
+
+        #[test]
+        fn toggle_yaml_normalizes_but_native_data_does_not() {
+            let toggles: crate::resource::config::ToggledPaths =
+                serde_yaml::from_str("Game:\n  '/x/a\\b.dat': false\n").unwrap();
+            assert!(toggles.is_ignored("Game", &StrictPath::new("/x/a/b.dat")));
+            assert!(!toggles.is_ignored("Game", &StrictPath::new(r"/x/a\b.dat")));
+            let mut deserializer = serde_json::Deserializer::from_str(r#""/x/a\\b.dat""#);
+            assert_eq!(
+                Some(StrictPath::new(r"/x/a\b.dat")),
+                StrictPath::deserialize_native_optional(&mut deserializer).unwrap()
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn globs_preserve_literal_backslashes() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = StrictPath::from(temp.path());
+            root.joined(r"slot\special.dat").write_with_content("literal").unwrap();
+            std::fs::create_dir(temp.path().join(r"Sub\Dir")).unwrap();
+            root.joined(r"Sub\Dir/inner.dat").write_with_content("child").unwrap();
+            assert_eq!(1, root.joined("*.dat").glob().len());
+            assert_eq!(1, root.joined(r"Sub\Dir/*.dat").glob().len());
+        }
+
+        #[test]
+        fn normalizes_only_user_separators() {
+            for (raw, expected) in [
+                (r"/foo\bar", "/foo/bar"),
+                (r"~\x", "~/x"),
+                (r"C:\x", r"C:\x"),
+                (r"\\server\share\x", r"\\server\share\x"),
+            ] {
+                assert_eq!(expected, StrictPath::normalize_user_input(raw));
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn native_relative_windows_separators() {
+            assert_eq!("foo/bar", StrictPath::from(std::path::Path::new(r"foo\bar")).raw());
+        }
+
+        #[test]
         fn extra_slashes() {
-            let path = StrictPath::from(r"///foo\\bar/\baz");
+            let path = StrictPath::from(StrictPath::normalize_user_input(r"///foo\\bar/\baz"));
             assert_eq!(
                 Analysis::new(
                     Some(Drive::Root),
@@ -2457,7 +2547,7 @@ mod tests {
 
         #[test]
         fn mixed_style() {
-            let path = StrictPath::from(r"/foo\bar");
+            let path = StrictPath::from(StrictPath::normalize_user_input(r"/foo\bar"));
             assert_eq!(
                 Analysis::new(Some(Drive::Root), vec!["foo".to_string(), "bar".to_string()]),
                 path.analyze()

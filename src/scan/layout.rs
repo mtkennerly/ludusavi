@@ -445,28 +445,37 @@ impl IndividualMapping {
         }
     }
 
+    // Older versions cannot see literal-name files: restores omit them, and writes/retention
+    // can drop them from backup history.
+    fn stored_path(drive_folder: &str, plain: &str) -> String {
+        if plain.contains('\\') {
+            format!(
+                "literal/{drive_folder}/{}",
+                plain.replace('%', "%25").replace('\\', "%5C")
+            )
+        } else {
+            format!("{drive_folder}/{plain}")
+        }
+    }
+
     pub fn game_file(&mut self, base: &StrictPath, original_file: &StrictPath, backup: &str) -> StrictPath {
-        let (drive, plain_path) = original_file.split_drive();
-        let drive_folder = self.drive_folder_name(&drive);
-        StrictPath::relative(format!("{backup}/{drive_folder}/{plain_path}"), base.interpret().ok())
+        let stored = self.game_file_for_zip(original_file);
+        StrictPath::relative(format!("{backup}/{stored}"), base.interpret().ok())
     }
 
     pub fn game_file_immutable(&self, base: &StrictPath, original_file: &StrictPath, backup: &str) -> StrictPath {
-        let (drive, plain_path) = original_file.split_drive();
-        let drive_folder = self.drive_folder_name_immutable(&drive);
-        StrictPath::relative(format!("{backup}/{drive_folder}/{plain_path}"), base.interpret().ok())
+        let stored = self.game_file_for_zip_immutable(original_file);
+        StrictPath::relative(format!("{backup}/{stored}"), base.interpret().ok())
     }
 
     fn game_file_for_zip(&mut self, original_file: &StrictPath) -> String {
-        let (drive, plain_path) = original_file.split_drive();
-        let drive_folder = self.drive_folder_name(&drive);
-        format!("{drive_folder}/{plain_path}").replace('\\', "/")
+        let (drive, plain) = original_file.split_drive();
+        Self::stored_path(&self.drive_folder_name(&drive), &plain)
     }
 
     fn game_file_for_zip_immutable(&self, original_file: &StrictPath) -> String {
-        let (drive, plain_path) = original_file.split_drive();
-        let drive_folder = self.drive_folder_name_immutable(&drive);
-        format!("{drive_folder}/{plain_path}").replace('\\', "/")
+        let (drive, plain) = original_file.split_drive();
+        Self::stored_path(&self.drive_folder_name_immutable(&drive), &plain)
     }
 
     fn latest_backup(&self) -> Option<(&FullBackup, Option<&DifferentialBackup>)> {
@@ -576,7 +585,7 @@ impl IndividualMapping {
         {
             let name = child.file_name().to_string_lossy();
 
-            if name.starts_with("drive-") && !self.has_backup(SOLO) {
+            if (name.starts_with("drive-") || name == "literal") && !self.has_backup(SOLO) {
                 irrelevant.push(StrictPath::from(&child));
             }
             if name.starts_with("backup-") && !relevant.clone().any(|x| x == name) {
@@ -2335,7 +2344,10 @@ impl GameLayout {
             .follow_links(false)
             .into_iter()
             .filter_map(|x| crate::scan::filter_map_walkdir(&self.mapping.name, x))
-            .filter(|x| x.file_name().to_string_lossy().starts_with("drive-"))
+            .filter(|x| {
+                let name = x.file_name().to_string_lossy();
+                name.starts_with("drive-") || name == "literal"
+            })
         {
             for file in walkdir::WalkDir::new(drive_dir.path())
                 .max_depth(100)
@@ -2382,7 +2394,10 @@ impl GameLayout {
             .follow_links(false)
             .into_iter()
             .filter_map(|x| crate::scan::filter_map_walkdir(&self.mapping.name, x))
-            .filter(|x| x.file_name().to_string_lossy().starts_with("drive-"))
+            .filter(|x| {
+                let name = x.file_name().to_string_lossy();
+                name.starts_with("drive-") || name == "literal"
+            })
         {
             for entry in walkdir::WalkDir::new(drive_dir.path())
                 .max_depth(100)
@@ -2776,6 +2791,31 @@ mod tests {
         use pretty_assertions::assert_eq;
 
         use super::*;
+
+        #[test]
+        fn literal_storage_is_injective_under_case_folding() {
+            let names = [r"a\b", "a/b", "a%5Cb", r"a%5Cb\c", r"a\b%5C"];
+            let stored: std::collections::HashSet<_> = names
+                .iter()
+                .map(|name| IndividualMapping::stored_path("drive-0", name).to_lowercase())
+                .collect();
+            assert_eq!(names.len(), stored.len());
+            assert_eq!("drive-0/a/b", IndividualMapping::stored_path("drive-0", "a/b"));
+            assert_eq!(
+                "literal/drive-0/a%5Cb",
+                IndividualMapping::stored_path("drive-0", r"a\b")
+            );
+            assert!(
+                names
+                    .iter()
+                    .all(|name| !IndividualMapping::stored_path("drive-0", name).contains('\\'))
+            );
+            assert!(
+                IndividualMapping::new_drive_folder_name("literal")
+                    .to_lowercase()
+                    .starts_with("drive-")
+            );
+        }
 
         #[test]
         fn can_generate_drive_folder_name() {

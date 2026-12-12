@@ -69,7 +69,7 @@ impl Wine {
                     cg.wine_prefix
                         .iter()
                         .filter(|wp| !wp.trim().is_empty())
-                        .find_map(|wp| Prefix::validated(&StrictPath::new(wp)))
+                        .find_map(|wp| Prefix::validated(&StrictPath::new(StrictPath::normalize_user_input(wp))))
                 };
                 match cg.integration {
                     Integration::Override => next(),
@@ -255,6 +255,9 @@ pub fn generate_restore_redirect(
 
 /// Materialize a semantic path to a Windows physical path using known folders.
 fn materialize_to_windows(semantic: &Path, known_folders: &KnownFolders) -> Option<StrictPath> {
+    if semantic.tail.contains('\\') {
+        return None;
+    }
     let base_path = match &semantic.base {
         Base::WinHome => known_folders.user_profile.as_deref()?,
         Base::WinDocuments => known_folders.documents.as_deref()?,

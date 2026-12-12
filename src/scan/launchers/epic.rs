@@ -29,6 +29,7 @@ mod library {
         /// Used in prefix path.
         pub artifact_id: Option<ItemId>,
         /// Path to install folder.
+        #[serde(default, deserialize_with = "StrictPath::deserialize_native_optional")]
         pub dir: Option<StrictPath>,
         /// Installed?
         pub complete: Option<bool>,

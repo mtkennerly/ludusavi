@@ -24,6 +24,7 @@ pub mod library {
         pub app_name: String,
         pub title: String,
         pub install: Install,
+        #[serde(default, deserialize_with = "StrictPath::deserialize_native_optional")]
         pub folder_name: Option<StrictPath>,
     }
 

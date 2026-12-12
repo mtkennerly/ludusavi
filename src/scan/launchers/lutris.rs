@@ -45,8 +45,11 @@ mod spec {
 
     #[derive(serde::Deserialize)]
     pub struct Game {
+        #[serde(default, deserialize_with = "StrictPath::deserialize_native_optional")]
         pub exe: Option<StrictPath>,
+        #[serde(default, deserialize_with = "StrictPath::deserialize_native_optional")]
         pub prefix: Option<StrictPath>,
+        #[serde(default, deserialize_with = "StrictPath::deserialize_native_optional")]
         pub working_dir: Option<StrictPath>,
     }
 }
