@@ -13,8 +13,8 @@ fn shortcut_path(raw: &str) -> &Path {
 fn is_home_or_root(start_dir: &StrictPath, home: Option<&StrictPath>) -> bool {
     start_dir.parent().is_none()
         || home.is_some_and(|home| {
-            let start_dir = start_dir.render();
-            let home = home.render();
+            let start_dir = start_dir.interpret().unwrap_or_else(|_| start_dir.render());
+            let home = home.interpret().unwrap_or_else(|_| home.render());
             if Os::HOST.is_case_sensitive() {
                 start_dir == home
             } else {
@@ -75,7 +75,7 @@ impl SteamShortcuts {
                     if is_home_or_root(dir, home.as_ref()) {
                         log::debug!(
                             "[{}] skipping Steam shortcut start directory (matches root/home): {}",
-                            shortcut.app_name,
+                            official_title,
                             dir.raw()
                         );
                         return false;
@@ -127,7 +127,16 @@ mod tests {
     #[test]
     fn shortcut_start_dir_rejects_home() {
         let home = StrictPath::new(HOME);
-        for raw in [HOME.to_string(), format!("{HOME}/"), format!("\"{HOME}\"")] {
+        let mut variants = vec![HOME.to_string(), format!("{HOME}/"), format!("\"{HOME}\"")];
+        if cfg!(windows) {
+            let backslash_home = HOME.replace('/', "\\");
+            variants.extend([
+                backslash_home.clone(),
+                format!("{backslash_home}\\"),
+                format!("\"{backslash_home}\""),
+            ]);
+        }
+        for raw in variants {
             assert!(is_home_or_root(&StrictPath::from(shortcut_path(&raw)), Some(&home)));
         }
     }
@@ -141,9 +150,7 @@ mod tests {
     #[test]
     fn shortcut_start_dir_rejects_filesystem_roots() {
         let home = StrictPath::new(HOME);
-        assert!(is_home_or_root(&StrictPath::new("/"), Some(&home)));
-        #[cfg(windows)]
-        for root in [r"C:\", "C:"] {
+        for root in ["/", r"C:\", "C:/", "C:"] {
             assert!(is_home_or_root(&StrictPath::new(root), Some(&home)));
         }
     }

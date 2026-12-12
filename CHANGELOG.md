@@ -95,6 +95,11 @@
   * If Ludusavi failed to write a game's backup history (`mapping.yaml`),
     it would still treat the backup as successful.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/690))
+  * For non-Steam games added to Steam as shortcuts,
+    Ludusavi treats the shortcut's start directory as the game's install folder,
+    but some shortcuts use a generic start directory that should not be scanned.
+    The start directory is now ignored if it's your home folder or a file system root.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/691))
   * GUI: The duplicates filter can now be cleared from the status row,
     even when all matching games are hidden or their conflicts are resolved.
     ([Contributed by Zhong-fan](https://github.com/mtkennerly/ludusavi/pull/655))
