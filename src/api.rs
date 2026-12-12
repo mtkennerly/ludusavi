@@ -527,10 +527,9 @@ impl Ludusavi {
         if let Some(comment) = comment {
             layout.set_backup_comment(&backup, &comment);
         }
-        layout.save();
-
+        let result = layout.save();
         self.refresh();
-        Ok(())
+        result
     }
 
     /// Look up games based on certain criteria.
@@ -1122,6 +1121,23 @@ mod tests {
             Some(ApiGame::Stored { backups, .. }) => backups[0].name.clone(),
             other => panic!("expected stored backups, got {other:?}"),
         };
+
+        // A failed lock must not be reported as saved, and a retry should still work.
+        let mapping = api.layout.game_folder("Game 1").joined("mapping.yaml");
+        let before = read_file(&mapping);
+        let mut permissions = mapping.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(mapping.as_std_path_buf().unwrap(), permissions).unwrap();
+        assert!(matches!(
+            api.edit_backup(parameters::EditBackup {
+                game: s("Game 1"),
+                locked: Some(true),
+                ..Default::default()
+            }),
+            Err(Error::UnableToSaveBackupMapping { path, .. }) if path == mapping
+        ));
+        assert_eq!(before, read_file(&mapping));
+        mapping.unset_readonly().unwrap();
 
         api.edit_backup(parameters::EditBackup {
             game: s("Game 1 Alias"),

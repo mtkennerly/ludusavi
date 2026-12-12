@@ -851,9 +851,7 @@ fn run_inner(
                 if let Some(comment) = comment {
                     layout.set_backup_comment(&backup, &comment);
                 }
-                layout.save();
-
-                return Ok(());
+                return layout.save();
             }
             None => {
                 let games = parse_games(games);

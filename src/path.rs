@@ -1418,11 +1418,66 @@ impl StagedFile {
         &self.target
     }
 
+    #[cfg(unix)]
+    fn preserve_permissions(&self, target: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+
+        let existing = match target.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                log::warn!("Unable to read permissions for {:?}: {e}", self.target);
+                return Ok(());
+            }
+        };
+
+        let mode = existing.mode() & 0o777;
+        let set_mode = |mode| std::fs::set_permissions(&self.temp, std::fs::Permissions::from_mode(mode));
+        let check_group = || {
+            if self.temp.metadata()?.gid() != existing.gid() {
+                chown(&self.temp, None, Some(existing.gid()))?;
+                if self.temp.metadata()?.gid() != existing.gid() {
+                    return Err(std::io::Error::other("Staged file still has a different group"));
+                }
+            }
+            Ok(())
+        };
+        if (mode >> 3) & 0o7 != mode & 0o7
+            && let Err(e) = check_group()
+        {
+            log::warn!("Unable to preserve the group for {:?}: {e}", self.target);
+            // A staged copy can inherit more permissive bits from the source.
+            let owner_mode = mode & 0o700;
+            let is_restricted = |metadata: &std::fs::Metadata| {
+                metadata.uid() == existing.uid() && metadata.mode() & 0o7777 & !owner_mode == 0
+            };
+            if !is_restricted(&self.temp.metadata()?) {
+                if let Err(e) = set_mode(owner_mode) {
+                    log::warn!("Unable to restrict staged permissions for {:?}: {e}", self.target);
+                }
+                if !is_restricted(&self.temp.metadata()?) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Cannot safely replace {:?} without its original group", self.target),
+                    ));
+                }
+            }
+        } else if let Err(e) = set_mode(mode) {
+            log::warn!("Unable to preserve permissions when replacing {:?}: {e}", self.target);
+        }
+        Ok(())
+    }
+
     pub fn commit(self) -> std::io::Result<StrictPath> {
+        let target_path = self.target.as_std_path_buf()?;
+        // On Unix, replacing a read-only file requires write access to the directory.
+        #[cfg(unix)]
+        self.preserve_permissions(&target_path)?;
+        #[cfg(not(unix))]
         self.target
             .unset_readonly()
             .map_err(|e| std::io::Error::other(format!("Failed to unset read-only: {e}")))?;
-        let target_path = self.target.as_std_path_buf()?;
         self.temp.persist(&target_path).map_err(|e| e.error)?;
         Ok(self.target)
     }
@@ -2574,6 +2629,33 @@ mod tests {
 
             assert_eq!(target, committed);
             assert_eq!(Some("new".to_string()), target.read());
+            assert_eq!(cfg!(unix), target.metadata().unwrap().permissions().readonly());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn commit_preserves_unix_access_bits_through_symlinks() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("save.dat");
+            let link = tmp.path().join("link.dat");
+            symlink(&target, &link).unwrap();
+
+            let staged = StrictPath::from(target.as_path()).stage().unwrap();
+            staged.path().write_with_content("original").unwrap();
+            staged.commit().unwrap();
+            assert_eq!(0, target.metadata().unwrap().permissions().mode() & 0o077);
+
+            for (file, content) in [(&target, "regular"), (&link, "symlink")] {
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o4640)).unwrap();
+                let staged = StrictPath::from(file.as_path()).stage().unwrap();
+                staged.path().write_with_content(content).unwrap();
+                staged.commit().unwrap();
+                assert_eq!(0o640, target.metadata().unwrap().permissions().mode() & 0o7777);
+                assert_eq!(content, std::fs::read_to_string(&target).unwrap());
+                assert!(link.is_symlink());
+            }
         }
     }
 

@@ -292,9 +292,12 @@ pub fn process(input: Option<String>, config: &Config, manifest: &Manifest) -> R
                 if let Some(comment) = comment {
                     layout.set_backup_comment(&backup, &comment);
                 }
-                layout.save();
-
-                responses.push(Response::EditBackup(response::EditBackup {}));
+                responses.push(match layout.save() {
+                    Ok(()) => Response::EditBackup(response::EditBackup {}),
+                    Err(error) => Response::Error(response::Error {
+                        message: TRANSLATOR.handle_error(&error),
+                    }),
+                });
             }
         }
     }
@@ -464,7 +467,8 @@ mod tests {
             }]),
             ..Default::default()
         }
-        .save(&default_game_dir.joined("mapping.yaml"));
+        .save(&default_game_dir.joined("mapping.yaml"))
+        .unwrap();
 
         let override_game_dir = override_backup_dir.joined("Override Only");
         override_game_dir.create_dirs().unwrap();
@@ -476,7 +480,8 @@ mod tests {
             }]),
             ..Default::default()
         }
-        .save(&override_game_dir.joined("mapping.yaml"));
+        .save(&override_game_dir.joined("mapping.yaml"))
+        .unwrap();
 
         let manifest = Manifest(btree_map! {
             "Star".to_string(): Game {
@@ -610,7 +615,8 @@ mod tests {
             }]),
             ..Default::default()
         }
-        .save(&game_dir.joined("mapping.yaml"));
+        .save(&game_dir.joined("mapping.yaml"))
+        .unwrap();
 
         let input = serde_json::to_string(&Input {
             config: ConfigOverride {
@@ -659,6 +665,20 @@ mod tests {
             ],
         })
         .unwrap();
+
+        // A failed edit should leave the rest of the batch usable.
+        let mapping = game_dir.joined("mapping.yaml");
+        let mut permissions = mapping.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(mapping.as_std_path_buf().unwrap(), permissions).unwrap();
+        let output = process(Some(input.clone()), &Config::default(), &Manifest::default()).unwrap();
+        let Output::Success { responses } = output else {
+            panic!("expected per-request errors, got {output:?}");
+        };
+        assert!(matches!(&responses[2], Response::Error(error) if error.message.contains("mapping.yaml")));
+        assert!(matches!(&responses[3], Response::Error(error) if error.message.contains("mapping.yaml")));
+        assert!(matches!(responses[5], Response::FindTitle(_)));
+        mapping.unset_readonly().unwrap();
 
         let output = process(Some(input), &Config::default(), &Manifest::default()).unwrap();
         let Output::Success { responses } = output else {

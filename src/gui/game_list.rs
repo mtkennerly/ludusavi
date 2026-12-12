@@ -23,6 +23,7 @@ use crate::{
         },
     },
     lang::TRANSLATOR,
+    prelude::Error,
     resource::{
         cache::Cache,
         config::{self, Config, Sort},
@@ -911,12 +912,13 @@ impl GameList {
         true
     }
 
-    pub fn save_layout(&mut self, game: &str) {
-        let Some(index) = self.find_game(game) else { return };
-        let entry = &mut self.entries[index];
-        let Some(layout) = &mut entry.game_layout else { return };
-
-        layout.save();
+    pub fn save_layout(&mut self, game: &str) -> Result<(), Error> {
+        if let Some(index) = self.find_game(game)
+            && let Some(layout) = &mut self.entries[index].game_layout
+        {
+            layout.save()?;
+        }
+        Ok(())
     }
 
     fn manifests(&self, manifest: &Manifest) -> Vec<game_filter::Manifest> {
@@ -996,7 +998,7 @@ mod tests {
         mapping.backups.push_back(full.clone());
 
         let dir = StrictPath::from(temp_dir.path().to_path_buf());
-        mapping.save(&dir.joined("mapping.yaml"));
+        mapping.save(&dir.joined("mapping.yaml")).unwrap();
         let layout = GameLayout::load(dir).unwrap();
         (Backup::Full(full), layout)
     }

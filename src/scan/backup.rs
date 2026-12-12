@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use crate::{
     lang::TRANSLATOR,
     path::StrictPath,
+    prelude::Error,
     scan::{ScanChange, ScanChangeCount, ScanInfo, registry::RegistryItem},
 };
 
 #[derive(Clone, Debug)]
 pub enum BackupError {
     Raw(String),
-    App(crate::prelude::Error),
+    App(Error),
     #[cfg(test)]
     Test,
 }
@@ -29,14 +30,21 @@ impl BackupError {
 pub struct BackupInfo {
     pub failed_files: HashMap<StrictPath, BackupError>,
     pub failed_registry: HashMap<RegistryItem, BackupError>,
-    /// True when the backup was discarded (e.g., to preserve an existing backup
-    /// after a partial failure), so no changes were committed.
+    /// The backup could not be confirmed and should not be synced. Some
+    /// in-place files may have changed before a mapping failure.
     pub discarded: bool,
 }
 
 impl BackupInfo {
     pub fn successful(&self) -> bool {
         !self.discarded && self.failed_files.is_empty() && self.failed_registry.is_empty()
+    }
+
+    pub fn mapping_save_failed(&self) -> bool {
+        self.failed_files
+            .values()
+            .chain(self.failed_registry.values())
+            .any(|error| matches!(error, BackupError::App(Error::UnableToSaveBackupMapping { .. })))
     }
 
     pub fn total_failure(scan: &ScanInfo, error: BackupError) -> Self {
@@ -49,7 +57,7 @@ impl BackupInfo {
             backup_info.failed_files.insert(scan_key.clone(), error.clone());
         }
         for (scan_key, reg_path) in &scan.found_registry_keys {
-            if reg_path.ignored {
+            if reg_path.all_ignored() {
                 continue;
             }
             backup_info.failed_registry.insert(scan_key.clone(), error.clone());
@@ -196,6 +204,23 @@ mod tests {
             failure.failed_registry.keys().cloned().collect()
         );
         assert_eq!("disk full", failure.failed_registry[&reg_active].message());
+
+        // An ignored key can still have values selected for backup.
+        let values_only = ScanInfo {
+            found_registry_keys: hash_map! {
+                reg_ignored.clone(): ScannedRegistry::new().ignored().with_value_new("save"),
+            },
+            ..Default::default()
+        };
+        let failure = BackupInfo::total_failure(
+            &values_only,
+            BackupError::App(Error::UnableToSaveBackupMapping {
+                path: StrictPath::new("mapping.yaml"),
+                why: "permission denied".into(),
+            }),
+        );
+        assert!(failure.failed_registry.contains_key(&reg_ignored));
+        assert!(failure.mapping_save_failed());
 
         let all_ignored = ScanInfo {
             found_files: hash_map! {
