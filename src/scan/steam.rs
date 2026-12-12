@@ -1,9 +1,26 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
-use crate::{prelude::StrictPath, scan::TitleFinder};
+use crate::{path::CommonPath, prelude::StrictPath, resource::manifest::Os, scan::TitleFinder};
 
 pub fn compatdata_subpath(id: u32) -> String {
     format!("steamapps/compatdata/{id}/pfx")
+}
+
+fn shortcut_path(raw: &str) -> &Path {
+    Path::new(raw.trim_matches('"'))
+}
+
+fn is_home_or_root(start_dir: &StrictPath, home: Option<&StrictPath>) -> bool {
+    start_dir.parent().is_none()
+        || home.is_some_and(|home| {
+            let start_dir = start_dir.render();
+            let home = home.render();
+            if Os::HOST.is_case_sensitive() {
+                start_dir == home
+            } else {
+                start_dir.to_lowercase() == home.to_lowercase()
+            }
+        })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -35,6 +52,7 @@ impl SteamShortcuts {
             return instance;
         };
 
+        let home = CommonPath::Home.get().map(StrictPath::new);
         for shortcut in shortcuts.filter_map(|x| x.ok()) {
             let Some(official_title) = title_finder.find_one_by_normalized_name(&shortcut.app_name) else {
                 log::debug!("Ignoring unrecognized Steam shortcut: {}", shortcut.app_name);
@@ -49,17 +67,27 @@ impl SteamShortcuts {
                 shortcut.start_dir,
                 shortcut.executable,
             );
-            let start_dir = std::path::Path::new(shortcut.start_dir.trim_start_matches('"').trim_end_matches('"'));
-            let exe = std::path::Path::new(shortcut.executable.trim_start_matches('"').trim_end_matches('"'));
+            let start_dir = shortcut_path(&shortcut.start_dir);
+            let start_dir = start_dir
+                .is_absolute()
+                .then(|| StrictPath::from(start_dir))
+                .filter(|dir| {
+                    if is_home_or_root(dir, home.as_ref()) {
+                        log::debug!(
+                            "[{}] skipping Steam shortcut start directory (matches root/home): {}",
+                            shortcut.app_name,
+                            dir.raw()
+                        );
+                        return false;
+                    }
+                    true
+                });
+            let exe = shortcut_path(&shortcut.executable);
             instance.0.insert(
                 official_title,
                 SteamShortcut {
                     id: shortcut.app_id,
-                    start_dir: if start_dir.is_absolute() {
-                        Some(StrictPath::from(start_dir))
-                    } else {
-                        None
-                    },
+                    start_dir,
                     exe: if exe.is_absolute() {
                         Some(StrictPath::from(exe))
                     } else {
@@ -83,5 +111,80 @@ impl SteamShortcuts {
     #[cfg(test)]
     pub fn with(name: &str, shortcut: SteamShortcut) -> Self {
         Self(HashMap::from([(name.to_string(), shortcut)]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: &str = if cfg!(windows) {
+        "C:/Users/Player"
+    } else {
+        "/home/player"
+    };
+
+    #[test]
+    fn shortcut_start_dir_rejects_home() {
+        let home = StrictPath::new(HOME);
+        for raw in [HOME.to_string(), format!("{HOME}/"), format!("\"{HOME}\"")] {
+            assert!(is_home_or_root(&StrictPath::from(shortcut_path(&raw)), Some(&home)));
+        }
+    }
+
+    #[test]
+    fn shortcut_start_dir_keeps_home_parent() {
+        let home = StrictPath::new(HOME);
+        assert!(!is_home_or_root(&home.parent().unwrap(), Some(&home)));
+    }
+
+    #[test]
+    fn shortcut_start_dir_rejects_filesystem_roots() {
+        let home = StrictPath::new(HOME);
+        assert!(is_home_or_root(&StrictPath::new("/"), Some(&home)));
+        #[cfg(windows)]
+        for root in [r"C:\", "C:"] {
+            assert!(is_home_or_root(&StrictPath::new(root), Some(&home)));
+        }
+    }
+
+    #[test]
+    fn shortcut_start_dir_matches_home_using_host_case_policy() {
+        let home = StrictPath::new(HOME);
+        let different_case = StrictPath::new(HOME.to_uppercase());
+        assert_eq!(
+            !Os::HOST.is_case_sensitive(),
+            is_home_or_root(&different_case, Some(&home))
+        );
+    }
+
+    #[test]
+    fn shortcut_start_dir_keeps_game_under_home() {
+        let home = StrictPath::new(HOME);
+        assert!(!is_home_or_root(&home.joined("Games/LegitGame"), Some(&home)));
+    }
+
+    #[test]
+    fn shortcut_start_dir_keeps_unrelated_path() {
+        let home = StrictPath::new(HOME);
+        let unrelated = StrictPath::new(if cfg!(windows) {
+            "C:/Games/LegitGame"
+        } else {
+            "/opt/games/legit"
+        });
+        assert!(!is_home_or_root(&unrelated, Some(&home)));
+    }
+
+    #[test]
+    fn shortcut_start_dir_keeps_home_sibling_with_shared_prefix() {
+        let home = StrictPath::new(HOME);
+        let sibling = StrictPath::new(format!("{HOME}2"));
+        assert!(!is_home_or_root(&sibling, Some(&home)));
+    }
+
+    #[test]
+    fn shortcut_start_dir_rejects_only_roots_without_home() {
+        assert!(is_home_or_root(&StrictPath::new("/"), None));
+        assert!(!is_home_or_root(&StrictPath::new(HOME), None));
     }
 }
