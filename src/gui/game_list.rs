@@ -292,7 +292,7 @@ impl GameListEntry {
                                     } else {
                                         let options = GameAction::options(
                                             scan_kind,
-                                            operating,
+                                            operation,
                                             customized,
                                             customized_pure,
                                             self.scan_info.backup.is_some(),
@@ -892,32 +892,20 @@ impl GameList {
         Some(comment)
     }
 
-    pub fn toggle_locked(&mut self, game: &str) -> bool {
+    pub fn save_backup_edit(&mut self, game: &str, locked: Option<bool>, save_comment: bool) -> Result<(), Error> {
         let Some(index) = self.find_game(game) else {
-            return false;
+            return Ok(());
         };
         let entry = &mut self.entries[index];
-        let Some(backup) = &mut entry.scan_info.backup else {
-            return false;
-        };
-        let Some(layout) = &mut entry.game_layout else {
-            return false;
+        let (Some(backup), Some(layout)) = (&entry.scan_info.backup, &mut entry.game_layout) else {
+            return Ok(());
         };
 
-        let new = !backup.locked();
-
-        layout.set_backup_locked(&backup.id(), new);
-        backup.set_locked(new);
-
-        true
-    }
-
-    pub fn save_layout(&mut self, game: &str) -> Result<(), Error> {
-        if let Some(index) = self.find_game(game)
-            && let Some(layout) = &mut self.entries[index].game_layout
-        {
-            layout.save()?;
-        }
+        let id = backup.id();
+        let comment = save_comment.then(|| backup.comment().map_or("", String::as_str));
+        layout.save_backup_edit(&id, locked, comment)?;
+        entry.scan_info.backup = layout.find_by_id_flattened(&id);
+        entry.scan_info.available_backups = layout.restorable_backups_flattened();
         Ok(())
     }
 
@@ -990,6 +978,7 @@ mod tests {
     ) -> (Backup, GameLayout) {
         let full = FullBackup {
             name: backup_name.to_string(),
+            files: [("save.dat".into(), Default::default())].into(),
             comment: comment.map(str::to_string),
             locked,
             ..Default::default()
@@ -1555,7 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn comment_editor_set_comment_and_toggle_locked() {
+    fn comment_editor_and_backup_lock() {
         let temp_dir = tempfile::tempdir().unwrap();
         let (backup, layout) = make_backup_and_layout(&temp_dir, "Game A", "backup-1", Some("initial"), false);
         let backup_id = backup.id();
@@ -1599,9 +1588,9 @@ mod tests {
         // Failure cases before editor is opened or for missing game/backup/layout.
         assert!(!list.set_comment("Missing", "x".to_string()));
         assert!(!list.set_comment("Game A", "x".to_string()));
-        assert!(!list.toggle_locked("Missing"));
-        assert!(!list.toggle_locked("No Backup"));
-        assert!(!list.toggle_locked("No Layout"));
+        list.save_backup_edit("Missing", Some(true), false).unwrap();
+        list.save_backup_edit("No Backup", Some(true), false).unwrap();
+        list.save_backup_edit("No Layout", Some(true), false).unwrap();
 
         // toggle_backup_comment_editor opens pre-populated and closes on second call.
         list.toggle_backup_comment_editor("Missing");
@@ -1658,8 +1647,8 @@ mod tests {
         list.toggle_backup_comment_editor("Game A");
         assert!(list.entries[0].comment_editor.is_none());
 
-        // toggle_locked flips false -> true -> false on both backup and layout.
-        assert!(list.toggle_locked("Game A"));
+        // Lock and unlock the selected backup.
+        list.save_backup_edit("Game A", Some(true), true).unwrap();
         assert!(list.entries[0].scan_info.backup.as_ref().unwrap().locked());
         assert!(
             list.entries[0]
@@ -1671,7 +1660,7 @@ mod tests {
                 .locked()
         );
 
-        assert!(list.toggle_locked("Game A"));
+        list.save_backup_edit("Game A", Some(false), false).unwrap();
         assert!(!list.entries[0].scan_info.backup.as_ref().unwrap().locked());
         assert!(
             !list.entries[0]
