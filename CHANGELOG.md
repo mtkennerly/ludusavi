@@ -92,6 +92,9 @@
   * With the simple backup format and a full backup limit of 1,
     a new full backup could overwrite or remove files needed by a locked differential backup.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/681))
+  * If Ludusavi failed to write a game's backup history (`mapping.yaml`),
+    it would still treat the backup as successful.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/690))
   * GUI: The duplicates filter can now be cleared from the status row,
     even when all matching games are hidden or their conflicts are resolved.
     ([Contributed by Zhong-fan](https://github.com/mtkennerly/ludusavi/pull/655))

@@ -713,6 +713,19 @@ impl StrictPath {
             .map_err(SetFileTimeError::Write)
     }
 
+    // Check the file itself without truncating it or clearing its read-only flag.
+    pub fn check_writable(&self) -> std::io::Result<()> {
+        let file_handle = match std::fs::OpenOptions::new().write(true).open(self.as_std_path_buf()?) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.is_symlink() => return Ok(()),
+            result => result?,
+        };
+        let metadata = file_handle.metadata()?;
+        if metadata.permissions().readonly() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     pub fn remove(&self) -> Result<(), Box<dyn std::error::Error>> {
         if self.is_file() {
             std::fs::remove_file(self.as_std_path_buf()?)?;

@@ -480,24 +480,10 @@ impl IndividualMapping {
             return Ok(());
         }
 
-        Self::check_writable(file)?;
+        file.check_writable()?;
         let staged = file.stage()?;
         staged.path().write_with_content(&content)?;
         staged.commit()?;
-        Ok(())
-    }
-
-    // Renaming over an existing mapping can bypass its write permissions.
-    // Check the file itself without truncating it or clearing its read-only flag.
-    fn check_writable(file: &StrictPath) -> std::io::Result<()> {
-        let file_handle = match std::fs::OpenOptions::new().write(true).open(file.as_std_path_buf()?) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !file.is_symlink() => return Ok(()),
-            result => result?,
-        };
-        let metadata = file_handle.metadata()?;
-        if metadata.permissions().readonly() {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
         Ok(())
     }
 
@@ -1913,7 +1899,7 @@ impl GameLayout {
                 // before changing them. A later publication failure is still possible.
                 if backup.name() == SOLO {
                     let path = Self::mapping_file(&self.path);
-                    if let Err(e) = IndividualMapping::check_writable(&path) {
+                    if let Err(e) = path.check_writable() {
                         return publication_failed(Error::UnableToSaveBackupMapping {
                             path,
                             why: e.to_string(),
