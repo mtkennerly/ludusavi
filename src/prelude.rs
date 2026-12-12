@@ -123,6 +123,10 @@ pub enum Error {
         path: StrictPath,
         why: String,
     },
+    BackupLockFailed {
+        game: String,
+        source: Box<Error>,
+    },
     MissingBackupMapping {
         path: StrictPath,
     },

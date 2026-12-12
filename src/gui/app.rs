@@ -315,7 +315,11 @@ impl App {
     }
 
     fn close_modal(&mut self) -> Task<Message> {
-        if let Some(modal) = self.modals.pop() {
+        self.close_modal_if(|modal| !modal.reports_failed_backup_lock())
+    }
+
+    fn close_modal_if(&mut self, condition: impl FnOnce(&Modal) -> bool) -> Task<Message> {
+        if let Some(modal) = self.modals.pop_if(|top| condition(top)) {
             self.reset_scroll_position(ScrollSubject::Modal);
             let need_cancel_cloud = modal.is_cloud_active();
             Task::batch([
@@ -358,7 +362,7 @@ impl App {
                 SaveKind::Config => self.config.save(),
                 SaveKind::Cache => self.cache.save(),
                 SaveKind::Backup(game) => {
-                    if let Err(error) = self.restore_screen.log.save_layout(game) {
+                    if let Err(error) = self.restore_screen.log.save_backup_edit(game, None, true) {
                         failures.push((game.clone(), error));
                     }
                 }
@@ -371,7 +375,7 @@ impl App {
             .into_iter()
             .map(|(game, error)| {
                 log::error!("[{game}] Failed to save backup metadata: {error:?}");
-                // The displayed lock and comment were edited before the save.
+                // The displayed comment was edited before the save.
                 self.invalidate_restore_entry(&game);
                 error
             })
@@ -481,7 +485,7 @@ impl App {
                 jump,
                 mut games,
             } => {
-                if !self.operation.idle() {
+                if !self.operation.idle() || (!preview && self.modals.iter().any(Modal::reports_failed_backup_lock)) {
                     return Task::none();
                 }
 
@@ -2201,6 +2205,7 @@ impl App {
                 tray::Event::Exit => self.exit(true),
             },
             Message::CloseModal => self.close_modal(),
+            Message::AcknowledgeBackupLockFailure => self.close_modal_if(Modal::reports_failed_backup_lock),
             Message::Exit { user } => self.exit(user),
             Message::SystemThemeChanged(mode) => {
                 self.system_theme = mode;
@@ -3556,9 +3561,22 @@ impl App {
                 GameAction::Wiki => Self::open_wiki(game),
                 GameAction::Comment => self.toggle_backup_comment_editor(game),
                 GameAction::Lock | GameAction::Unlock => {
-                    let updated = self.restore_screen.log.toggle_locked(&game);
-                    if updated {
-                        self.save_backup(&game);
+                    if self.operation.blocks_backup_lock() {
+                        return Task::none();
+                    }
+                    let pending_comment = self.pending_save.remove(&SaveKind::Backup(game.clone())).is_some();
+                    if let Err(error) = self.restore_screen.log.save_backup_edit(
+                        &game,
+                        Some(action == GameAction::Lock),
+                        pending_comment,
+                    ) {
+                        self.invalidate_restore_entry(&game);
+                        return self.show_modal(Modal::Errors {
+                            errors: vec![Error::BackupLockFailed {
+                                game,
+                                source: Box::new(error),
+                            }],
+                        });
                     }
                     Task::none()
                 }
@@ -4072,17 +4090,195 @@ mod tests {
     }
 
     #[test]
+    fn locking_from_a_stale_restore_row_preserves_the_shared_folder_history() {
+        let original = "A/B";
+        let other = "A:B";
+        for (initial_limit, next_limit, expected_lock_for_old_id) in [
+            (2, 2, Some(true)),  // The selected backup is still in the history.
+            (2, 1, None),        // The selected backup was pruned.
+            (1, 1, Some(false)), // The new backup replaced the selection in place at ".".
+        ] {
+            let keep_old = expected_lock_for_old_id == Some(true);
+            let tmp = tempfile::tempdir().unwrap();
+            let root = StrictPath::from(tmp.path());
+            let backups = root.joined("backups");
+            let save = root.joined("save.dat");
+            let load = |game: &str| BackupLayout::new(backups.clone()).game_layout(game);
+            let back_up = |game: &str, content: &str, time, full, change| {
+                save.write_with_content(content).unwrap();
+                let scan = ScanInfo {
+                    game_name: game.into(),
+                    found_files: [(
+                        save.clone(),
+                        ScannedFile {
+                            size: save.size(),
+                            hash: save.sha1(),
+                            change,
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                    ..Default::default()
+                };
+                let retention = config::Retention {
+                    full: NonZeroU8::new(full).unwrap(),
+                    ..Default::default()
+                };
+                let info = load(game)
+                    .back_up(
+                        &scan,
+                        &chrono::DateTime::from_timestamp(time, 0).unwrap(),
+                        &Default::default(),
+                        retention,
+                        false,
+                    )
+                    .unwrap();
+                assert!(info.successful());
+                (scan, info)
+            };
+
+            back_up(original, "old", 1, initial_limit, ScanChange::New);
+            let layout = load(original);
+            assert!(layout.path.equivalent(&load(other).path));
+            let old = layout.find_by_id_flattened(&BackupId::Latest).unwrap();
+            let old_id = old.id();
+            let mut app = App {
+                operation: Operation::new_backup(Finality::Final, Some(GameSelection::single(other.into()))),
+                operation_steps_active: 1,
+                ..Default::default()
+            };
+            app.config.restore.path = backups.clone();
+            app.restore_screen.log.entries.push(GameListEntry {
+                scan_info: ScanInfo {
+                    game_name: original.into(),
+                    backup: Some(old),
+                    ..Default::default()
+                },
+                game_layout: Some(layout),
+                scanned: true,
+                ..Default::default()
+            });
+            // A title seen under an earlier restore source still has a row after switching sources.
+            app.restore_screen.log.entries.push(GameListEntry {
+                scan_info: ScanInfo {
+                    game_name: other.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let (scan, info) = back_up(other, "new", 2, next_limit, ScanChange::Different);
+            let latest = load(other).find_by_id_flattened(&BackupId::Latest).unwrap().id();
+            assert_eq!(old_id == latest, initial_limit == 1);
+            assert_eq!(latest == BackupId::Named(".".into()), next_limit == 1);
+            let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+                scan_info: Some(scan),
+                backup_info: Some(info),
+            }));
+            assert!(app.operation.idle());
+            assert!(app.restore_screen.log.entries[0].scanned);
+            if keep_old {
+                // Preview just the other title. Its fresh row and the old row now point to the same mapping.
+                let _ = app.update(Message::GameAction {
+                    game: other.into(),
+                    action: GameAction::PreviewRestore,
+                });
+                let layout = BackupLayout::new(backups.clone());
+                let mut game_layout = layout.game_layout(other);
+                let _ = app.update(Message::Restore(RestorePhase::RegisterCommands {
+                    restorables: layout.restorable_games(),
+                    layout,
+                    prefix_candidates: Default::default(),
+                }));
+                let scan = game_layout.scan_for_restoration(
+                    other,
+                    &latest,
+                    &[],
+                    false,
+                    &Default::default(),
+                    &Default::default(),
+                    None,
+                );
+                let _ = app.update(Message::Restore(RestorePhase::GameScanned {
+                    scan_info: Some(scan),
+                    backup_info: None,
+                    game_layout: Box::new(game_layout),
+                }));
+                assert!(app.operation.idle());
+                edit_backup_comment(&mut app, other);
+                *app.pending_save.get_mut(&SaveKind::Backup(other.into())).unwrap() =
+                    Instant::now() - Duration::from_secs(2);
+            }
+            let _ = app.update(Message::GameAction {
+                game: original.into(),
+                action: GameAction::Lock,
+            });
+
+            if keep_old {
+                assert!(load(other).find_by_id_flattened(&old_id).unwrap().locked());
+                app.pending_save.remove(&SaveKind::Cache);
+                let _ = app.update(Message::Save);
+                let saved = load(other);
+                assert!(
+                    saved.find_by_id_flattened(&old_id).unwrap().locked(),
+                    "the other title's comment undid the lock"
+                );
+                assert_eq!(
+                    saved
+                        .find_by_id_flattened(&latest)
+                        .unwrap()
+                        .comment()
+                        .map(String::as_str),
+                    Some("x")
+                );
+            }
+            assert_eq!(
+                BackupLayout::new(backups.clone()).restorable_games(),
+                vec![other.to_string()]
+            );
+            let mut disk = load(other);
+            assert_eq!(disk.restorable_backups_flattened().len(), if keep_old { 2 } else { 1 });
+            assert_eq!(
+                disk.find_by_id_flattened(&old_id).map(|b| b.locked()),
+                expected_lock_for_old_id
+            );
+            assert!(!disk.find_by_id_flattened(&latest).unwrap().locked());
+            assert_eq!(app.modals.is_empty(), keep_old);
+            for (id, bytes) in [(latest, "new")].into_iter().chain(keep_old.then_some((old_id, "old"))) {
+                save.remove().unwrap();
+                let scan =
+                    disk.scan_for_restoration(other, &id, &[], false, &Default::default(), &Default::default(), None);
+                assert!(disk.restore(&scan, &Default::default()).successful());
+                assert_eq!(bytes, save.try_read().unwrap());
+            }
+        }
+    }
+
+    fn edit_backup_comment(app: &mut App, game: &str) {
+        use iced::widget::text_editor::{Action, Edit};
+
+        let _ = app.update(Message::GameAction {
+            action: GameAction::Comment,
+            game: game.into(),
+        });
+        let _ = app.update(Message::EditedBackupComment {
+            game: game.into(),
+            action: Action::Edit(Edit::Insert('x')),
+        });
+    }
+
+    #[test]
     fn failed_backup_edits_share_one_modal_and_invalidate_cached_metadata() {
         use crate::scan::layout::{Backup, FullBackup, GameLayout, IndividualMapping};
 
         let tmp = tempfile::tempdir().unwrap();
         let mut app = App::default();
-        let mut expected_paths = vec![];
+        let mut protected_files = vec![];
         for game in ["First", "Second"] {
             let dir = StrictPath::from(tmp.path().join(game));
             let file = dir.joined("mapping.yaml");
             let backup = FullBackup {
                 name: "backup-1".into(),
+                files: [("save.dat".into(), Default::default())].into(),
                 ..Default::default()
             };
             let mut mapping = IndividualMapping::new(game.to_string());
@@ -4099,15 +4295,15 @@ mod tests {
                 ..Default::default()
             });
 
-            let _ = app.update(Message::GameAction {
-                action: GameAction::Lock,
-                game: game.to_string(),
-            });
+            edit_backup_comment(&mut app, game);
             let key = SaveKind::Backup(game.to_string());
             *app.pending_save.get_mut(&key).unwrap() = Instant::now() - Duration::from_secs(2);
-            file.remove().unwrap();
-            file.joined("blocker").create_dirs().unwrap();
-            expected_paths.push(file);
+            let path = file.as_std_path_buf().unwrap();
+            let original = std::fs::metadata(&path).unwrap().permissions();
+            let mut protected = original.clone();
+            protected.set_readonly(true);
+            std::fs::set_permissions(&path, protected).unwrap();
+            protected_files.push((file, original));
         }
 
         let _ = app.update(Message::Save);
@@ -4115,8 +4311,9 @@ mod tests {
         let [Modal::Errors { errors }] = app.modals.as_slice() else {
             panic!("expected one modal with both errors: {:?}", app.modals);
         };
-        assert_eq!(expected_paths.len(), errors.len());
-        for file in expected_paths {
+        assert_eq!(protected_files.len(), errors.len());
+        for (file, original) in protected_files {
+            std::fs::set_permissions(file.as_std_path_buf().unwrap(), original).unwrap();
             assert!(
                 errors
                     .iter()
@@ -4125,8 +4322,9 @@ mod tests {
         }
         assert!(app.pending_save.is_empty());
         assert!(app.restore_screen.log.entries.iter().all(|entry| !entry.scanned));
-        for game in ["First", "Second"] {
-            assert!(!app.restore_screen.log.toggle_locked(game));
+        for entry in &app.restore_screen.log.entries {
+            assert!(entry.scan_info.backup.is_none());
+            assert!(entry.game_layout.is_none());
         }
     }
 
@@ -4206,27 +4404,20 @@ mod tests {
     fn automatic_backup_waits_for_operations_blocking_modals_and_metadata_edits() {
         use std::collections::BTreeSet;
 
-        use crate::scan::layout::{Backup, FullBackup, GameLayout, IndividualMapping};
+        use crate::scan::layout::{FullBackup, GameLayout};
 
         let temporary = tempfile::tempdir().unwrap();
         let game = "Example".to_string();
         let disabled_game = "Disabled".to_string();
         let game_path = StrictPath::from(temporary.path().join("backups").join(&game));
-        let backup = FullBackup {
-            name: "backup-1".into(),
-            ..Default::default()
-        };
-        IndividualMapping {
-            name: game.clone(),
-            backups: [backup.clone()].into(),
-            ..Default::default()
-        }
-        .save(&game_path.joined("mapping.yaml"))
-        .unwrap();
-
-        let mut app = App::default();
-        app.config.backup.path = StrictPath::from(temporary.path().join("backups"));
-        app.config.cloud.synchronize = false;
+        let mut app = app_with_backup(
+            &game_path,
+            FullBackup {
+                name: "backup-1".into(),
+                files: [("save.dat".into(), Default::default())].into(),
+                ..Default::default()
+            },
+        );
         app.config.disable_game_for_backup(&disabled_game);
 
         // Enabling via config event debounces save instead of writing directly to disk.
@@ -4237,16 +4428,6 @@ mod tests {
         assert!(app.pending_save.contains_key(&SaveKind::Config));
         app.pending_save.remove(&SaveKind::Config);
 
-        app.restore_screen.log.entries.push(GameListEntry {
-            scan_info: ScanInfo {
-                game_name: game.clone(),
-                backup: Some(Backup::Full(backup)),
-                ..Default::default()
-            },
-            game_layout: Some(GameLayout::load(game_path.clone()).unwrap()),
-            scanned: true,
-            ..Default::default()
-        });
         app.restore_screen.log.filter_duplicates_of = Some(game.clone());
         app.text_histories
             .backup_comments
@@ -4286,8 +4467,7 @@ mod tests {
         app.modals.clear();
 
         // Blocked while backup metadata edits for this game are pending save.
-        assert!(app.restore_screen.log.toggle_locked(&game));
-        app.save_backup(&game);
+        edit_backup_comment(&mut app, &game);
         let _ = app.update(scanned.clone());
         assert!(app.operation.idle());
         assert!(app.restore_screen.log.entries[0].scanned);
@@ -4298,7 +4478,10 @@ mod tests {
         *app.pending_save.get_mut(&SaveKind::Backup(game.clone())).unwrap() = past;
         app.save();
         let saved = GameLayout::load(game_path).unwrap();
-        assert!(saved.restorable_backups_flattened()[0].locked());
+        assert_eq!(
+            Some("x"),
+            saved.restorable_backups_flattened()[0].comment().map(String::as_str)
+        );
 
         let _ = app.update(scanned);
         assert!(app.operation.games().is_some_and(|games| games.contains(&game)));
@@ -6109,6 +6292,294 @@ mod tests {
         });
         assert!(!app.finding_roots);
         assert_eq!(app.modals, vec![Modal::ConfirmAddMissingRoots(vec![cached])]);
+    }
+
+    #[test]
+    fn manual_backup_preserves_just_locked_differential() {
+        check_locked_differential(false);
+    }
+
+    #[test]
+    fn validation_repair_preserves_just_locked_differential() {
+        check_locked_differential(true);
+    }
+
+    fn check_locked_differential(repair: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let game = "Game";
+        let backups = root.joined("backups");
+        let load = || BackupLayout::new(backups.clone()).game_layout(game);
+        let changed = root.joined("changed.txt");
+        let inherited = root.joined("inherited.txt");
+        let back_up = |at, retention, changes: [ScanChange; 2]| {
+            let scan = ScanInfo {
+                game_name: game.into(),
+                found_files: [&changed, &inherited]
+                    .into_iter()
+                    .zip(changes)
+                    .map(|(path, change)| {
+                        let file = ScannedFile {
+                            size: path.size(),
+                            hash: path.sha1(),
+                            change,
+                            ..Default::default()
+                        };
+                        (path.clone(), file)
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let now = chrono::DateTime::from_timestamp(at, 0).unwrap();
+            assert!(
+                load()
+                    .back_up(&scan, &now, &Default::default(), retention, false)
+                    .unwrap()
+                    .successful()
+            );
+        };
+
+        let retention = config::Retention {
+            differential: 1,
+            ..Default::default()
+        };
+        changed.write_with_content("full").unwrap();
+        inherited.write_with_content("inherited").unwrap();
+        back_up(1, retention, [ScanChange::New, ScanChange::New]);
+        changed.write_with_content("differential").unwrap();
+        back_up(2, retention, [ScanChange::Different, ScanChange::Same]);
+        let layout = load();
+        let child = layout.find_by_id_flattened(&BackupId::Latest).unwrap();
+        assert!(!child.full());
+        let id = child.id();
+
+        let mut app = App::default();
+        app.config.backup.path = backups.clone();
+        app.config.cloud.synchronize = false;
+        app.config.backup.retention = if repair {
+            retention
+        } else {
+            config::Retention::default()
+        };
+        app.restore_screen.log.entries.push(GameListEntry {
+            scan_info: ScanInfo {
+                game_name: game.into(),
+                backup: Some(child),
+                ..Default::default()
+            },
+            game_layout: Some(layout),
+            scanned: true,
+            ..Default::default()
+        });
+        let _ = app.update(Message::GameAction {
+            action: GameAction::Lock,
+            game: game.into(),
+        });
+
+        // Start the next operation before the GUI's debounced save tick.
+        let _ = app.update(if repair {
+            Message::Backup(BackupPhase::Start {
+                preview: false,
+                repair: true,
+                jump: false,
+                games: Some(GameSelection::group([game.into()].into())),
+            })
+        } else {
+            Message::GameAction {
+                action: GameAction::Backup { confirm: false },
+                game: game.into(),
+            }
+        });
+        assert!(app.operation.games().unwrap().contains(game));
+        let retention = app
+            .config
+            .backup_retention_for_game(game)
+            .with_force_new_full(app.operation.should_force_new_full_backups());
+        changed.write_with_content("new full").unwrap();
+        inherited.write_with_content("new full").unwrap();
+        back_up(3, retention, [ScanChange::Different, ScanChange::Different]);
+
+        let mut layout = load();
+        assert!(layout.find_by_id_flattened(&BackupId::Latest).unwrap().full());
+        assert!(
+            layout.validate(id.clone()),
+            "historical differential missing after backup"
+        );
+        assert!(layout.find_by_id_flattened(&id).unwrap().locked());
+        let scan = layout.scan_for_restoration(game, &id, &[], false, &Default::default(), &Default::default(), None);
+        assert!(layout.restore(&scan, &Default::default()).successful());
+        assert_eq!("differential", changed.try_read().unwrap());
+        assert_eq!("inherited", inherited.try_read().unwrap());
+    }
+
+    fn app_with_backup(game_path: &StrictPath, backup: crate::scan::layout::FullBackup) -> App {
+        use crate::scan::layout::{Backup, GameLayout, IndividualMapping};
+
+        let game = game_path.leaf().unwrap();
+        let mut mapping = IndividualMapping::new(game.clone());
+        mapping.backups.push_back(backup.clone());
+        mapping.save(&game_path.joined("mapping.yaml")).unwrap();
+        let mut app = App::default();
+        app.config.backup.path = game_path.parent().unwrap();
+        app.config.cloud.synchronize = false;
+        app.restore_screen.log.entries.push(GameListEntry {
+            scan_info: ScanInfo {
+                game_name: game,
+                backup: Some(Backup::Full(backup)),
+                ..Default::default()
+            },
+            game_layout: Some(GameLayout::load(game_path.clone()).unwrap()),
+            scanned: true,
+            ..Default::default()
+        });
+        app
+    }
+
+    #[test]
+    fn a_failed_lock_is_reported_before_a_ready_backup_can_prune() {
+        use crate::scan::layout::{FullBackup, GameLayout};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = StrictPath::from(tmp.path().join("Game"));
+        let file = path.joined("mapping.yaml").as_std_path_buf().unwrap();
+        let mut app = app_with_backup(
+            &path,
+            FullBackup {
+                name: "older".into(),
+                files: [("save.dat".into(), Default::default())].into(),
+                ..Default::default()
+            },
+        );
+        let permissions = std::fs::metadata(&file).unwrap().permissions();
+        let mut protected = permissions.clone();
+        protected.set_readonly(true);
+        std::fs::set_permissions(&file, protected).unwrap();
+        let _ = app.update(Message::GameAction {
+            game: "Game".into(),
+            action: GameAction::Lock,
+        });
+        std::fs::set_permissions(&file, permissions).unwrap(); // The next write would succeed.
+
+        let [Modal::Errors { errors }] = app.modals.as_slice() else {
+            panic!("expected the lock error")
+        };
+        assert!(matches!(&errors[..], [Error::BackupLockFailed { game, source }]
+            if game == "Game" && matches!(source.as_ref(), Error::UnableToSaveBackupMapping { .. })));
+        let entry = &app.restore_screen.log.entries[0];
+        assert!(entry.scan_info.backup.is_none() && entry.game_layout.is_none());
+        assert!(!GameLayout::load(path).unwrap().restorable_backups_flattened()[0].locked());
+
+        let _ = app.update(Message::CloseModal); // A queued dismissal must not acknowledge this error.
+        for repair in [false, true] {
+            let _ = app.update(Message::Backup(BackupPhase::Start {
+                preview: false,
+                repair,
+                jump: false,
+                games: None,
+            }));
+            assert!(app.operation.idle());
+        }
+        app.config.backup.automatic.enabled = true;
+        app.watch.set_exit_delay(Duration::ZERO);
+        app.watch.monitor.observe(["Game".into()].into(), Instant::now());
+        let scanned = Message::Watch(WatchEvent::Scanned {
+            revision: app.watch.monitor.revision(),
+            running: Some(BTreeSet::new()),
+        });
+        let _ = app.update(scanned.clone());
+        assert!(app.operation.idle());
+        assert_eq!(app.watch.status().pending_games, ["Game"]);
+
+        let okay = app.modals.last().unwrap().message(&app.text_histories).unwrap();
+        let _ = app.update(okay);
+        let _ = app.update(scanned);
+        assert!(app.operation.games().unwrap().contains("Game"));
+    }
+
+    #[test]
+    fn lock_saves_its_pending_comment_and_leaves_other_debounce_deadlines_alone() {
+        use crate::scan::layout::{FullBackup, GameLayout};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = StrictPath::from(tmp.path().join("Game"));
+        let mut app = app_with_backup(
+            &path,
+            FullBackup {
+                name: "older".into(),
+                files: [("save.dat".into(), Default::default())].into(),
+                ..Default::default()
+            },
+        );
+        app.save_config();
+        app.save_cache();
+        app.save_backup("Other");
+        let unrelated = app.pending_save.clone();
+        edit_backup_comment(&mut app, "Game");
+        for (action, locked) in [
+            (GameAction::Lock, true),
+            (GameAction::Lock, true),
+            (GameAction::Unlock, false),
+        ] {
+            let _ = app.update(Message::GameAction {
+                game: "Game".into(),
+                action,
+            });
+            let backup = GameLayout::load(path.clone())
+                .unwrap()
+                .restorable_backups_flattened()
+                .remove(0);
+            assert_eq!(Some("x"), backup.comment().map(String::as_str));
+            assert_eq!(locked, backup.locked());
+            assert_eq!(unrelated, app.pending_save);
+        }
+    }
+
+    #[test]
+    fn a_lock_edit_waits_for_operations_that_can_replace_the_mapping_or_restore_entry() {
+        use crate::scan::layout::{FullBackup, GameLayout};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = StrictPath::from(tmp.path().join("Game"));
+        let mut app = app_with_backup(
+            &path,
+            FullBackup {
+                name: "backup-1".into(),
+                files: [("save.dat".into(), Default::default())].into(),
+                ..Default::default()
+            },
+        );
+        let mapping = path.joined("mapping.yaml");
+        let before = mapping.try_read().unwrap();
+        let lock = Message::GameAction {
+            action: GameAction::Lock,
+            game: "Game".into(),
+        };
+        for operation in [
+            Operation::new_backup(Finality::Final, None),
+            Operation::new_restore(Finality::Preview, None),
+            Operation::new_restore(Finality::Final, None),
+            Operation::new_cloud(SyncDirection::Download, Finality::Final),
+        ] {
+            app.operation = operation;
+            let _ = app.update(lock.clone());
+            assert_eq!(before, mapping.try_read().unwrap());
+            assert!(app.modals.is_empty());
+        }
+
+        for operation in [
+            Operation::new_backup(Finality::Preview, None),
+            Operation::new_validate_backups(),
+        ] {
+            app.operation = operation;
+            let _ = app.update(lock.clone());
+            let locked = || GameLayout::load(path.clone()).unwrap().restorable_backups_flattened()[0].locked();
+            assert!(locked());
+            let _ = app.update(Message::GameAction {
+                action: GameAction::Unlock,
+                game: "Game".into(),
+            });
+            assert!(!locked());
+        }
     }
 
     #[test]
