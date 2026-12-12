@@ -367,11 +367,17 @@ impl App {
             false
         });
 
-        for (game, error) in failures {
-            log::error!("[{game}] Failed to save backup metadata: {error:?}");
-            // The displayed lock and comment were edited before the save.
-            self.invalidate_restore_entry(&game);
-            let _ = self.show_error(error);
+        let errors: Vec<_> = failures
+            .into_iter()
+            .map(|(game, error)| {
+                log::error!("[{game}] Failed to save backup metadata: {error:?}");
+                // The displayed lock and comment were edited before the save.
+                self.invalidate_restore_entry(&game);
+                error
+            })
+            .collect();
+        if !errors.is_empty() {
+            let _ = self.show_modal(Modal::Errors { errors });
         }
     }
 
@@ -4066,52 +4072,62 @@ mod tests {
     }
 
     #[test]
-    fn failed_backup_edit_reports_error_and_invalidates_cached_metadata() {
+    fn failed_backup_edits_share_one_modal_and_invalidate_cached_metadata() {
         use crate::scan::layout::{Backup, FullBackup, GameLayout, IndividualMapping};
 
         let tmp = tempfile::tempdir().unwrap();
-        let dir = StrictPath::from(tmp.path().to_path_buf());
-        let file = dir.joined("mapping.yaml");
-        let game = "Example".to_string();
-        let backup = FullBackup {
-            name: "backup-1".into(),
-            ..Default::default()
-        };
-        let mut mapping = IndividualMapping::new(game.clone());
-        mapping.backups.push_back(backup.clone());
-        mapping.save(&file).unwrap();
-
         let mut app = App::default();
-        app.restore_screen.log.entries.push(GameListEntry {
-            scan_info: ScanInfo {
-                game_name: game.clone(),
-                backup: Some(Backup::Full(backup)),
+        let mut expected_paths = vec![];
+        for game in ["First", "Second"] {
+            let dir = StrictPath::from(tmp.path().join(game));
+            let file = dir.joined("mapping.yaml");
+            let backup = FullBackup {
+                name: "backup-1".into(),
                 ..Default::default()
-            },
-            game_layout: Some(GameLayout::load(dir).unwrap()),
-            scanned: true,
-            ..Default::default()
-        });
+            };
+            let mut mapping = IndividualMapping::new(game.to_string());
+            mapping.backups.push_back(backup.clone());
+            mapping.save(&file).unwrap();
+            app.restore_screen.log.entries.push(GameListEntry {
+                scan_info: ScanInfo {
+                    game_name: game.to_string(),
+                    backup: Some(Backup::Full(backup)),
+                    ..Default::default()
+                },
+                game_layout: Some(GameLayout::load(dir).unwrap()),
+                scanned: true,
+                ..Default::default()
+            });
 
-        let _ = app.update(Message::GameAction {
-            action: GameAction::Lock,
-            game: game.clone(),
-        });
-        let key = SaveKind::Backup(game.clone());
-        *app.pending_save.get_mut(&key).unwrap() = Instant::now() - Duration::from_secs(2);
-        file.remove().unwrap();
-        file.joined("blocker").create_dirs().unwrap();
+            let _ = app.update(Message::GameAction {
+                action: GameAction::Lock,
+                game: game.to_string(),
+            });
+            let key = SaveKind::Backup(game.to_string());
+            *app.pending_save.get_mut(&key).unwrap() = Instant::now() - Duration::from_secs(2);
+            file.remove().unwrap();
+            file.joined("blocker").create_dirs().unwrap();
+            expected_paths.push(file);
+        }
+
         let _ = app.update(Message::Save);
 
-        assert!(matches!(
-            app.modals.as_slice(),
-            [Modal::Error {
-                variant: Error::UnableToSaveBackupMapping { .. }
-            }]
-        ));
-        assert!(!app.pending_save.contains_key(&key));
-        assert!(!app.restore_screen.log.entries[0].scanned);
-        assert!(!app.restore_screen.log.toggle_locked(&game));
+        let [Modal::Errors { errors }] = app.modals.as_slice() else {
+            panic!("expected one modal with both errors: {:?}", app.modals);
+        };
+        assert_eq!(expected_paths.len(), errors.len());
+        for file in expected_paths {
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| { matches!(error, Error::UnableToSaveBackupMapping { path, .. } if path == &file) })
+            );
+        }
+        assert!(app.pending_save.is_empty());
+        assert!(app.restore_screen.log.entries.iter().all(|entry| !entry.scanned));
+        for game in ["First", "Second"] {
+            assert!(!app.restore_screen.log.toggle_locked(game));
+        }
     }
 
     #[test]

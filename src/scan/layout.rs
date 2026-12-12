@@ -480,40 +480,25 @@ impl IndividualMapping {
             return Ok(());
         }
 
-        #[cfg_attr(not(unix), allow(unused_variables))]
-        let existing = Self::writable_metadata(file)?;
+        Self::check_writable(file)?;
         let staged = file.stage()?;
         staged.path().write_with_content(&content)?;
-        #[cfg(unix)]
-        if let Some(existing) = existing {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-
-            let path = staged.path().as_std_path_buf()?;
-            let mode = existing.mode() & 0o777;
-            // Keep group-specific access attached to the original group.
-            let group_access = (mode >> 3) & 0o7;
-            let other_access = mode & 0o7;
-            if group_access != other_access && existing.gid() != std::fs::metadata(&path)?.gid() {
-                chown(&path, None, Some(existing.gid()))?;
-            }
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-        }
         staged.commit()?;
         Ok(())
     }
 
     // Renaming over an existing mapping can bypass its write permissions.
     // Check the file itself without truncating it or clearing its read-only flag.
-    fn writable_metadata(file: &StrictPath) -> std::io::Result<Option<std::fs::Metadata>> {
+    fn check_writable(file: &StrictPath) -> std::io::Result<()> {
         let file_handle = match std::fs::OpenOptions::new().write(true).open(file.as_std_path_buf()?) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !file.is_symlink() => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !file.is_symlink() => return Ok(()),
             result => result?,
         };
         let metadata = file_handle.metadata()?;
         if metadata.permissions().readonly() {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        Ok(Some(metadata))
+        Ok(())
     }
 
     pub fn serialize(&self) -> String {
@@ -1928,7 +1913,7 @@ impl GameLayout {
                 // before changing them. A later publication failure is still possible.
                 if backup.name() == SOLO {
                     let path = Self::mapping_file(&self.path);
-                    if let Err(e) = IndividualMapping::writable_metadata(&path) {
+                    if let Err(e) = IndividualMapping::check_writable(&path) {
                         return publication_failed(Error::UnableToSaveBackupMapping {
                             path,
                             why: e.to_string(),
@@ -5183,33 +5168,6 @@ children: []
                         .unwrap()
                         .successful()
                 );
-            }
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn mapping_replacement_preserves_unix_access_bits_through_symlinks() {
-            use std::os::unix::fs::{PermissionsExt, symlink};
-
-            let tmp = tempfile::tempdir().unwrap();
-            let target = tmp.path().join("mapping.yaml");
-            let link = tmp.path().join("link.yaml");
-            symlink(&target, &link).unwrap();
-            let mut mapping = IndividualMapping::new("original".to_owned());
-            mapping.save(&StrictPath::from(target.as_path())).unwrap();
-            assert_eq!(0, std::fs::metadata(&target).unwrap().permissions().mode() & 0o077);
-            for (file, name) in [(&target, "regular"), (&link, "symlink")] {
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o4640)).unwrap();
-                mapping.name = name.to_owned();
-                mapping.save(&StrictPath::from(file.as_path())).unwrap();
-                assert_eq!(0o640, std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777);
-                assert_eq!(
-                    name,
-                    IndividualMapping::load(&StrictPath::from(target.as_path()))
-                        .unwrap()
-                        .name
-                );
-                assert!(link.is_symlink());
             }
         }
 
