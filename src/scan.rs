@@ -3257,7 +3257,9 @@ mod tests {
                 None,
                 Os::Windows,
             ));
-            assert!(backward.contains(&(format!("{saved_games}/MyGame\\save.dat"), false)));
+            // User-authored `\` separators are normalized before placeholders are expanded.
+            assert!(backward.contains(&(format!("{saved_games}/MyGame/save.dat"), false)));
+            assert_eq!(forward, backward);
         }
 
         let data_local = CommonPath::DataLocal.get_globbable().unwrap();

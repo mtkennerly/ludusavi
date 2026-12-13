@@ -2495,7 +2495,11 @@ mod tests {
             let toggles: crate::resource::config::ToggledPaths =
                 serde_yaml::from_str("Game:\n  '/x/a\\b.dat': false\n").unwrap();
             assert!(toggles.is_ignored("Game", &StrictPath::new("/x/a/b.dat")));
-            assert!(!toggles.is_ignored("Game", &StrictPath::new(r"/x/a\b.dat")));
+            // A native `\` is a literal character on Unix, but a separator on Windows.
+            assert_eq!(
+                cfg!(windows),
+                toggles.is_ignored("Game", &StrictPath::new(r"/x/a\b.dat"))
+            );
             let mut deserializer = serde_json::Deserializer::from_str(r#""/x/a\\b.dat""#);
             assert_eq!(
                 Some(StrictPath::new(r"/x/a\b.dat")),
