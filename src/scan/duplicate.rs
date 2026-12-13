@@ -96,13 +96,6 @@ impl DuplicateDetector {
 
         for (scan_key, item) in &scan_info.found_files {
             let path = self.pick_path(scan_key, item);
-            if let Some(existing) = self.files.get(&path).map(|x| x.keys()) {
-                // Len 0: No games to update counts for.
-                // Len 2+: These games already include the item in their duplicate counts.
-                if existing.len() == 1 {
-                    stale.extend(existing.cloned());
-                }
-            }
             self.files.entry(path.clone()).or_default().insert(
                 scan_info.game_name.clone(),
                 DuplicateDetectorEntry {
@@ -118,11 +111,6 @@ impl DuplicateDetector {
 
         for (scan_key, item) in &scan_info.found_registry_keys {
             let path = scan_key.clone();
-            if let Some(existing) = self.registry.get(&path).map(|x| x.keys())
-                && existing.len() == 1
-            {
-                stale.extend(existing.cloned());
-            }
             self.registry.entry(path.clone()).or_default().insert(
                 scan_info.game_name.clone(),
                 DuplicateDetectorEntry {
@@ -157,12 +145,13 @@ impl DuplicateDetector {
             }
         }
 
+        stale.extend(self.duplicate_games(&scan_info.game_name));
+
         for game in &stale {
             self.game_duplicated_items
                 .insert(game.clone(), self.count_duplicated_items_for(game));
         }
 
-        stale.extend(self.duplicate_games(&scan_info.game_name));
         stale.remove(&scan_info.game_name);
         stale
     }
@@ -1043,5 +1032,61 @@ mod tests {
         );
         assert_eq!(Duplication::Resolved, detector.is_game_duplicated("g1"));
         assert_eq!(Duplication::Resolved, detector.overall());
+    }
+
+    #[test]
+    fn adding_third_game_refreshes_existing_games_from_resolved_to_duplicate() {
+        let mut detector = DuplicateDetector::default();
+        let reg = RegistryItem::from("HKEY_CURRENT_USER/Software/Game");
+
+        // g1 (enabled) and g2 (disabled) share a file, registry key, and registry value -> Resolved.
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g1"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_new() },
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("v1"),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g2"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_new() },
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("v1"),
+                },
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(Duplication::Resolved, detector.is_game_duplicated("g1"));
+        assert_eq!(Duplication::Resolved, detector.is_game_duplicated("g2"));
+
+        // Adding g3 (enabled) turns those resolved duplicates into active duplicates for all games.
+        let stale = detector.add_game(
+            &ScanInfo {
+                game_name: s("g3"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_new() },
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("v1"),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(hash_set![s("g1"), s("g2")], stale);
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("g1"));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("g2"));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("g3"));
+        assert_eq!(Duplication::Duplicate, detector.overall());
     }
 }
