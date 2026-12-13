@@ -85,6 +85,9 @@
   * Heroic roots with Legendary games could record duplicate entries (one without an install folder) when an installed game also appeared in `legendary_library.json`.
   * When searching for titles with multiple/fuzzy matches, an alias could overwrite a higher-scoring match for its primary game title.
   * Duplicate save detection could disagree between individual items and the overall game status when 3 or more games shared a save and included both disabled and removed entries.
+  * Duplicate save detection could leave existing games' status as resolved instead of duplicate
+    when a third (or subsequent) game was added sharing the same save location.
+    ([Contributed by Manoj7ar](https://github.com/mtkennerly/ludusavi/pull/687))
   * Creating multiple new backups of the same game within the same second
     would merge the backups into a single folder,
     despite having separate entries in the backup list.

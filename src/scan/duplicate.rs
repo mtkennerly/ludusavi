@@ -278,32 +278,41 @@ impl DuplicateDetector {
 
     fn count_duplicated_items_for(&self, game: &str) -> DuplicateDetectorCount {
         let mut tally = DuplicateDetectorCount::default();
-        for item in self.files.values() {
-            if item.contains_key(game) && item.len() > 1 {
+        let mut count_item = |games: &HashMap<String, DuplicateDetectorEntry>| {
+            if games.len() > 1 {
                 tally.non_unique += 1;
-                if item.values().filter(|x| !x.is_inert()).count() <= 1 {
+                if games.values().filter(|x| !x.is_inert()).take(2).count() <= 1 {
                     tally.resolved += 1;
                 }
             }
-        }
-        for item in self.registry.values() {
-            if item.contains_key(game) && item.len() > 1 {
-                tally.non_unique += 1;
-                if item.values().filter(|x| !x.is_inert()).count() <= 1 {
-                    tally.resolved += 1;
+        };
+
+        if let Some(files) = self.game_files.get(game) {
+            for file in files {
+                if let Some(games) = self.files.get(file) {
+                    count_item(games);
                 }
             }
         }
-        for item in self.registry_values.values() {
-            for item in item.values() {
-                if item.contains_key(game) && item.len() > 1 {
-                    tally.non_unique += 1;
-                    if item.values().filter(|x| !x.is_inert()).count() <= 1 {
-                        tally.resolved += 1;
+        if let Some(registry_keys) = self.game_registry.get(game) {
+            for registry in registry_keys {
+                if let Some(games) = self.registry.get(registry) {
+                    count_item(games);
+                }
+            }
+        }
+        if let Some(registry_keys) = self.game_registry_values.get(game) {
+            for (registry_key, registry_values) in registry_keys {
+                if let Some(values) = self.registry_values.get(registry_key) {
+                    for registry_value in registry_values {
+                        if let Some(games) = values.get(registry_value) {
+                            count_item(games);
+                        }
                     }
                 }
             }
         }
+
         tally
     }
 
