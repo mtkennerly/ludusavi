@@ -204,6 +204,7 @@ pub enum Message {
     Save,
     SystemThemeChanged(iced::theme::Mode),
     CloseModal,
+    AcknowledgeBackupLockFailure,
     UpdateTime,
     PruneNotifications,
     TextInputCursorChanged {
@@ -542,6 +543,21 @@ impl Operation {
             Operation::ValidateBackups { .. } => None,
             Operation::Cloud { .. } => None,
         }
+    }
+
+    pub fn blocks_backup_lock(&self) -> bool {
+        matches!(
+            self,
+            Self::Backup {
+                finality: Finality::Final,
+                ..
+            } | Self::Restore { .. }
+                | Self::Cloud {
+                    direction: SyncDirection::Download,
+                    finality: Finality::Final,
+                    ..
+                }
+        )
     }
 
     pub fn games_specified(&self) -> bool {
@@ -950,7 +966,7 @@ pub enum GameAction {
 impl GameAction {
     pub fn options(
         scan_kind: ScanKind,
-        operating: bool,
+        operation: &Operation,
         customized: bool,
         invented: bool,
         has_backups: bool,
@@ -958,7 +974,7 @@ impl GameAction {
     ) -> Vec<Self> {
         let mut options = vec![];
 
-        if !operating {
+        if operation.idle() {
             match scan_kind {
                 ScanKind::Backup => {
                     options.push(Self::PreviewBackup);
@@ -980,10 +996,8 @@ impl GameAction {
         if scan_kind.is_restore() && has_backups {
             options.push(Self::Comment);
 
-            if locked {
-                options.push(Self::Unlock);
-            } else {
-                options.push(Self::Lock);
+            if !operation.blocks_backup_lock() {
+                options.push(if locked { Self::Unlock } else { Self::Lock });
             }
         }
 
@@ -1322,7 +1336,7 @@ mod tests {
     fn game_action_options_matrix() {
         // Backup, idle, non-custom, known game.
         assert_eq!(
-            GameAction::options(ScanKind::Backup, false, false, false, false, false),
+            GameAction::options(ScanKind::Backup, &Operation::Idle, false, false, false, false),
             vec![
                 GameAction::PreviewBackup,
                 GameAction::Backup { confirm: true },
@@ -1334,13 +1348,20 @@ mod tests {
 
         // Backup ignores has_backups and locked; operating hides Preview/Backup; customized hides Customize; invented hides Wiki.
         assert_eq!(
-            GameAction::options(ScanKind::Backup, true, true, true, true, true),
+            GameAction::options(
+                ScanKind::Backup,
+                &Operation::new_validate_backups(),
+                true,
+                true,
+                true,
+                true
+            ),
             vec![GameAction::MakeAlias]
         );
 
         // Restore never includes Customize, and omits Comment/Lock/Unlock when has_backups is false.
         assert_eq!(
-            GameAction::options(ScanKind::Restore, false, false, false, false, false),
+            GameAction::options(ScanKind::Restore, &Operation::Idle, false, false, false, false),
             vec![
                 GameAction::PreviewRestore,
                 GameAction::Restore { confirm: true },
@@ -1351,7 +1372,7 @@ mod tests {
 
         // Restore with unlocked backups includes Comment and Lock.
         assert_eq!(
-            GameAction::options(ScanKind::Restore, false, false, false, true, false),
+            GameAction::options(ScanKind::Restore, &Operation::Idle, false, false, true, false),
             vec![
                 GameAction::PreviewRestore,
                 GameAction::Restore { confirm: true },
@@ -1364,7 +1385,14 @@ mod tests {
 
         // Restore while operating with locked backups on an invented game includes MakeAlias, Comment, Unlock.
         assert_eq!(
-            GameAction::options(ScanKind::Restore, true, true, true, true, true),
+            GameAction::options(
+                ScanKind::Restore,
+                &Operation::new_validate_backups(),
+                true,
+                true,
+                true,
+                true
+            ),
             vec![GameAction::MakeAlias, GameAction::Comment, GameAction::Unlock]
         );
     }

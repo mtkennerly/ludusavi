@@ -205,6 +205,10 @@ impl Modal {
         }
     }
 
+    pub fn reports_failed_backup_lock(&self) -> bool {
+        matches!(self, Self::Errors { errors } if errors.iter().any(|e| matches!(e, Error::BackupLockFailed { .. })))
+    }
+
     pub fn blocks_automatic_backup(&self) -> bool {
         match self {
             Modal::Exiting
@@ -216,8 +220,8 @@ impl Modal {
             | Modal::ConfigureFtpRemote
             | Modal::ConfigureSmbRemote
             | Modal::ConfigureWebDavRemote { .. } => true,
+            Modal::Errors { .. } => self.reports_failed_backup_lock(),
             Modal::Error { .. }
-            | Modal::Errors { .. }
             | Modal::NoMissingRoots
             | Modal::ConfirmAddMissingRoots(..)
             | Modal::BackupValidation { .. }
@@ -329,6 +333,7 @@ impl Modal {
 
     pub fn message(&self, histories: &TextHistories) -> Option<Message> {
         match self {
+            Self::Errors { .. } if self.reports_failed_backup_lock() => Some(Message::AcknowledgeBackupLockFailure),
             Self::Error { .. }
             | Self::Errors { .. }
             | Self::NoMissingRoots
@@ -805,6 +810,7 @@ impl Modal {
 
             match self.variant() {
                 ModalVariant::Loading => {}
+                ModalVariant::Info if self.reports_failed_backup_lock() => {}
                 ModalVariant::Info | ModalVariant::Confirm => {
                     area = area.on_press(Message::CloseModal);
                 }

@@ -686,6 +686,46 @@ impl GameLayout {
         Ok(())
     }
 
+    pub fn save_backup_edit(
+        &mut self,
+        id: &BackupId,
+        locked: Option<bool>,
+        comment: Option<&str>,
+    ) -> Result<(), Error> {
+        // Another title can have backed up to this directory since the restore scan.
+        let mut current = Self::load(self.path.clone()).map_err(|why| Error::UnreadableBackupMapping {
+            path: Self::mapping_file(&self.path),
+            why: why.to_string(),
+        })?;
+        current.migrate_backups(false)?;
+        // Retention can reuse a name. Differentials also depend on their parent's files.
+        let (shown, shown_child) = self.find_by_id(id).ok_or(Error::CliInvalidBackupId)?;
+        let (full, child) = current.find_by_id(id).ok_or(Error::CliInvalidBackupId)?;
+        // A migrated legacy full can still have the default timestamp in the GUI.
+        let same_full = (shown.when == full.when || (shown.name == SOLO && shown.when == chrono::DateTime::UNIX_EPOCH))
+            && shown.files == full.files
+            && shown.registry == full.registry;
+        let same_child = match (shown_child, child) {
+            (None, None) => true,
+            (Some(shown), Some(child)) => {
+                shown.when == child.when && shown.files == child.files && shown.registry == child.registry
+            }
+            _ => false,
+        };
+        if !same_full || !same_child {
+            return Err(Error::CliInvalidBackupId);
+        }
+        if let Some(locked) = locked {
+            current.set_backup_locked(id, locked);
+        }
+        if let Some(comment) = comment {
+            current.set_backup_comment(id, comment);
+        }
+        current.save()?;
+        *self = current;
+        Ok(())
+    }
+
     pub fn verify_id(&self, id: &BackupId) -> BackupId {
         match id {
             BackupId::Latest => id.clone(),
@@ -6308,6 +6348,62 @@ children: []
         }
 
         #[test]
+        fn rejects_a_lock_after_retention_reuses_a_timestamped_backup_name() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = StrictPath::from(tmp.path());
+            let file = root.joined("save.dat");
+            let load = || BackupLayout::new(root.joined("backups")).game_layout("game");
+            let now = timestamp("2024-06-15T12:00:00Z");
+            let formats = BackupFormats {
+                chosen: BackupFormat::Zip,
+                ..Default::default()
+            };
+            let back_up = |content: &[u8], change| {
+                write_file(&file, content);
+                let scan = ScanInfo {
+                    game_name: s("game"),
+                    found_files: hash_map! { file.clone(): scanned_file(&file, change) },
+                    ..Default::default()
+                };
+                assert!(
+                    load()
+                        .back_up(&scan, &now, &formats, Retention::new(1, 0), false)
+                        .unwrap()
+                        .successful()
+                );
+            };
+
+            back_up(b"old", ScanChange::New);
+            let mut cached = load();
+            let selected = cached.find_by_id_flattened(&BackupId::Latest).unwrap();
+            back_up(b"second", ScanChange::Different);
+            assert!(!cached.path.joined(selected.name()).exists());
+            back_up(b"new", ScanChange::Different);
+            let replacement = load().find_by_id_flattened(&BackupId::Latest).unwrap();
+            assert_eq!(selected.id(), replacement.id());
+            assert_eq!(selected.when(), replacement.when());
+
+            assert_eq!(
+                Err(Error::CliInvalidBackupId),
+                cached.save_backup_edit(&selected.id(), Some(true), None)
+            );
+            let mut disk = load();
+            assert!(!disk.find_by_id_flattened(&selected.id()).unwrap().locked());
+            file.remove().unwrap();
+            let scan = disk.scan_for_restoration(
+                "game",
+                &selected.id(),
+                &[],
+                false,
+                &Default::default(),
+                &Default::default(),
+                None,
+            );
+            assert!(disk.restore(&scan, &Default::default()).successful());
+            assert_eq!(b"new".to_vec(), read_bytes(&file));
+        }
+
+        #[test]
         fn same_second_backups_restore_distinct_versions() {
             let now = timestamp("2024-06-15T12:00:00Z");
             for chosen in [BackupFormat::Simple, BackupFormat::Zip] {
@@ -7577,6 +7673,121 @@ children: []
             );
             assert!(!reg_zip.validate(BackupId::Named(s("reg-missing.zip"))));
             assert!(reg_zip.validate(BackupId::Named(s("reg-present.zip"))));
+        }
+
+        #[test]
+        fn rejects_a_child_lock_if_its_inherited_file_changed() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = StrictPath::from(tmp.path());
+            let file = GameLayout::mapping_file(&path);
+            let mut mapping = IndividualMapping::new(s("game"));
+            mapping.backups.push_back(FullBackup {
+                name: s("full"),
+                files: [(
+                    s("inherited.dat"),
+                    IndividualMappingFile {
+                        hash: s("old"),
+                        size: 3,
+                    },
+                )]
+                .into(),
+                children: [DifferentialBackup {
+                    name: s("child"),
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            });
+            mapping.save(&file).unwrap();
+            let mut cached = GameLayout::load(path.clone()).unwrap();
+            let selected = cached.find_by_id_flattened(&BackupId::Latest).unwrap();
+            assert!(!selected.full());
+
+            mapping.backups[0].files.get_mut("inherited.dat").unwrap().hash = s("new");
+            mapping.save(&file).unwrap();
+            let before = file.try_read().unwrap();
+            assert_eq!(
+                Some(selected.clone()),
+                GameLayout::load(path).unwrap().find_by_id_flattened(&selected.id())
+            );
+            assert_eq!(
+                Err(Error::CliInvalidBackupId),
+                cached.save_backup_edit(&selected.id(), Some(true), None)
+            );
+            assert_eq!(before, file.try_read().unwrap());
+        }
+
+        #[test]
+        fn locks_a_legacy_full_after_its_timestamp_is_derived_from_the_mapping() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = StrictPath::from(tmp.path());
+            let file = GameLayout::mapping_file(&path);
+            let payload = path.joined("drive-X/file1.txt");
+            write_file(
+                &file,
+                include_bytes!("../../tests/backup/migrate-legacy-backup/mapping.yaml"),
+            );
+            write_file(
+                &payload,
+                include_bytes!("../../tests/backup/migrate-legacy-backup/drive-X/file1.txt"),
+            );
+
+            let mut layout = GameLayout::load(path.clone()).unwrap();
+            let selected = layout.get_backups().pop().unwrap();
+            assert_eq!(SOLO, selected.name());
+            assert_eq!(0, selected.when().timestamp());
+
+            // The writable restore scan saved the migrated mapping with an epoch timestamp.
+            let when = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+            file.set_mtime(when.into()).unwrap();
+            layout.save_backup_edit(&selected.id(), Some(true), None).unwrap();
+            let saved = GameLayout::load(path).unwrap();
+            let backup = saved.find_by_id_flattened(&selected.id()).unwrap();
+            assert!(backup.locked());
+            assert_eq!(&when, backup.when());
+            assert!(saved.validate(selected.id()));
+        }
+
+        #[test]
+        fn unlocks_the_promoted_legacy_child_that_inherited_its_parent_lock() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = StrictPath::from(tmp.path());
+            let mut mapping = IndividualMapping::new(s("Game"));
+            mapping.backups.push_back(FullBackup {
+                name: s("empty"),
+                locked: true,
+                children: [
+                    DifferentialBackup {
+                        name: s("promoted"),
+                        files: [(s("save.dat"), Some(IndividualMappingFile::default()))].into(),
+                        ..Default::default()
+                    },
+                    DifferentialBackup {
+                        name: s("later"),
+                        locked: true,
+                        ..Default::default()
+                    },
+                ]
+                .into(),
+                ..Default::default()
+            });
+            mapping.save(&GameLayout::mapping_file(&path)).unwrap();
+
+            let mut layout = GameLayout::load(path.clone()).unwrap();
+            // A restore scan can migrate in memory while the original mapping stays on disk.
+            layout.migrate_backups(false).unwrap();
+            let selected = layout.find_by_id_flattened(&BackupId::Named(s("promoted"))).unwrap();
+            assert!(selected.full() && selected.locked());
+            layout.save_backup_edit(&selected.id(), Some(false), None).unwrap();
+
+            let saved = GameLayout::load(path).unwrap();
+            assert!(!saved.find_by_id_flattened(&selected.id()).unwrap().locked());
+            assert!(
+                saved
+                    .find_by_id_flattened(&BackupId::Named(s("later")))
+                    .unwrap()
+                    .locked()
+            );
         }
 
         #[test]

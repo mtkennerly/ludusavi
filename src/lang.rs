@@ -428,6 +428,15 @@ impl Translator {
             Error::CannotPrepareBackupTarget { path } => self.cannot_prepare_backup_target(path),
             Error::UnreadableBackupMapping { path, why } => self.unreadable_backup_mapping(path, why),
             Error::UnableToSaveBackupMapping { path, why } => self.unable_to_save_backup_mapping(path, why),
+            Error::BackupLockFailed { game, source } => {
+                let mut args = FluentArgs::new();
+                args.set(GAME, game.as_str());
+                format!(
+                    "{}\n\n{}",
+                    translate_args("backup-lock-failed", &args),
+                    self.handle_error(source)
+                )
+            }
             Error::MissingBackupMapping { path } => self.missing_backup_mapping(path),
             Error::RestorationSourceInvalid { path } => self.restoration_source_is_invalid(path),
             Error::RegistryIssue => self.registry_issue(),
@@ -1841,6 +1850,10 @@ extra-blank-lines =
             Error::UnableToSaveBackupMapping {
                 path: StrictPath::new("/tmp/mapping.yaml"),
                 why: "read-only".to_string(),
+            },
+            Error::BackupLockFailed {
+                game: "Game A".to_string(),
+                source: Box::new(Error::CliInvalidBackupId),
             },
             Error::MissingBackupMapping {
                 path: StrictPath::new("/tmp/mapping.yaml"),
