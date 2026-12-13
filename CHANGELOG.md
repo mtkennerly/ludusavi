@@ -80,6 +80,8 @@
     Scoped cloud syncs also now escape glob characters in game folder names
     and guard against conflicting custom Rclone filter flags.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/686))
+  * When a cloud sync fails, any underlying error message from Rclone is now shown.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/693))
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.

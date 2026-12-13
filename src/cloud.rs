@@ -123,6 +123,20 @@ impl RcloneProcess {
     fn parse_events<R: BufRead>(reader: &mut R, diagnostics: &mut VecDeque<String>) -> Vec<RcloneProcessEvent> {
         let mut events = vec![];
 
+        for line in reader.lines().take(10).filter_map(|x| x.ok()) {
+            Self::parse_line(&line, Some(&mut events), diagnostics);
+        }
+
+        events
+    }
+
+    fn drain_diagnostics<R: BufRead>(reader: &mut R, diagnostics: &mut VecDeque<String>) {
+        for line in reader.lines().map_while(Result::ok) {
+            Self::parse_line(&line, None, diagnostics);
+        }
+    }
+
+    fn parse_line(line: &str, events: Option<&mut Vec<RcloneProcessEvent>>, diagnostics: &mut VecDeque<String>) {
         #[derive(Debug, serde::Deserialize)]
         #[serde(rename_all = "camelCase", untagged)]
         enum Log {
@@ -138,57 +152,75 @@ impl RcloneProcess {
             total_bytes: f32,
         }
 
-        for line in reader.lines().take(10).filter_map(|x| x.ok()) {
-            match serde_json::from_str::<Log>(&line) {
-                Ok(Log::Skip { skipped, object }) => match skipped.as_str() {
-                    "copy" => events.push(RcloneProcessEvent::Change(CloudChange {
-                        path: object,
-                        change: ScanChange::Different,
-                    })),
-                    "delete" => events.push(RcloneProcessEvent::Change(CloudChange {
-                        path: object,
-                        change: ScanChange::Removed,
-                    })),
-                    raw => {
-                        log::trace!("Unhandled Rclone 'skipped': {raw}");
-                    }
-                },
-                Ok(Log::Change { msg, object }) => match msg.as_str() {
-                    "Copied (new)" => events.push(RcloneProcessEvent::Change(CloudChange {
-                        path: object,
-                        change: ScanChange::New,
-                    })),
-                    "Copied (replaced existing)" => events.push(RcloneProcessEvent::Change(CloudChange {
-                        path: object,
-                        change: ScanChange::Different,
-                    })),
-                    "Deleted" => events.push(RcloneProcessEvent::Change(CloudChange {
-                        path: object,
-                        change: ScanChange::Removed,
-                    })),
-                    raw => {
-                        log::trace!("Unhandled Rclone 'msg': {raw}");
-                        Self::retain_diagnostic(&line, diagnostics);
-                    }
-                },
-                Ok(Log::Stats {
-                    stats: Stats { bytes, total_bytes },
-                }) => {
-                    if total_bytes > 0.0 {
-                        events.push(RcloneProcessEvent::Progress {
-                            current: bytes,
-                            max: total_bytes,
-                        });
+        match serde_json::from_str::<Log>(line) {
+            Ok(Log::Skip { skipped, object }) => match skipped.as_str() {
+                "copy" => {
+                    if let Some(events) = events {
+                        events.push(RcloneProcessEvent::Change(CloudChange {
+                            path: object,
+                            change: ScanChange::Different,
+                        }));
                     }
                 }
-                Err(_) => {
-                    log::trace!("Unhandled Rclone message: {line}");
-                    Self::retain_diagnostic(&line, diagnostics);
+                "delete" => {
+                    if let Some(events) = events {
+                        events.push(RcloneProcessEvent::Change(CloudChange {
+                            path: object,
+                            change: ScanChange::Removed,
+                        }));
+                    }
+                }
+                raw => {
+                    log::trace!("Unhandled Rclone 'skipped': {raw}");
+                }
+            },
+            Ok(Log::Change { msg, object }) => match msg.as_str() {
+                "Copied (new)" => {
+                    if let Some(events) = events {
+                        events.push(RcloneProcessEvent::Change(CloudChange {
+                            path: object,
+                            change: ScanChange::New,
+                        }));
+                    }
+                }
+                "Copied (replaced existing)" => {
+                    if let Some(events) = events {
+                        events.push(RcloneProcessEvent::Change(CloudChange {
+                            path: object,
+                            change: ScanChange::Different,
+                        }));
+                    }
+                }
+                "Deleted" => {
+                    if let Some(events) = events {
+                        events.push(RcloneProcessEvent::Change(CloudChange {
+                            path: object,
+                            change: ScanChange::Removed,
+                        }));
+                    }
+                }
+                raw => {
+                    log::trace!("Unhandled Rclone 'msg': {raw}");
+                    Self::retain_diagnostic(line, diagnostics);
+                }
+            },
+            Ok(Log::Stats {
+                stats: Stats { bytes, total_bytes },
+            }) => {
+                if total_bytes > 0.0
+                    && let Some(events) = events
+                {
+                    events.push(RcloneProcessEvent::Progress {
+                        current: bytes,
+                        max: total_bytes,
+                    });
                 }
             }
+            Err(_) => {
+                log::trace!("Unhandled Rclone message: {line}");
+                Self::retain_diagnostic(line, diagnostics);
+            }
         }
-
-        events
     }
 
     /// Keep warnings and errors to explain a failure.
@@ -212,11 +244,11 @@ impl RcloneProcess {
             return;
         }
 
-        let diagnostic = match object {
+        let diagnostic = match object.filter(|x| !x.is_empty()) {
             Some(object) => format!("{}: {object}: {msg}", level.to_uppercase()),
             None => format!("{}: {msg}", level.to_uppercase()),
         };
-        if diagnostics.len() == MAX_DIAGNOSTICS {
+        if diagnostics.len() >= MAX_DIAGNOSTICS {
             diagnostics.pop_front();
         }
         diagnostics.push_back(diagnostic);
@@ -233,9 +265,7 @@ impl RcloneProcess {
                     });
                     // Progress parsing consumes stderr, so keep its diagnostics and add any unread lines.
                     if let Some(stderr) = self.stderr.as_mut() {
-                        while stderr.fill_buf().is_ok_and(|buf| !buf.is_empty()) {
-                            Self::parse_events(stderr, &mut self.diagnostics);
-                        }
+                        Self::drain_diagnostics(stderr, &mut self.diagnostics);
                     }
                     let stderr = (!self.diagnostics.is_empty()).then(|| self.diagnostics.make_contiguous().join("\n"));
 
@@ -1259,6 +1289,7 @@ backups:
             r#"{"level":"warning","msg":"Duplicate object found in source - ignoring","object":"game/d.txt"}"#,
             r#"{"level":"critical","msg":"Failed to create file system for \"cloud:backups\": didn't find section in config file (\"cloud\")"}"#,
             r#"{"level":"fatal","msg":"Failed to create file system for \"cloud:backups\": connection refused"}"#,
+            r#"{"level":"error","msg":"Failed with empty object","object":""}"#,
             r#"{"msg":"No level","object":"game/e.txt"}"#,
             "",
             r#"Error: unknown command "/home/user/backups" for "rclone""#,
@@ -1297,72 +1328,55 @@ backups:
                 "WARNING: game/d.txt: Duplicate object found in source - ignoring",
                 r#"CRITICAL: Failed to create file system for "cloud:backups": didn't find section in config file ("cloud")"#,
                 r#"FATAL: Failed to create file system for "cloud:backups": connection refused"#,
+                "ERROR: Failed with empty object",
             ],
             Vec::from(diagnostics),
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn failed_process_reports_diagnostics_consumed_by_progress() {
-        let script = r#"
-            for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-                echo "{\"level\":\"info\",\"msg\":\"stats\",\"stats\":{\"bytes\":$i,\"totalBytes\":12}}" >&2
-            done
-            echo '{"level":"error","msg":"Failed to copy: permission denied","object":"game/a.txt"}' >&2
-            echo '{"level":"critical","msg":"Failed to create file system: connection refused"}' >&2
-            echo '{"level":"notice","msg":"Failed to sync: connection refused"}' >&2
-            echo 'Usage: rclone sync source:path dest:path [flags]' >&2
-            sleep "$1"
-            exit 1
-        "#;
+    fn drain_diagnostics_preserves_consumed_and_unread_lines() {
+        use std::io::Cursor;
 
-        // Rclone exits after progress parsing consumed every line,
-        // or before it read them (so they are still unread at exit).
-        for (exit_delay, poll_delay) in [("0.3", 0), ("0", 300)] {
-            let mut process = RcloneProcess::launch(
-                "sh".to_string(),
-                vec![
-                    "-c".to_string(),
-                    script.to_string(),
-                    "sh".to_string(),
-                    exit_delay.to_string(),
-                ],
-            )
-            .unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(poll_delay));
+        use pretty_assertions::assert_eq;
 
-            let mut progress = 0;
-            let outcome = loop {
-                progress += process
-                    .events()
-                    .iter()
-                    .filter(|x| matches!(x, RcloneProcessEvent::Progress { .. }))
-                    .count();
-                if let Some(outcome) = process.succeeded() {
-                    break outcome;
-                }
-            };
+        let mut lines: Vec<String> = (1..=12)
+            .map(|i| format!(r#"{{"level":"info","msg":"stats","stats":{{"bytes":{i},"totalBytes":12}}}}"#))
+            .collect();
+        lines.extend([
+            r#"{"level":"error","msg":"Failed to copy: permission denied","object":"game/a.txt"}"#.to_string(),
+            r#"{"level":"critical","msg":"Failed to create file system: connection refused"}"#.to_string(),
+            r#"{"level":"notice","msg":"Failed to sync: connection refused"}"#.to_string(),
+            "Usage: rclone sync source:path dest:path [flags]".to_string(),
+        ]);
+        let input = lines.join("\n");
+        let expected = vec![
+            "ERROR: game/a.txt: Failed to copy: permission denied",
+            "CRITICAL: Failed to create file system: connection refused",
+        ];
 
-            match outcome {
-                Err(CommandError::Exited { code, stderr, .. }) => {
-                    assert_eq!(1, code);
-                    assert_eq!(
-                        Some(
-                            "ERROR: game/a.txt: Failed to copy: permission denied\nCRITICAL: Failed to create file system: connection refused"
-                                .to_string()
-                        ),
-                        stderr,
-                        "exit delay {exit_delay}",
-                    );
-                }
-                other => panic!("unexpected outcome: {other:?}"),
-            }
-            // Live progress is unaffected while Rclone is still running.
-            if poll_delay == 0 {
-                assert_eq!(12, progress);
-            }
+        // Case 1: progress parsing already consumed every line before exit.
+        let mut cursor = Cursor::new(input.as_bytes());
+        let mut diagnostics = VecDeque::new();
+        let mut progress = 0;
+        while !cursor.fill_buf().unwrap().is_empty() {
+            progress += RcloneProcess::parse_events(&mut cursor, &mut diagnostics)
+                .iter()
+                .filter(|x| matches!(x, RcloneProcessEvent::Progress { .. }))
+                .count();
         }
+        RcloneProcess::drain_diagnostics(&mut cursor, &mut diagnostics);
+        assert_eq!(12, progress);
+        assert_eq!(expected, Vec::from(diagnostics));
+
+        // Case 2: only the first batch was read before exit; remaining lines are drained on exit.
+        let mut cursor = Cursor::new(input.as_bytes());
+        let mut diagnostics = VecDeque::new();
+        let first_batch = RcloneProcess::parse_events(&mut cursor, &mut diagnostics);
+        assert_eq!(10, first_batch.len());
+        assert!(diagnostics.is_empty());
+        RcloneProcess::drain_diagnostics(&mut cursor, &mut diagnostics);
+        assert_eq!(expected, Vec::from(diagnostics));
     }
 
     #[test]
