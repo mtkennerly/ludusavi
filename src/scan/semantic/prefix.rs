@@ -4,7 +4,7 @@ use regex::Regex;
 
 use crate::path::StrictPath;
 
-const SYSTEM_USERS: &[&str] = &["public", "default", "default user", "all users"];
+pub(super) const SYSTEM_USERS: &[&str] = &["public", "default", "default user", "all users"];
 
 #[derive(Clone, Debug)]
 pub struct Prefix {

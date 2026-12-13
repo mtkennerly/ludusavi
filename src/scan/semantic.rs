@@ -362,6 +362,17 @@ mod tests {
                 &wine,
             )
         );
+        assert_eq!(
+            Some(StrictPath::new(format!(
+                "{}/drive_c/users/Public/Documents/game/save.dat",
+                prefix.joined("pfx").raw()
+            ))),
+            generate_restore_redirect(
+                &StrictPath::new("C:/Users/Public/Documents/game/save.dat"),
+                &BackupSemantics::default(),
+                &wine,
+            )
+        );
     }
 
     #[test]
