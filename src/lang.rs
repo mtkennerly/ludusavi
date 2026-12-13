@@ -428,15 +428,7 @@ impl Translator {
             Error::CannotPrepareBackupTarget { path } => self.cannot_prepare_backup_target(path),
             Error::UnreadableBackupMapping { path, why } => self.unreadable_backup_mapping(path, why),
             Error::UnableToSaveBackupMapping { path, why } => self.unable_to_save_backup_mapping(path, why),
-            Error::BackupLockFailed { game, source } => {
-                let mut args = FluentArgs::new();
-                args.set(GAME, game.as_str());
-                format!(
-                    "{}\n\n{}",
-                    translate_args("backup-lock-failed", &args),
-                    self.handle_error(source)
-                )
-            }
+            Error::BackupEditFailed { game, source } => self.backup_edit_failed(game, source),
             Error::MissingBackupMapping { path } => self.missing_backup_mapping(path),
             Error::RestorationSourceInvalid { path } => self.restoration_source_is_invalid(path),
             Error::RegistryIssue => self.registry_issue(),
@@ -940,6 +932,16 @@ impl Translator {
         args.set(PATH, path.render());
         let message = translate_args("unable-to-save-backup-mapping", &args);
         format!("{message} ({why})")
+    }
+
+    pub fn backup_edit_failed(&self, game: &str, source: &Error) -> String {
+        let mut args = FluentArgs::new();
+        args.set(GAME, game);
+        format!(
+            "{}\n\n{}",
+            translate_args("backup-edit-failed", &args),
+            self.handle_error(source)
+        )
     }
 
     pub fn missing_backup_mapping(&self, path: &StrictPath) -> String {
@@ -1851,7 +1853,7 @@ extra-blank-lines =
                 path: StrictPath::new("/tmp/mapping.yaml"),
                 why: "read-only".to_string(),
             },
-            Error::BackupLockFailed {
+            Error::BackupEditFailed {
                 game: "Game A".to_string(),
                 source: Box::new(Error::CliInvalidBackupId),
             },

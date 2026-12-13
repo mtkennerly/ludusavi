@@ -292,7 +292,7 @@ impl GameListEntry {
                                     } else {
                                         let options = GameAction::options(
                                             scan_kind,
-                                            operation,
+                                            operating,
                                             customized,
                                             customized_pure,
                                             self.scan_info.backup.is_some(),
@@ -892,7 +892,15 @@ impl GameList {
         Some(comment)
     }
 
-    pub fn save_backup_edit(&mut self, game: &str, locked: Option<bool>, save_comment: bool) -> Result<(), Error> {
+    pub fn save_backup_comment(&mut self, game: &str) -> Result<(), Error> {
+        self.save_backup_edit(game, None, true)
+    }
+
+    pub fn set_backup_locked(&mut self, game: &str, locked: bool, save_comment: bool) -> Result<(), Error> {
+        self.save_backup_edit(game, Some(locked), save_comment)
+    }
+
+    fn save_backup_edit(&mut self, game: &str, locked: Option<bool>, save_comment: bool) -> Result<(), Error> {
         let Some(index) = self.find_game(game) else {
             return Ok(());
         };
@@ -1588,9 +1596,9 @@ mod tests {
         // Failure cases before editor is opened or for missing game/backup/layout.
         assert!(!list.set_comment("Missing", "x".to_string()));
         assert!(!list.set_comment("Game A", "x".to_string()));
-        list.save_backup_edit("Missing", Some(true), false).unwrap();
-        list.save_backup_edit("No Backup", Some(true), false).unwrap();
-        list.save_backup_edit("No Layout", Some(true), false).unwrap();
+        list.set_backup_locked("Missing", true, false).unwrap();
+        list.set_backup_locked("No Backup", true, false).unwrap();
+        list.set_backup_locked("No Layout", true, false).unwrap();
 
         // toggle_backup_comment_editor opens pre-populated and closes on second call.
         list.toggle_backup_comment_editor("Missing");
@@ -1648,7 +1656,7 @@ mod tests {
         assert!(list.entries[0].comment_editor.is_none());
 
         // Lock and unlock the selected backup.
-        list.save_backup_edit("Game A", Some(true), true).unwrap();
+        list.set_backup_locked("Game A", true, true).unwrap();
         assert!(list.entries[0].scan_info.backup.as_ref().unwrap().locked());
         assert!(
             list.entries[0]
@@ -1660,7 +1668,7 @@ mod tests {
                 .locked()
         );
 
-        list.save_backup_edit("Game A", Some(false), false).unwrap();
+        list.set_backup_locked("Game A", false, false).unwrap();
         assert!(!list.entries[0].scan_info.backup.as_ref().unwrap().locked());
         assert!(
             !list.entries[0]

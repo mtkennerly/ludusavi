@@ -115,6 +115,9 @@
   * GUI: Shift-clicking a browse button to open a path now works when the path contains glob-escaped characters,
     and browsing for an ignored backup path now escapes special glob characters.
   * GUI: Creating a new backup for a game now invalidates its cached entry on the Restore screen.
+  * GUI: If locking a backup or editing its comment failed,
+    a new backup could negate the intended edit.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/692))
   * GUI: Updating games during a restore scan used the Backup screen's sort order instead of the Restore screen's.
   * GUI: Active games were not shown in the progress popup while validating backups.
   * GUI: The scan elapsed timer could display negative values when crossing UTC midnight.

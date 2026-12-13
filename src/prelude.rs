@@ -123,7 +123,7 @@ pub enum Error {
         path: StrictPath,
         why: String,
     },
-    BackupLockFailed {
+    BackupEditFailed {
         game: String,
         source: Box<Error>,
     },

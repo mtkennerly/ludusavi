@@ -315,11 +315,7 @@ impl App {
     }
 
     fn close_modal(&mut self) -> Task<Message> {
-        self.close_modal_if(|modal| !modal.reports_failed_backup_lock())
-    }
-
-    fn close_modal_if(&mut self, condition: impl FnOnce(&Modal) -> bool) -> Task<Message> {
-        if let Some(modal) = self.modals.pop_if(|top| condition(top)) {
+        if let Some(modal) = self.modals.pop() {
             self.reset_scroll_position(ScrollSubject::Modal);
             let need_cancel_cloud = modal.is_cloud_active();
             Task::batch([
@@ -362,7 +358,7 @@ impl App {
                 SaveKind::Config => self.config.save(),
                 SaveKind::Cache => self.cache.save(),
                 SaveKind::Backup(game) => {
-                    if let Err(error) = self.restore_screen.log.save_backup_edit(game, None, true) {
+                    if let Err(error) = self.restore_screen.log.save_backup_comment(game) {
                         failures.push((game.clone(), error));
                     }
                 }
@@ -377,7 +373,10 @@ impl App {
                 log::error!("[{game}] Failed to save backup metadata: {error:?}");
                 // The displayed comment was edited before the save.
                 self.invalidate_restore_entry(&game);
-                error
+                Error::BackupEditFailed {
+                    game,
+                    source: Box::new(error),
+                }
             })
             .collect();
         if !errors.is_empty() {
@@ -485,7 +484,7 @@ impl App {
                 jump,
                 mut games,
             } => {
-                if !self.operation.idle() || (!preview && self.modals.iter().any(Modal::reports_failed_backup_lock)) {
+                if !self.operation.idle() || (!preview && self.modals.iter().any(Modal::blocks_new_backups)) {
                     return Task::none();
                 }
 
@@ -2205,7 +2204,6 @@ impl App {
                 tray::Event::Exit => self.exit(true),
             },
             Message::CloseModal => self.close_modal(),
-            Message::AcknowledgeBackupLockFailure => self.close_modal_if(Modal::reports_failed_backup_lock),
             Message::Exit { user } => self.exit(user),
             Message::SystemThemeChanged(mode) => {
                 self.system_theme = mode;
@@ -3559,23 +3557,27 @@ impl App {
                 }
                 GameAction::Customize => self.customize_game(game),
                 GameAction::Wiki => Self::open_wiki(game),
-                GameAction::Comment => self.toggle_backup_comment_editor(game),
+                GameAction::Comment => {
+                    if !self.operation.idle() {
+                        return Task::none();
+                    }
+                    self.toggle_backup_comment_editor(game)
+                }
                 GameAction::Lock | GameAction::Unlock => {
-                    if self.operation.blocks_backup_lock() {
+                    if !self.operation.idle() {
                         return Task::none();
                     }
                     let pending_comment = self.pending_save.remove(&SaveKind::Backup(game.clone())).is_some();
-                    if let Err(error) = self.restore_screen.log.save_backup_edit(
-                        &game,
-                        Some(action == GameAction::Lock),
-                        pending_comment,
-                    ) {
+                    if let Err(error) =
+                        self.restore_screen
+                            .log
+                            .set_backup_locked(&game, action == GameAction::Lock, pending_comment)
+                    {
+                        log::error!("[{game}] Failed to save backup metadata: {error:?}");
                         self.invalidate_restore_entry(&game);
-                        return self.show_modal(Modal::Errors {
-                            errors: vec![Error::BackupLockFailed {
-                                game,
-                                source: Box::new(error),
-                            }],
+                        return self.show_error(Error::BackupEditFailed {
+                            game,
+                            source: Box::new(error),
                         });
                     }
                     Task::none()
@@ -4314,12 +4316,16 @@ mod tests {
         assert_eq!(protected_files.len(), errors.len());
         for (file, original) in protected_files {
             std::fs::set_permissions(file.as_std_path_buf().unwrap(), original).unwrap();
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| { matches!(error, Error::UnableToSaveBackupMapping { path, .. } if path == &file) })
-            );
+            assert!(errors.iter().any(|error| {
+                matches!(
+                    error,
+                    Error::BackupEditFailed { source, .. }
+                        if matches!(source.as_ref(), Error::UnableToSaveBackupMapping { path, .. } if path == &file)
+                )
+            }));
         }
+        assert!(app.modals[0].blocks_new_backups());
+        assert!(app.modals[0].blocks_automatic_backup());
         assert!(app.pending_save.is_empty());
         assert!(app.restore_screen.log.entries.iter().all(|entry| !entry.scanned));
         for entry in &app.restore_screen.log.entries {
@@ -6460,16 +6466,15 @@ mod tests {
         });
         std::fs::set_permissions(&file, permissions).unwrap(); // The next write would succeed.
 
-        let [Modal::Errors { errors }] = app.modals.as_slice() else {
+        let [Modal::Error { variant }] = app.modals.as_slice() else {
             panic!("expected the lock error")
         };
-        assert!(matches!(&errors[..], [Error::BackupLockFailed { game, source }]
+        assert!(matches!(variant, Error::BackupEditFailed { game, source }
             if game == "Game" && matches!(source.as_ref(), Error::UnableToSaveBackupMapping { .. })));
         let entry = &app.restore_screen.log.entries[0];
         assert!(entry.scan_info.backup.is_none() && entry.game_layout.is_none());
         assert!(!GameLayout::load(path).unwrap().restorable_backups_flattened()[0].locked());
 
-        let _ = app.update(Message::CloseModal); // A queued dismissal must not acknowledge this error.
         for repair in [false, true] {
             let _ = app.update(Message::Backup(BackupPhase::Start {
                 preview: false,
@@ -6535,7 +6540,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_edit_waits_for_operations_that_can_replace_the_mapping_or_restore_entry() {
+    fn a_lock_edit_waits_for_active_operations() {
         use crate::scan::layout::{FullBackup, GameLayout};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -6555,9 +6560,12 @@ mod tests {
             game: "Game".into(),
         };
         for operation in [
+            Operation::new_backup(Finality::Preview, None),
             Operation::new_backup(Finality::Final, None),
             Operation::new_restore(Finality::Preview, None),
             Operation::new_restore(Finality::Final, None),
+            Operation::new_validate_backups(),
+            Operation::new_cloud(SyncDirection::Upload, Finality::Final),
             Operation::new_cloud(SyncDirection::Download, Finality::Final),
         ] {
             app.operation = operation;
@@ -6566,20 +6574,15 @@ mod tests {
             assert!(app.modals.is_empty());
         }
 
-        for operation in [
-            Operation::new_backup(Finality::Preview, None),
-            Operation::new_validate_backups(),
-        ] {
-            app.operation = operation;
-            let _ = app.update(lock.clone());
-            let locked = || GameLayout::load(path.clone()).unwrap().restorable_backups_flattened()[0].locked();
-            assert!(locked());
-            let _ = app.update(Message::GameAction {
-                action: GameAction::Unlock,
-                game: "Game".into(),
-            });
-            assert!(!locked());
-        }
+        app.operation = Operation::Idle;
+        let _ = app.update(lock);
+        let locked = || GameLayout::load(path.clone()).unwrap().restorable_backups_flattened()[0].locked();
+        assert!(locked());
+        let _ = app.update(Message::GameAction {
+            action: GameAction::Unlock,
+            game: "Game".into(),
+        });
+        assert!(!locked());
     }
 
     #[test]
