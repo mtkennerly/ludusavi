@@ -482,6 +482,9 @@ impl Translator {
 
                 out
             }
+            CommandError::Unstopped { raw, .. } => {
+                format!("{}\n\n{}", translate_args("command-unstopped", &args), raw)
+            }
         }
     }
 
@@ -1958,6 +1961,16 @@ extra-blank-lines =
         assert_eq!(
             "Command failed with code 4: rclone sync\n\nstdout text\n\nstderr text",
             TRANSLATOR.handle_command_error(&exited_both),
+        );
+
+        let unstopped = CommandError::Unstopped {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+            raw: "Rclone did not exit after being killed".to_string(),
+        };
+        assert_eq!(
+            "Unable to stop command, so it may still be running: rclone sync\n\nRclone did not exit after being killed",
+            TRANSLATOR.handle_command_error(&unstopped),
         );
     }
 

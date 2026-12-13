@@ -80,6 +80,7 @@ cloud-synchronize-conflict = Your local and cloud backups are in conflict. Perfo
 command-unlaunched = Command did not launch: {$command}
 command-terminated = Command terminated abruptly: {$command}
 command-failed = Command failed with code {$code}: {$command}
+command-unstopped = Unable to stop command, so it may still be running: {$command}
 
 processed-games = {$total-games} {$total-games ->
     [one] game

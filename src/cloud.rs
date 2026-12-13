@@ -1,6 +1,8 @@
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader},
+    sync::mpsc,
+    time::Duration,
 };
 
 use crate::{
@@ -63,13 +65,22 @@ pub enum RcloneProcessEvent {
 /// Failed syncs can repeat errors for each file and retry, so only keep the latest lines.
 const MAX_DIAGNOSTICS: usize = 20;
 
+/// Handle a limited number of events at a time, so that the GUI stays responsive.
+const MAX_EVENTS_PER_CHECK: usize = 10;
+
+/// Rclone normally exits immediately when killed, but don't wait forever if it can't.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug)]
 pub struct RcloneProcess {
     program: String,
     args: Vec<String>,
     child: std::process::Child,
-    stderr: Option<BufReader<std::process::ChildStderr>>,
-    diagnostics: VecDeque<String>,
+    /// Rclone's output is read on another thread, so waiting for it never delays cancellation.
+    events: mpsc::Receiver<RcloneProcessEvent>,
+    /// Returns the retained warnings and errors once Rclone closes its output.
+    reader: Option<std::thread::JoinHandle<VecDeque<String>>>,
+    output_closed: bool,
 }
 
 impl RcloneProcess {
@@ -98,21 +109,48 @@ impl RcloneProcess {
             e
         })?;
 
-        let stderr = child.stderr.take().map(BufReader::new);
-        Ok(Self {
+        let (sender, events) = mpsc::channel();
+        let stderr = child.stderr.take();
+        let mut process = Self {
             program,
             args,
             child,
-            stderr,
-            diagnostics: VecDeque::new(),
-        })
+            events,
+            reader: None,
+            output_closed: false,
+        };
+        // If the thread can't start, dropping the process stops Rclone.
+        process.reader =
+            stderr.map(|stderr| std::thread::spawn(move || Self::read_events(BufReader::new(stderr), &sender)));
+        Ok(process)
     }
 
-    pub fn events(&mut self) -> Vec<RcloneProcessEvent> {
-        let events = match self.stderr.as_mut() {
-            Some(stderr) => Self::parse_events(stderr, &mut self.diagnostics),
-            None => vec![],
-        };
+    /// Get new events, waiting up to `timeout` for the first one.
+    pub fn events(&mut self, timeout: Duration) -> Vec<RcloneProcessEvent> {
+        if self.output_closed {
+            // Rclone is about to exit, so avoid checking again immediately.
+            std::thread::sleep(timeout);
+            return vec![];
+        }
+
+        let mut events = vec![];
+        let mut next = self.events.recv_timeout(timeout);
+        loop {
+            match next {
+                Ok(event) => {
+                    events.push(event);
+                    if events.len() >= MAX_EVENTS_PER_CHECK {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.output_closed = true;
+                    break;
+                }
+            }
+            next = self.events.recv_timeout(Duration::ZERO);
+        }
 
         if !events.is_empty() {
             log::trace!("New Rclone events: {events:?}");
@@ -120,23 +158,28 @@ impl RcloneProcess {
         events
     }
 
-    fn parse_events<R: BufRead>(reader: &mut R, diagnostics: &mut VecDeque<String>) -> Vec<RcloneProcessEvent> {
+    /// Parse Rclone's output until it closes, sending events as they arrive.
+    fn read_events<R: BufRead>(reader: R, sender: &mpsc::Sender<RcloneProcessEvent>) -> VecDeque<String> {
         let mut events = vec![];
+        let mut diagnostics = VecDeque::new();
 
-        for line in reader.lines().take(10).filter_map(|x| x.ok()) {
-            Self::parse_line(&line, Some(&mut events), diagnostics);
+        for line in reader.lines() {
+            match line {
+                Ok(line) => Self::parse_line(&line, &mut events, &mut diagnostics),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                Err(_) => break,
+            }
+            for event in events.drain(..) {
+                // This only fails once the process has been dropped.
+                // Keep reading anyway so that Rclone can still write its output.
+                let _ = sender.send(event);
+            }
         }
 
-        events
+        diagnostics
     }
 
-    fn drain_diagnostics<R: BufRead>(reader: &mut R, diagnostics: &mut VecDeque<String>) {
-        for line in reader.lines().map_while(Result::ok) {
-            Self::parse_line(&line, None, diagnostics);
-        }
-    }
-
-    fn parse_line(line: &str, events: Option<&mut Vec<RcloneProcessEvent>>, diagnostics: &mut VecDeque<String>) {
+    fn parse_line(line: &str, events: &mut Vec<RcloneProcessEvent>, diagnostics: &mut VecDeque<String>) {
         #[derive(Debug, serde::Deserialize)]
         #[serde(rename_all = "camelCase", untagged)]
         enum Log {
@@ -154,51 +197,31 @@ impl RcloneProcess {
 
         match serde_json::from_str::<Log>(line) {
             Ok(Log::Skip { skipped, object }) => match skipped.as_str() {
-                "copy" => {
-                    if let Some(events) = events {
-                        events.push(RcloneProcessEvent::Change(CloudChange {
-                            path: object,
-                            change: ScanChange::Different,
-                        }));
-                    }
-                }
-                "delete" => {
-                    if let Some(events) = events {
-                        events.push(RcloneProcessEvent::Change(CloudChange {
-                            path: object,
-                            change: ScanChange::Removed,
-                        }));
-                    }
-                }
+                "copy" => events.push(RcloneProcessEvent::Change(CloudChange {
+                    path: object,
+                    change: ScanChange::Different,
+                })),
+                "delete" => events.push(RcloneProcessEvent::Change(CloudChange {
+                    path: object,
+                    change: ScanChange::Removed,
+                })),
                 raw => {
                     log::trace!("Unhandled Rclone 'skipped': {raw}");
                 }
             },
             Ok(Log::Change { msg, object }) => match msg.as_str() {
-                "Copied (new)" => {
-                    if let Some(events) = events {
-                        events.push(RcloneProcessEvent::Change(CloudChange {
-                            path: object,
-                            change: ScanChange::New,
-                        }));
-                    }
-                }
-                "Copied (replaced existing)" => {
-                    if let Some(events) = events {
-                        events.push(RcloneProcessEvent::Change(CloudChange {
-                            path: object,
-                            change: ScanChange::Different,
-                        }));
-                    }
-                }
-                "Deleted" => {
-                    if let Some(events) = events {
-                        events.push(RcloneProcessEvent::Change(CloudChange {
-                            path: object,
-                            change: ScanChange::Removed,
-                        }));
-                    }
-                }
+                "Copied (new)" => events.push(RcloneProcessEvent::Change(CloudChange {
+                    path: object,
+                    change: ScanChange::New,
+                })),
+                "Copied (replaced existing)" => events.push(RcloneProcessEvent::Change(CloudChange {
+                    path: object,
+                    change: ScanChange::Different,
+                })),
+                "Deleted" => events.push(RcloneProcessEvent::Change(CloudChange {
+                    path: object,
+                    change: ScanChange::Removed,
+                })),
                 raw => {
                     log::trace!("Unhandled Rclone 'msg': {raw}");
                     Self::retain_diagnostic(line, diagnostics);
@@ -207,9 +230,7 @@ impl RcloneProcess {
             Ok(Log::Stats {
                 stats: Stats { bytes, total_bytes },
             }) => {
-                if total_bytes > 0.0
-                    && let Some(events) = events
-                {
+                if total_bytes > 0.0 {
                     events.push(RcloneProcessEvent::Progress {
                         current: bytes,
                         max: total_bytes,
@@ -255,6 +276,11 @@ impl RcloneProcess {
     }
 
     pub fn succeeded(&mut self) -> Option<Result<(), CommandError>> {
+        // Rclone can exit before all of its output has been received.
+        if !self.output_closed {
+            return None;
+        }
+
         let res = match self.child.try_wait() {
             Ok(Some(status)) => match status.code() {
                 Some(0) => Some(Ok(())),
@@ -263,11 +289,8 @@ impl RcloneProcess {
                         let lines = BufReader::new(x).lines().map_while(Result::ok).collect::<Vec<_>>();
                         (!lines.is_empty()).then_some(lines.join("\n"))
                     });
-                    // Progress parsing consumes stderr, so keep its diagnostics and add any unread lines.
-                    if let Some(stderr) = self.stderr.as_mut() {
-                        Self::drain_diagnostics(stderr, &mut self.diagnostics);
-                    }
-                    let stderr = (!self.diagnostics.is_empty()).then(|| self.diagnostics.make_contiguous().join("\n"));
+                    let mut diagnostics = self.reader.take().and_then(|x| x.join().ok()).unwrap_or_default();
+                    let stderr = (!diagnostics.is_empty()).then(|| diagnostics.make_contiguous().join("\n"));
 
                     Some(Err(CommandError::Exited {
                         program: self.program.clone(),
@@ -299,12 +322,50 @@ impl RcloneProcess {
         res
     }
 
+    /// Stop Rclone if it is still running, and wait for it to exit so that it is cleaned up.
     pub fn kill(&mut self) -> Result<(), std::io::Error> {
-        let res = self.child.kill();
+        let res = match self.child.try_wait() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => self
+                .child
+                .kill()
+                .and_then(|_| Self::wait_for_exit(&mut self.child, KILL_TIMEOUT)),
+            Err(e) => Err(e),
+        };
         if let Err(e) = &res {
             log::error!("Unable to kill child process for Rclone: {e:?}");
         }
         res
+    }
+
+    /// Like `kill`, but with an error that can be shown to the user.
+    pub fn stop(&mut self) -> Result<(), CommandError> {
+        self.kill().map_err(|e| CommandError::Unstopped {
+            program: self.program.clone(),
+            args: self.args.clone(),
+            raw: e.to_string(),
+        })
+    }
+
+    fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> Result<(), std::io::Error> {
+        let deadline = std::time::Instant::now() + timeout;
+        while child.try_wait()?.is_none() {
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Rclone did not exit after being killed",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RcloneProcess {
+    fn drop(&mut self) {
+        // Don't leave Rclone running when a sync is cancelled or abandoned.
+        let _ = self.kill();
     }
 }
 
@@ -1195,13 +1256,18 @@ backups:
         ));
     }
 
-    #[test]
-    fn parse_events_handles_skip_change_stats_malformed_and_batch_limit() {
-        use std::io::Cursor;
+    /// Read output as if it came from Rclone.
+    fn read_output(output: &[u8]) -> (Vec<RcloneProcessEvent>, VecDeque<String>) {
+        let (sender, receiver) = mpsc::channel();
+        let diagnostics = RcloneProcess::read_events(output, &sender);
+        drop(sender);
+        (receiver.into_iter().collect(), diagnostics)
+    }
 
+    #[test]
+    fn read_events_handles_skip_change_stats_and_malformed() {
         use pretty_assertions::assert_eq;
 
-        // 12 lines total: first call reads at most 10 lines, second reads the remaining 2.
         let lines = [
             r#"{"skipped":"copy","object":"game1/a.txt"}"#,
             r#"{"skipped":"delete","object":"game1/b.txt"}"#,
@@ -1218,9 +1284,7 @@ backups:
         ]
         .join("\n");
 
-        let mut cursor = Cursor::new(lines.as_bytes());
-
-        let first_batch = RcloneProcess::parse_events(&mut cursor, &mut VecDeque::new());
+        let (events, _) = read_output(lines.as_bytes());
         assert_eq!(
             vec![
                 RcloneProcessEvent::Change(CloudChange {
@@ -1247,13 +1311,6 @@ backups:
                     current: 50.0,
                     max: 200.0,
                 },
-            ],
-            first_batch,
-        );
-
-        let second_batch = RcloneProcess::parse_events(&mut cursor, &mut VecDeque::new());
-        assert_eq!(
-            vec![
                 RcloneProcessEvent::Change(CloudChange {
                     path: "batch2/file1.txt".to_string(),
                     change: ScanChange::New,
@@ -1263,16 +1320,12 @@ backups:
                     max: 10.0,
                 },
             ],
-            second_batch,
+            events,
         );
-
-        assert!(RcloneProcess::parse_events(&mut cursor, &mut VecDeque::new()).is_empty());
     }
 
     #[test]
-    fn parse_events_retains_warning_and_error_diagnostics() {
-        use std::io::Cursor;
-
+    fn read_events_retains_warning_and_error_diagnostics() {
         use pretty_assertions::assert_eq;
 
         // Abbreviated from Rclone 1.76.1 output, plus the `warning` and `fatal` levels of older versions.
@@ -1297,12 +1350,7 @@ backups:
         ]
         .join("\n");
 
-        let mut cursor = Cursor::new(lines.as_bytes());
-        let mut diagnostics = VecDeque::new();
-        let mut events = vec![];
-        while !cursor.fill_buf().unwrap().is_empty() {
-            events.extend(RcloneProcess::parse_events(&mut cursor, &mut diagnostics));
-        }
+        let (events, diagnostics) = read_output(lines.as_bytes());
 
         // Progress is reported as events, even at warning or error level.
         assert_eq!(
@@ -1335,63 +1383,47 @@ backups:
     }
 
     #[test]
-    fn drain_diagnostics_preserves_consumed_and_unread_lines() {
-        use std::io::Cursor;
-
+    fn read_events_keeps_diagnostics_after_progress() {
         use pretty_assertions::assert_eq;
 
-        let mut lines: Vec<String> = (1..=12)
+        let progress = (1..=12)
             .map(|i| format!(r#"{{"level":"info","msg":"stats","stats":{{"bytes":{i},"totalBytes":12}}}}"#))
-            .collect();
-        lines.extend([
-            r#"{"level":"error","msg":"Failed to copy: permission denied","object":"game/a.txt"}"#.to_string(),
-            r#"{"level":"critical","msg":"Failed to create file system: connection refused"}"#.to_string(),
-            r#"{"level":"notice","msg":"Failed to sync: connection refused"}"#.to_string(),
-            "Usage: rclone sync source:path dest:path [flags]".to_string(),
-        ]);
-        let input = lines.join("\n");
-        let expected = vec![
-            "ERROR: game/a.txt: Failed to copy: permission denied",
-            "CRITICAL: Failed to create file system: connection refused",
-        ];
+            .collect::<Vec<_>>()
+            .join("\n");
+        let errors = [
+            r#"{"level":"error","msg":"Failed to copy: permission denied","object":"game/a.txt"}"#,
+            r#"{"level":"critical","msg":"Failed to create file system: connection refused"}"#,
+            r#"{"level":"notice","msg":"Failed to sync: connection refused"}"#,
+            "Usage: rclone sync source:path dest:path [flags]",
+        ]
+        .join("\n");
+        // Invalid UTF-8 is skipped without ending the output.
+        let output = [progress.as_bytes(), b"\n\xff\n", errors.as_bytes()].concat();
 
-        // Case 1: progress parsing already consumed every line before exit.
-        let mut cursor = Cursor::new(input.as_bytes());
-        let mut diagnostics = VecDeque::new();
-        let mut progress = 0;
-        while !cursor.fill_buf().unwrap().is_empty() {
-            progress += RcloneProcess::parse_events(&mut cursor, &mut diagnostics)
+        let (events, diagnostics) = read_output(&output);
+        assert_eq!(
+            12,
+            events
                 .iter()
                 .filter(|x| matches!(x, RcloneProcessEvent::Progress { .. }))
-                .count();
-        }
-        RcloneProcess::drain_diagnostics(&mut cursor, &mut diagnostics);
-        assert_eq!(12, progress);
-        assert_eq!(expected, Vec::from(diagnostics));
-
-        // Case 2: only the first batch was read before exit; remaining lines are drained on exit.
-        let mut cursor = Cursor::new(input.as_bytes());
-        let mut diagnostics = VecDeque::new();
-        let first_batch = RcloneProcess::parse_events(&mut cursor, &mut diagnostics);
-        assert_eq!(10, first_batch.len());
-        assert!(diagnostics.is_empty());
-        RcloneProcess::drain_diagnostics(&mut cursor, &mut diagnostics);
-        assert_eq!(expected, Vec::from(diagnostics));
+                .count()
+        );
+        assert_eq!(
+            vec![
+                "ERROR: game/a.txt: Failed to copy: permission denied",
+                "CRITICAL: Failed to create file system: connection refused",
+            ],
+            Vec::from(diagnostics)
+        );
     }
 
     #[test]
-    fn parse_events_keeps_latest_failure_diagnostics() {
-        use std::io::Cursor;
-
+    fn read_events_keeps_latest_failure_diagnostics() {
         let lines = (0..MAX_DIAGNOSTICS + 5)
             .map(|i| format!(r#"{{"level":"error","msg":"error {i}"}}"#))
             .collect::<Vec<_>>()
             .join("\n");
-        let mut cursor = Cursor::new(lines.as_bytes());
-        let mut diagnostics = VecDeque::new();
-        while !cursor.fill_buf().unwrap().is_empty() {
-            RcloneProcess::parse_events(&mut cursor, &mut diagnostics);
-        }
+        let (_, diagnostics) = read_output(lines.as_bytes());
 
         assert_eq!(MAX_DIAGNOSTICS, diagnostics.len());
         assert_eq!(Some(&"ERROR: error 5".to_string()), diagnostics.front());
@@ -1399,6 +1431,139 @@ backups:
             Some(&format!("ERROR: error {}", MAX_DIAGNOSTICS + 4)),
             diagnostics.back()
         );
+    }
+
+    /// Run this test binary as a stand-in for Rclone, using `fake_rclone`.
+    fn launch_fake_rclone(mode: &str) -> RcloneProcess {
+        RcloneProcess::launch(
+            std::env::current_exe().unwrap().to_string_lossy().to_string(),
+            vec![
+                "--exact".to_string(),
+                "cloud::tests::fake_rclone".to_string(),
+                format!("fake-rclone={mode}"),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Wait for the process to finish, like the CLI does.
+    fn wait_for_fake_rclone(process: &mut RcloneProcess) -> (Vec<RcloneProcessEvent>, Result<(), CommandError>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut events = vec![];
+        loop {
+            assert!(std::time::Instant::now() < deadline, "Rclone stand-in did not finish");
+            let batch = process.events(Duration::from_millis(100));
+            assert!(batch.len() <= MAX_EVENTS_PER_CHECK);
+            events.extend(batch);
+            if let Some(outcome) = process.succeeded() {
+                return (events, outcome);
+            }
+        }
+    }
+
+    /// Stand-in for Rclone in tests that need a real child process.
+    /// This does nothing unless `launch_fake_rclone` runs it.
+    #[test]
+    fn fake_rclone() {
+        use std::io::Write;
+
+        let Some(mode) = std::env::args().find_map(|x| x.strip_prefix("fake-rclone=").map(str::to_string)) else {
+            return;
+        };
+
+        // The test harness only captures the print macros, so this goes straight to stderr.
+        let mut stderr = std::io::stderr();
+        match mode.as_str() {
+            "silent" => {}
+            "partial" => {
+                let _ = write!(stderr, r#"{{"msg":"Copied (new)","#);
+            }
+            "success" => {
+                // Write everything at once and exit before it can all be read.
+                let output: String = (0..1000)
+                    .map(|i| format!("{{\"msg\":\"Copied (new)\",\"object\":\"{i}.txt\"}}\n"))
+                    .collect();
+                let _ = stderr.write_all(output.as_bytes());
+                std::process::exit(0);
+            }
+            "failure" => {
+                let _ = writeln!(
+                    stderr,
+                    r#"{{"level":"error","msg":"Failed to copy: permission denied","object":"a.txt"}}"#
+                );
+                std::process::exit(1);
+            }
+            _ => panic!("Unknown mode: {mode}"),
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn rclone_process_can_be_killed_while_waiting_for_output() {
+        // Rclone may not finish a line for a long time, such as when it logs to a file instead.
+        for mode in ["silent", "partial"] {
+            let start = std::time::Instant::now();
+            let mut process = launch_fake_rclone(mode);
+
+            assert_eq!(
+                Vec::<RcloneProcessEvent>::new(),
+                process.events(Duration::from_millis(100))
+            );
+            assert!(process.succeeded().is_none());
+            process.kill().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(30), "{mode}");
+
+            // Killing waits for the process, so it has already exited and been cleaned up.
+            let status = process.child.try_wait().unwrap();
+            assert!(status.is_some_and(|x| !x.success()), "{mode}");
+        }
+    }
+
+    #[test]
+    fn rclone_process_does_not_wait_forever_for_exit() {
+        // Stand in for a process that doesn't exit after being killed.
+        let mut process = launch_fake_rclone("silent");
+        let start = std::time::Instant::now();
+        let error = RcloneProcess::wait_for_exit(&mut process.child, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(std::io::ErrorKind::TimedOut, error.kind());
+        assert!(start.elapsed() < Duration::from_secs(10));
+
+        process.kill().unwrap();
+    }
+
+    #[test]
+    fn rclone_process_reports_all_output_before_finishing() {
+        use pretty_assertions::assert_eq;
+
+        // Rclone may exit before its output has been read.
+        let mut process = launch_fake_rclone("success");
+        process.child.wait().unwrap();
+        assert!(process.succeeded().is_none());
+        let (events, outcome) = wait_for_fake_rclone(&mut process);
+        assert!(outcome.is_ok());
+        assert_eq!(
+            (0..1000)
+                .map(|i| RcloneProcessEvent::Change(CloudChange {
+                    path: format!("{i}.txt"),
+                    change: ScanChange::New,
+                }))
+                .collect::<Vec<_>>(),
+            events,
+        );
+
+        let mut process = launch_fake_rclone("failure");
+        process.child.wait().unwrap();
+        assert!(process.succeeded().is_none());
+        match wait_for_fake_rclone(&mut process) {
+            (_, Err(CommandError::Exited { code, stderr, .. })) => {
+                assert_eq!(1, code);
+                assert_eq!(
+                    Some("ERROR: a.txt: Failed to copy: permission denied".to_string()),
+                    stderr
+                );
+            }
+            other => panic!("Unexpected outcome: {other:?}"),
+        }
     }
 
     #[test]
@@ -1684,7 +1849,8 @@ pub mod rclone_monitor {
         Data(Vec<RcloneProcessEvent>),
         Succeeded,
         Failed(CommandError),
-        Cancelled,
+        /// Includes an error if Rclone could not be stopped.
+        Cancelled(Option<CommandError>),
     }
 
     #[derive(Debug)]
@@ -1725,6 +1891,8 @@ pub mod rclone_monitor {
                         mut interval,
                     } => loop {
                         let input = tokio::select!(
+                            // Handle cancellation before checking for more output.
+                            biased;
                             input = receiver.select_next_some() => {
                                 input
                             }
@@ -1735,14 +1903,14 @@ pub mod rclone_monitor {
 
                         match input {
                             Input::Process(new_process) => {
-                                if let Some(proc) = process.as_mut() {
-                                    let _ = proc.child.kill();
+                                if let Some(old) = process.replace(new_process) {
+                                    // Dropping the process stops Rclone and waits for it to exit.
+                                    let _ = tokio::task::spawn_blocking(move || drop(old)).await;
                                 }
-                                process = Some(new_process);
                             }
                             Input::Tick => {
                                 if let Some(proc) = process.as_mut() {
-                                    let events = proc.events();
+                                    let events = proc.events(std::time::Duration::ZERO);
                                     if !events.is_empty() {
                                         return Some((
                                             Event::Data(events),
@@ -1780,11 +1948,16 @@ pub mod rclone_monitor {
                                 }
                             }
                             Input::Cancel => {
-                                if let Some(proc) = process.as_mut() {
-                                    let _ = proc.kill();
-                                }
+                                let error = match process.take() {
+                                    // Stopping Rclone waits for it to exit, which can block.
+                                    Some(mut proc) => tokio::task::spawn_blocking(move || proc.stop().err())
+                                        .await
+                                        .ok()
+                                        .flatten(),
+                                    None => None,
+                                };
                                 return Some((
-                                    Event::Cancelled,
+                                    Event::Cancelled(error),
                                     State::Ready {
                                         receiver,
                                         process: None,

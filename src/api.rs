@@ -94,7 +94,7 @@ impl Ludusavi {
 
         let mut changes = vec![];
         loop {
-            let events = process.events();
+            let events = process.events(std::time::Duration::from_millis(100));
             for event in events {
                 match event {
                     crate::cloud::RcloneProcessEvent::Progress { .. } => {}
