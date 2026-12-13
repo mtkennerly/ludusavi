@@ -11,6 +11,10 @@
     including non-Steam shortcuts, instead of only prefixes from custom game entries.
     ([Contributed by matheusfaustino](https://github.com/mtkennerly/ludusavi/pull/654))
 
+    Windows public and system paths (such as `C:/Users/Public`, `C:/ProgramData`, and `C:/Windows`)
+    are also mapped to their matching Wine locations instead of the personal Wine user's profile.
+    ([Contributed by Manoj7ar](https://github.com/mtkennerly/ludusavi/pull/688))
+
     For more information, see [the help documentation](/docs/help/transfer-between-operating-systems.md).
     As it is an experimental feature, it has some caveats outlined there.
   * Ludusavi can now detect saves and Wine prefixes for the Faugus game launcher.

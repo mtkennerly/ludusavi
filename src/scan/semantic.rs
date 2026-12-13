@@ -294,12 +294,14 @@ fn materialize_to_wine(semantic: &Path, prefix: &Prefix) -> Option<StrictPath> {
         }
     };
 
-    let path = format!(
-        "{}/{}/{}",
-        prefix.path.raw().trim_end_matches('/'),
-        base_path,
-        semantic.tail
-    );
+    let tail = match (&semantic.base, semantic.tail.split_once('/')) {
+        (Base::WinDrive('c'), Some((first, rest))) if first.eq_ignore_ascii_case("users") => {
+            format!("users/{rest}")
+        }
+        _ => semantic.tail.clone(),
+    };
+
+    let path = format!("{}/{}/{}", prefix.path.raw().trim_end_matches('/'), base_path, tail);
     Some(StrictPath::new(path))
 }
 
@@ -369,6 +371,17 @@ mod tests {
             ))),
             generate_restore_redirect(
                 &StrictPath::new("C:/Users/Public/Documents/game/save.dat"),
+                &BackupSemantics::default(),
+                &wine,
+            )
+        );
+        assert_eq!(
+            Some(StrictPath::new(format!(
+                "{}/drive_c/users/Default/AppData/Roaming/game/save.dat",
+                prefix.joined("pfx").raw()
+            ))),
+            generate_restore_redirect(
+                &StrictPath::new("C:/Users/Default/AppData/Roaming/game/save.dat"),
                 &BackupSemantics::default(),
                 &wine,
             )
