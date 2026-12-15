@@ -30,8 +30,9 @@ impl BackupError {
 pub struct BackupInfo {
     pub failed_files: HashMap<StrictPath, BackupError>,
     pub failed_registry: HashMap<RegistryItem, BackupError>,
-    /// The backup could not be confirmed and should not be synced. Some
+    /// A discarded backup could not be confirmed and should not be synced. Some
     /// in-place files may have changed before a mapping failure.
+    /// A discarded restore was aborted before writing anything.
     pub discarded: bool,
 }
 

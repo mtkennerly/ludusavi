@@ -75,6 +75,11 @@ impl ScanInfo {
             }
     }
 
+    pub fn can_report_game_with_result(&self, result: Option<&BackupInfo>) -> bool {
+        // An invalid registry-only backup can fail before any keys are discovered.
+        self.can_report_game() || (self.backup.is_some() && result.is_some_and(|info| info.discarded))
+    }
+
     pub fn found_anything(&self) -> bool {
         !self.found_files.is_empty() || !self.found_registry_keys.is_empty()
     }

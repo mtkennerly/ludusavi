@@ -322,13 +322,13 @@ impl Reporter {
         duplicate_detector: &DuplicateDetector,
         dump_registry: bool,
     ) -> bool {
-        if !scan_info.can_report_game() {
+        let scan_kind = scan_info.scan_kind();
+        let aborted = scan_kind.is_restore() && backup_info.is_some_and(|info| info.discarded);
+        if !scan_info.can_report_game_with_result(backup_info) {
             return true;
         }
 
-        let mut successful = true;
-        let scan_kind = scan_info.scan_kind();
-
+        let mut successful = !aborted;
         match self {
             Self::Standard { parts, status, .. } => {
                 parts.push(TRANSLATOR.cli_game_header(
@@ -338,6 +338,11 @@ impl Reporter {
                     !duplicate_detector.is_game_duplicated(&scan_info.game_name).resolved(),
                     scan_info.overall_change(),
                 ));
+                if aborted
+                    && backup_info.is_some_and(|info| info.failed_files.is_empty() && info.failed_registry.is_empty())
+                {
+                    parts.push(TRANSLATOR.label_failed());
+                }
                 for (scan_key, entry) in itertools::sorted(&scan_info.found_files) {
                     let entry_successful = backup_info
                         .as_ref()

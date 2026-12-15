@@ -280,7 +280,7 @@ impl Ludusavi {
 
         if should_sync_cloud_after {
             let changed_games: Vec<_> = info
-                .iter()
+                .par_iter()
                 .filter(|(_, scan_info, backup_info, decision)| {
                     crate::cloud::should_upload_after_backup(
                         &self.layout,
@@ -433,7 +433,7 @@ impl Ludusavi {
                 Some(layout.restore(&scan_info, &self.config.restore.toggled_registry))
             };
             log::trace!("step {i} completed");
-            if !scan_info.can_report_game() {
+            if !scan_info.can_report_game_with_result(restore_info.as_ref()) {
                 None
             } else {
                 let display_title = self.config.display_name(name);
