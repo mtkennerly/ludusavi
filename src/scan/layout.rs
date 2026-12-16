@@ -2582,7 +2582,7 @@ impl GameLayout {
     }
 
     /// Load the registry data that a restore would apply.
-    /// Fails if the mapping says that there should be some, but it can't be read.
+    /// Fails if the mapping says that there should be some, but none can be read.
     fn check_restore_registry(&self, scan: &ScanInfo) -> Result<Option<registry::Hives>, AnyError> {
         let (hives, hash) = match &scan.backup {
             None => return Ok(None),
@@ -2590,22 +2590,28 @@ impl GameLayout {
                 self.registry_content_in(&full.name, &full.format()),
                 full.registry.hash.as_ref(),
             ),
-            Some(Backup::Differential(diff)) => {
-                let hives = self.registry_content_in(&diff.name, &diff.format());
-                match &diff.registry {
-                    // Don't fall back to older data from the full backup.
-                    Some(registry) => (hives, registry.hash.as_ref()),
-                    None => {
-                        let full = self.mapping.backups.iter().find(|x| x.children.contains(diff));
-                        (
-                            hives.or_else(|| full.and_then(|x| self.registry_content_in(&x.name, &x.format()))),
-                            full.and_then(|x| x.registry.hash.as_ref()),
-                        )
-                    }
+            Some(Backup::Differential(diff)) => match &diff.registry {
+                // Don't fall back to older data from the full backup.
+                Some(registry) => (
+                    self.registry_content_in(&diff.name, &diff.format()),
+                    registry.hash.as_ref(),
+                ),
+                None => {
+                    // Old backups could share a name. Use the same data as a lookup by name,
+                    // but only require it if there's no doubt which backup this is.
+                    let id = BackupId::Named(diff.name.clone());
+                    let names = self
+                        .mapping
+                        .backups
+                        .iter()
+                        .flat_map(|full| std::iter::once(&full.name).chain(full.children.iter().map(|x| &x.name)));
+                    let unique = names.filter(|x| **x == diff.name).count() == 1;
+                    let full = self.find_by_id(&id).filter(|_| unique).map(|(full, _)| full);
+                    (self.registry_content(&id), full.and_then(|x| x.registry.hash.as_ref()))
                 }
-            }
+            },
         };
-        if hash.is_some() && hives.as_ref().is_none_or(|x| x.is_empty()) {
+        if hash.is_some() && hives.is_none() {
             return Err("Unable to read registry backup".into());
         }
         Ok(hives)
@@ -6043,6 +6049,7 @@ children: []
         fn check_restore_registry_requires_declared_data_and_keeps_old_fallbacks() {
             let old = sample_hives("Software\\Ludusavi", "old");
             let new = sample_hives("Software\\Ludusavi", "new");
+            let empty = registry::Hives::default();
             let reg = registry::Format::Reg.filename();
             let declared = Some(IndividualMappingRegistry { hash: Some(s("hash")) });
             let omitted = Some(IndividualMappingRegistry { hash: None });
@@ -6050,6 +6057,15 @@ children: []
             for (context, in_mapping, in_full, in_diff, expected) in [
                 ("inherited", None, Some(&old), None, Ok(Some(&old))),
                 ("inherited, but missing", None, None, None, Err(())),
+                // Some old versions could leave an empty file if the registry data disappeared during a backup.
+                // It isn't used, but it doesn't mean that the recorded data is missing either.
+                (
+                    "inherited, with an unused file",
+                    None,
+                    Some(&old),
+                    Some(&empty),
+                    Ok(Some(&empty)),
+                ),
                 ("declared", declared.clone(), Some(&old), Some(&new), Ok(Some(&new))),
                 ("declared, but missing", declared.clone(), Some(&old), None, Err(())),
                 ("omitted", omitted.clone(), Some(&old), None, Ok(None)),
@@ -6095,7 +6111,8 @@ children: []
             for (first, latest, stored, expected) in [
                 (&omitted, &declared, Some(&new), Some(&new)),
                 (&declared, &omitted, None, None),
-                (&omitted, &None, None, Some(&old)),
+                // The same as a lookup by name, which finds the first one.
+                (&omitted, &None, None, None),
             ] {
                 let tmp = tempfile::tempdir().unwrap();
                 let path = StrictPath::from(tmp.path());
@@ -6124,33 +6141,182 @@ children: []
                 assert_eq!(expected, layout.check_restore_registry(&scan).unwrap().as_ref());
             }
 
-            // Identical differentials inherit from the same full backup as a lookup by name.
-            let tmp = tempfile::tempdir().unwrap();
-            let path = StrictPath::from(tmp.path());
-            let mut mapping = IndividualMapping::new(s("game"));
-            for (name, hives) in [("full-1", &old), ("full-2", &new)] {
-                hives.save(&path.joined(name).joined(reg)).unwrap();
-                mapping.backups.push_back(FullBackup {
-                    name: s(name),
-                    registry: IndividualMappingRegistry { hash: Some(s("hash")) },
-                    children: VecDeque::from([DifferentialBackup {
-                        name: s("diff"),
-                        ..Default::default()
-                    }]),
-                    ..Default::default()
-                });
-            }
-            let layout = GameLayout::new(path, mapping);
-            let id = BackupId::Named(s("diff"));
-            let scan = ScanInfo {
-                backup: layout.find_by_id_flattened(&id),
+            // If there are identical differentials under different full backups,
+            // then don't use or require any data that a lookup by name wouldn't find.
+            let inherited = DifferentialBackup {
+                name: s("diff"),
                 ..Default::default()
             };
-            assert_eq!(Some(old), layout.check_restore_registry(&scan).unwrap());
+            let omitting = DifferentialBackup {
+                registry: omitted,
+                ..inherited.clone()
+            };
+            for (stored_in, first_children) in [
+                ("full-2", vec![inherited.clone()]),
+                ("full-1", vec![omitting, inherited.clone()]),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = StrictPath::from(tmp.path());
+                old.save(&path.joined(stored_in).joined(reg)).unwrap();
+                let mut mapping = IndividualMapping::new(s("game"));
+                for (name, children) in [("full-1", first_children), ("full-2", vec![inherited.clone()])] {
+                    mapping.backups.push_back(FullBackup {
+                        name: s(name),
+                        registry: IndividualMappingRegistry { hash: Some(s("hash")) },
+                        children: children.into(),
+                        ..Default::default()
+                    });
+                }
+                let layout = GameLayout::new(path, mapping);
+                let scan = ScanInfo {
+                    backup: layout.find_by_id_flattened(&BackupId::Latest),
+                    ..Default::default()
+                };
+                assert_eq!(None, layout.check_restore_registry(&scan).unwrap(), "{stored_in}");
+            }
+        }
+
+        /// An old version could leave an empty `registry.reg`,
+        /// and then an even older one could save `registry.yaml` in the same folder.
+        #[test]
+        fn restoring_a_legacy_backup_with_an_unused_registry_file_is_not_blocked() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = StrictPath::from(tmp.path());
+            let empty = registry::Hives::default();
+            let hives = sample_hives("Software\\Ludusavi", "old");
+            empty.save(&path.joined(registry::Format::Reg.filename())).unwrap();
+            hives.save(&path.joined(registry::Format::Yaml.filename())).unwrap();
+            let mut mapping = IndividualMapping::new(s("game"));
+            mapping.backups.push_back(FullBackup {
+                name: s(SOLO),
+                registry: IndividualMappingRegistry {
+                    hash: hives.sha1(registry::Format::Yaml),
+                },
+                children: VecDeque::from([DifferentialBackup {
+                    name: s("diff"),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            let layout = GameLayout::new(path, mapping);
+            for id in [BackupId::Named(s(SOLO)), BackupId::Latest] {
+                let scan = ScanInfo {
+                    backup: layout.find_by_id_flattened(&id),
+                    ..Default::default()
+                };
+                let loaded = layout.registry_content(&id);
+                assert_eq!(Some(&empty), loaded.as_ref());
+                assert_eq!(loaded, layout.check_restore_registry(&scan).unwrap());
+            }
+        }
+
+        /// Before version 0.23.0, full and differential backups used the same kind of name,
+        /// so a lookup could also find a full backup instead of the differential.
+        #[test]
+        fn restoring_a_legacy_differential_named_like_a_full_backup_is_not_blocked() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = StrictPath::from(tmp.path());
+            path.joined("backup-1").create_dirs().unwrap();
+            let hives = sample_hives("Software\\Ludusavi", "old");
+            write_zip_with_registry(&path.joined("backup-1.zip"), registry::Format::Reg, &hives);
+            let mut mapping = IndividualMapping::new(s("game"));
+            mapping.backups.push_back(FullBackup {
+                name: s("backup-1"),
+                ..Default::default()
+            });
+            mapping.backups.push_back(FullBackup {
+                name: s("backup-1.zip"),
+                registry: IndividualMappingRegistry {
+                    hash: hives.sha1(registry::Format::Reg),
+                },
+                children: VecDeque::from([DifferentialBackup {
+                    name: s("backup-1"),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            let layout = GameLayout::new(path, mapping);
+            let scan = ScanInfo {
+                backup: layout.find_by_id_flattened(&BackupId::Latest),
+                ..Default::default()
+            };
+            assert_eq!(None, layout.check_restore_registry(&scan).unwrap());
+        }
+
+        /// Version 0.31.0 and earlier could reuse a name for backups made in the same second.
+        /// This is based on a mapping that 0.31.0 wrote on Windows for four quick backups:
+        /// with registry data, after removing it, then two more without it.
+        /// The second full backup shares the first one's folder, which still has the old data.
+        #[test]
+        fn restoring_a_legacy_backup_with_a_reused_name_ignores_old_registry_data() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = StrictPath::from(tmp.path());
+            let old = sample_hives("Software\\Ludusavi", "old");
+            old.save(
+                &path
+                    .joined("backup-20261216T000819Z")
+                    .joined(registry::Format::Reg.filename()),
+            )
+            .unwrap();
+            GameLayout::mapping_file(&path)
+                .write_with_content(
+                    r#"---
+name: game
+drives:
+  drive-C: "C:"
+backups:
+  - name: backup-20261216T000819Z
+    when: "2026-12-16T00:08:19.499747600Z"
+    os: windows
+    files:
+      "C:/a.sav":
+        hash: 356a192b7913b04c54574d18c28d46e6395428ab
+        size: 1
+    registry:
+      hash: 475a1540317fb6239a939d621c262e5bad9dac7f
+    children:
+      - name: backup-20261216T000819Z-diff
+        when: "2026-12-16T00:08:19.613149800Z"
+        os: windows
+        files:
+          "C:/a.sav":
+            hash: da4b9237bacccdf19c0760cab7aec4a8359010b0
+            size: 1
+        registry:
+          hash: ~
+  - name: backup-20261216T000819Z
+    when: "2026-12-16T00:08:19.724875400Z"
+    os: windows
+    files:
+      "C:/a.sav":
+        hash: 77de68daecd823babbb58edb1c8e14d7106e83bb
+        size: 1
+    registry:
+      hash: ~
+    children:
+      - name: backup-20261216T000819Z-diff
+        when: "2026-12-16T00:08:19.838755Z"
+        os: windows
+        files:
+          "C:/a.sav":
+            hash: 1b6453892473a467d07372d45eb05abc2031647a
+            size: 1
+        registry: ~
+"#,
+                )
+                .unwrap();
+
+            let layout = GameLayout::load(path).unwrap();
+            let backup = layout.find_by_id_flattened(&BackupId::Latest);
             assert_eq!(
-                layout.registry_content(&id),
-                layout.check_restore_registry(&scan).unwrap()
+                Some(&layout.mapping.backups[1].children[0].when),
+                backup.as_ref().map(|x| x.when())
             );
+            let scan = ScanInfo {
+                backup,
+                ..Default::default()
+            };
+            assert_eq!(None, layout.check_restore_registry(&scan).unwrap());
         }
 
         #[test]
