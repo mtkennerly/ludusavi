@@ -15,6 +15,7 @@ pub mod report;
 pub mod resource;
 pub mod scan;
 pub mod serialization;
+pub mod smart_sync;
 pub mod watch;
 pub mod wrap;
 

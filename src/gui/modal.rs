@@ -134,6 +134,7 @@ pub enum Kind {
     ConfigureWebDavRemote,
     GameNotes,
     ActiveScanGames,
+    SmartSync,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +181,7 @@ pub enum Modal {
         notes: Vec<manifest::Note>,
     },
     ActiveScanGames,
+    SmartSync(crate::gui::smart_sync::Dialog),
 }
 
 impl Modal {
@@ -202,6 +204,7 @@ impl Modal {
             Modal::ConfigureWebDavRemote { .. } => Kind::ConfigureWebDavRemote,
             Modal::GameNotes { .. } => Kind::GameNotes,
             Modal::ActiveScanGames => Kind::ActiveScanGames,
+            Modal::SmartSync(_) => Kind::SmartSync,
         }
     }
 
@@ -231,6 +234,7 @@ impl Modal {
             | Modal::AppUpdate { .. }
             | Modal::GameNotes { .. }
             | Modal::ActiveScanGames => false,
+            Modal::SmartSync(dialog) => dialog.busy(),
         }
     }
 
@@ -254,6 +258,7 @@ impl Modal {
             Modal::ConfigureWebDavRemote { .. } => false,
             Modal::GameNotes { .. } => false,
             Modal::ActiveScanGames => false,
+            Modal::SmartSync(_) => false,
         }
     }
 
@@ -272,6 +277,13 @@ impl Modal {
             | Self::ConfigureSmbRemote { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::AppUpdate { .. } => ModalVariant::Confirm,
+            Self::SmartSync(dialog) => {
+                if dialog.confirms() {
+                    ModalVariant::Confirm
+                } else {
+                    ModalVariant::Info
+                }
+            }
             Self::BackupValidation { games } => {
                 if games.is_empty() {
                     ModalVariant::Info
@@ -331,6 +343,7 @@ impl Modal {
             Self::ConfigureWebDavRemote { .. } => RemoteChoice::WebDav.to_string(),
             Self::GameNotes { game, .. } => game.clone(),
             Self::ActiveScanGames => "".to_string(),
+            Self::SmartSync(dialog) => dialog.text(),
         }
     }
 
@@ -342,6 +355,7 @@ impl Modal {
             | Self::BackupValidation { .. }
             | Self::GameNotes { .. }
             | Self::ActiveScanGames => Some(Message::CloseModal),
+            Self::SmartSync(dialog) => dialog.message(),
             Self::Exiting | Self::Loading => None,
             Self::ConfirmBackup { games } => Some(Message::Backup(BackupPhase::Start {
                 preview: false,
@@ -468,7 +482,8 @@ impl Modal {
             | Self::ConfigureSmbRemote { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
-            | Self::ActiveScanGames => vec![],
+            | Self::ActiveScanGames
+            | Self::SmartSync(_) => vec![],
         }
     }
 
@@ -570,6 +585,7 @@ impl Modal {
                     )
                 });
             }
+            Self::SmartSync(dialog) => col = dialog.body(col),
             Self::ActiveScanGames => {
                 if let Some(games) = operation.active_games() {
                     let now = chrono::Utc::now();
@@ -662,7 +678,8 @@ impl Modal {
             | Self::ConfigureSmbRemote { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
-            | Self::ActiveScanGames => (),
+            | Self::ActiveScanGames
+            | Self::SmartSync(_) => (),
         }
     }
 
@@ -702,7 +719,8 @@ impl Modal {
             | Self::ConfigureSmbRemote { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
-            | Self::ActiveScanGames => (),
+            | Self::ActiveScanGames
+            | Self::SmartSync(_) => (),
         }
     }
 
@@ -726,7 +744,8 @@ impl Modal {
             | Self::ConfigureSmbRemote { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
-            | Self::ActiveScanGames => (),
+            | Self::ActiveScanGames
+            | Self::SmartSync(_) => (),
         }
     }
 
@@ -748,13 +767,14 @@ impl Modal {
             | Self::ConfigureSmbRemote { .. }
             | Self::ConfigureWebDavRemote { .. }
             | Self::GameNotes { .. }
-            | Self::ActiveScanGames => false,
+            | Self::ActiveScanGames
+            | Self::SmartSync(_) => false,
         }
     }
 
     pub fn body_height_portion(&self) -> u16 {
         match self {
-            Self::ConfirmCloudSync { .. } => 4,
+            Self::ConfirmCloudSync { .. } | Self::SmartSync(_) => 4,
             Self::Error { .. }
             | Self::Errors { .. }
             | Self::Exiting

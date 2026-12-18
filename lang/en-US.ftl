@@ -327,3 +327,34 @@ automatic-backup-failed = Automatic backup failed
 backup-at-time = Backup at {$time}
 
 close-to-tray = Keep running in the system tray when closed
+
+# Smart sync is a two-way cloud sync that compares each game separately,
+# instead of making the whole cloud folder match the local one (or the reverse).
+smart-sync = Smart sync
+smart-sync-tooltip = Two-way sync, one game at a time: uploads games that are newer here, downloads games that are newer in the cloud, and asks when both changed. Never deletes a game.
+smart-sync-comparing = Comparing this computer's backups with the cloud...
+smart-sync-nothing-to-transfer = Nothing to transfer. Games checked: {$total}
+smart-sync-summary = Games to upload: {$upload}. Games to download: {$download}.
+smart-sync-conflicts = Games backed up on both sides: {$total}. Pick which copy to keep (the newer one is preselected).
+smart-sync-safety = Only the listed games are replaced. A game missing on one side is never deleted from the other.
+smart-sync-progress = Games done: {$done} / {$total}
+smart-sync-finished = Finished. Games synced: {$done}
+smart-sync-finished-with-failures = Finished. Games synced: {$done}. Games failed: {$failed}
+smart-sync-unable-to-compare = Unable to compare with the cloud:
+smart-sync-settings-changed = The cloud settings changed. Run smart sync again.
+smart-sync-this-computer = This computer
+smart-sync-reason-only-local = Only on this computer
+smart-sync-reason-only-cloud = Only in the cloud
+smart-sync-reason-same = Same backup on both sides
+smart-sync-reason-local-changed = Backed up on this computer since the last sync
+smart-sync-reason-cloud-changed = Backed up on another computer since the last sync
+smart-sync-reason-both-changed = Backed up on both sides since the last sync
+smart-sync-reason-no-history = Different on each side, never synced before
+smart-sync-choice-local = Keep this computer's copy (upload)
+smart-sync-choice-cloud = Keep the cloud's copy (download)
+smart-sync-choice-skip = Skip for now
+smart-sync-action-in-sync = In sync
+smart-sync-action-skip = Skipped
+smart-sync-action-conflict = Conflict
+smart-sync-status-running = Running...
+smart-sync-status-done = Done

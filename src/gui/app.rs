@@ -2206,6 +2206,17 @@ impl App {
                 tray::Event::Exit => self.exit(true),
             },
             Message::CloseModal => self.close_modal(),
+            Message::SmartSync(event) => {
+                let shown = match event {
+                    crate::gui::smart_sync::Event::Open => self.show_modal(Modal::SmartSync(Default::default())),
+                    _ => Task::none(),
+                };
+                let dialog = self.modals.iter_mut().find_map(|modal| match modal {
+                    Modal::SmartSync(dialog) => Some(dialog),
+                    _ => None,
+                });
+                Task::batch([shown, crate::gui::smart_sync::update(dialog, &self.config, event)])
+            }
             Message::Exit { user } => self.exit(user),
             Message::SystemThemeChanged(mode) => {
                 self.system_theme = mode;

@@ -809,6 +809,7 @@ pub fn other<'a>(
                                                 .align_y(Alignment::Center)
                                                 .push(button::upload(operation))
                                                 .push(button::download(operation))
+                                                .push(button::smart_sync(operation))
                                                 .push(checkbox(
                                                     TRANSLATOR.synchronize_automatically(),
                                                     config.cloud.synchronize,

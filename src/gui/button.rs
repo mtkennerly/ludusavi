@@ -620,3 +620,13 @@ pub fn expand<'a>(expanded: bool, on_press: Message) -> Element<'a> {
     .width(25)
     .into()
 }
+
+pub fn smart_sync<'a>(operation: &Operation) -> Element<'a> {
+    template_extended(
+        text(TRANSLATOR.smart_sync()),
+        matches!(operation, Operation::Idle).then_some(Message::SmartSync(crate::gui::smart_sync::Event::Open)),
+        None,
+        Some(Icon::CallMerge),
+        Some(TRANSLATOR.smart_sync_tooltip()),
+    )
+}

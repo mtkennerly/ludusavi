@@ -1660,6 +1660,118 @@ impl Translator {
     }
 }
 
+impl Translator {
+    pub fn smart_sync(&self) -> String {
+        translate("smart-sync")
+    }
+
+    pub fn smart_sync_tooltip(&self) -> String {
+        translate("smart-sync-tooltip")
+    }
+
+    pub fn smart_sync_comparing(&self) -> String {
+        translate("smart-sync-comparing")
+    }
+
+    pub fn smart_sync_nothing_to_transfer(&self, total: usize) -> String {
+        let mut args = FluentArgs::new();
+        args.set(TOTAL, total);
+        translate_args("smart-sync-nothing-to-transfer", &args)
+    }
+
+    pub fn smart_sync_summary(&self, upload: usize, download: usize) -> String {
+        let mut args = FluentArgs::new();
+        args.set("upload", upload);
+        args.set("download", download);
+        translate_args("smart-sync-summary", &args)
+    }
+
+    pub fn smart_sync_conflicts(&self, total: usize) -> String {
+        let mut args = FluentArgs::new();
+        args.set(TOTAL, total);
+        translate_args("smart-sync-conflicts", &args)
+    }
+
+    pub fn smart_sync_safety(&self) -> String {
+        translate("smart-sync-safety")
+    }
+
+    pub fn smart_sync_progress(&self, done: usize, total: usize) -> String {
+        let mut args = FluentArgs::new();
+        args.set("done", done);
+        args.set(TOTAL, total);
+        translate_args("smart-sync-progress", &args)
+    }
+
+    pub fn smart_sync_finished(&self, done: usize, failed: usize) -> String {
+        let mut args = FluentArgs::new();
+        args.set("done", done);
+        args.set("failed", failed);
+        if failed > 0 {
+            translate_args("smart-sync-finished-with-failures", &args)
+        } else {
+            translate_args("smart-sync-finished", &args)
+        }
+    }
+
+    pub fn smart_sync_unable_to_compare(&self) -> String {
+        translate("smart-sync-unable-to-compare")
+    }
+
+    pub fn smart_sync_settings_changed(&self) -> String {
+        translate("smart-sync-settings-changed")
+    }
+
+    pub fn smart_sync_this_computer(&self) -> String {
+        translate("smart-sync-this-computer")
+    }
+
+    pub fn smart_sync_reason(&self, reason: crate::smart_sync::Reason) -> String {
+        use crate::smart_sync::Reason;
+        translate(match reason {
+            Reason::OnlyLocal => "smart-sync-reason-only-local",
+            Reason::OnlyCloud => "smart-sync-reason-only-cloud",
+            Reason::Same => "smart-sync-reason-same",
+            Reason::LocalChanged => "smart-sync-reason-local-changed",
+            Reason::CloudChanged => "smart-sync-reason-cloud-changed",
+            Reason::BothChanged => "smart-sync-reason-both-changed",
+            Reason::NoHistory => "smart-sync-reason-no-history",
+        })
+    }
+
+    pub fn smart_sync_choice(&self, choice: crate::smart_sync::Choice) -> String {
+        use crate::smart_sync::Choice;
+        translate(match choice {
+            Choice::Local => "smart-sync-choice-local",
+            Choice::Cloud => "smart-sync-choice-cloud",
+            Choice::Skip => "smart-sync-choice-skip",
+        })
+    }
+
+    pub fn smart_sync_action(&self, action: crate::smart_sync::Action) -> String {
+        use crate::smart_sync::Action;
+        match action {
+            Action::Upload => self.upload_button(),
+            Action::Download => self.download_button(),
+            Action::InSync => translate("smart-sync-action-in-sync"),
+            Action::Skip => translate("smart-sync-action-skip"),
+            Action::Conflict => translate("smart-sync-action-conflict"),
+        }
+    }
+
+    pub fn smart_sync_status_running(&self) -> String {
+        translate("smart-sync-status-running")
+    }
+
+    pub fn smart_sync_status_done(&self) -> String {
+        translate("smart-sync-status-done")
+    }
+
+    pub fn smart_sync_status_failed(&self) -> String {
+        translate("badge-failed")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
