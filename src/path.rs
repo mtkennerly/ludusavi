@@ -835,8 +835,16 @@ impl StrictPath {
         let parent = target_path
             .parent()
             .ok_or_else(|| std::io::Error::other(format!("Target path has no parent directory: {self:?}")))?;
+        const RANDOM_NAME_LEN: usize = 6;
+        #[cfg(windows)]
+        let template = parent.join(Self::TEMP_FILE_PREFIX);
+        #[cfg(windows)]
+        let template = windows_staging_path(&template, RANDOM_NAME_LEN)?;
+        #[cfg(windows)]
+        let parent = template.parent().unwrap_or(parent);
         let temp = tempfile::Builder::new()
             .prefix(Self::TEMP_FILE_PREFIX)
+            .rand_bytes(RANDOM_NAME_LEN)
             .tempfile_in(parent)?
             .into_temp_path();
         Ok(StagedFile {
@@ -861,21 +869,13 @@ impl StrictPath {
         };
 
         fn prepare_verbatim_path(path: &StrictPath) -> Result<Vec<u16>, std::io::Error> {
-            use typed_path::Utf8WindowsPrefix::*;
             let interpreted = path
                 .interpret()
                 .map_err(|_| std::io::Error::other(format!("Cannot interpret path: {path:?}")))?;
-            let path_buf = typed_path::Utf8WindowsPath::new(&interpreted);
-            let (trim, prefix) = match path_buf.components().prefix_kind() {
-                Some(DeviceNS(_)) => (r"\\.\".len(), r"\\?\"),
-                Some(UNC(_, _)) => (r"\\".len(), r"\\?\UNC\"),
-                Some(Disk(_)) => (0, r"\\?\"),
-                _ => (0, ""),
-            };
-
+            let (prefix, rest) = windows_verbatim_parts(&interpreted);
             Ok(prefix
                 .encode_utf16()
-                .chain(interpreted[trim..].encode_utf16())
+                .chain(rest.encode_utf16())
                 .chain(std::iter::once(0))
                 .collect())
         }
@@ -1415,6 +1415,40 @@ pub fn is_raw_path_relative(path: &str) -> bool {
     path.is_empty() || path == "." || path == ".." || path.starts_with("./") || path.starts_with("../")
 }
 
+#[cfg(windows)]
+fn windows_verbatim_parts(path: &str) -> (&'static str, &str) {
+    use typed_path::Utf8WindowsPrefix::*;
+
+    let (trim, prefix) = match typed_path::Utf8WindowsPath::new(path).components().prefix_kind() {
+        Some(DeviceNS(_)) => (r"\\.\".len(), r"\\?\"),
+        Some(UNC(_, _)) => (r"\\".len(), r"\\?\UNC\"),
+        Some(Disk(_)) => (0, r"\\?\"),
+        _ => (0, ""),
+    };
+    (prefix, &path[trim..])
+}
+
+#[cfg(windows)]
+fn windows_staging_path(path: &std::path::Path, appended_len: usize) -> std::io::Result<Cow<'_, std::path::Path>> {
+    // tempfile persists with Win32 calls that use the path as supplied. The
+    // legacy limit of 260 UTF-16 code units includes the terminating NUL.
+    use std::os::windows::ffi::OsStrExt;
+
+    if path.as_os_str().encode_wide().count() + appended_len < 260 {
+        return Ok(Cow::Borrowed(path));
+    }
+
+    // Normalize DOS aliases before the verbatim prefix disables normalization.
+    let absolute = std::path::absolute(path)?;
+    if let Some(raw) = absolute.to_str() {
+        let (prefix, rest) = windows_verbatim_parts(raw);
+        if !prefix.is_empty() {
+            return Ok(Cow::Owned([prefix, rest].concat().into()));
+        }
+    }
+    Ok(Cow::Owned(absolute))
+}
+
 /// A temporary file created alongside a target path, which replaces the target
 /// atomically on [`Self::commit`] and is automatically removed on drop otherwise.
 pub struct StagedFile {
@@ -1491,6 +1525,8 @@ impl StagedFile {
         self.target
             .unset_readonly()
             .map_err(|e| std::io::Error::other(format!("Failed to unset read-only: {e}")))?;
+        #[cfg(windows)]
+        let target_path = windows_staging_path(&target_path, 0)?;
         self.temp.persist(&target_path).map_err(|e| e.error)?;
         Ok(self.target)
     }
@@ -2623,6 +2659,42 @@ mod tests {
             drop(staged);
             assert!(!temp.exists());
             assert!(!target.exists());
+        }
+
+        #[test]
+        fn commits_short_filenames_in_deep_directories() {
+            let tmp = tempfile::tempdir().unwrap();
+            // At 248 characters only the staging path exceeds the legacy Windows
+            // limit. At 268 characters both paths exceed it.
+            let cases = [(248, "saves"), (268, "saves")];
+            #[cfg(windows)]
+            let cases = cases.into_iter().chain([(248, "saves."), (268, "saves.")]);
+            for (target_len, folder) in cases {
+                let root = StrictPath::from(tmp.path()).joined(folder);
+                let root_len = root.render().encode_utf16().count();
+                let target = root
+                    .joined("d".repeat(target_len - root_len - "/a.sav".len() - 1))
+                    .joined("a.sav");
+                assert_eq!(target_len, target.render().encode_utf16().count());
+
+                for content in ["initial", "replacement"] {
+                    let before = target.read();
+                    let staged = target.stage().unwrap();
+                    let temp = staged.path();
+                    temp.write_with_content(content).unwrap();
+                    assert_eq!(before, target.read());
+                    staged.commit().unwrap();
+                    assert_eq!(Some(content.to_string()), target.read());
+                    assert!(!temp.exists());
+                }
+
+                let staged = target.stage().unwrap();
+                let temp = staged.path();
+                temp.write_with_content("discarded").unwrap();
+                drop(staged);
+                assert_eq!(Some("replacement".to_string()), target.read());
+                assert!(!temp.exists());
+            }
         }
 
         #[test]
