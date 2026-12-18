@@ -1434,12 +1434,20 @@ fn windows_staging_path(path: &std::path::Path, appended_len: usize) -> std::io:
     // legacy limit of 260 UTF-16 code units includes the terminating NUL.
     use std::os::windows::ffi::OsStrExt;
 
-    if path.as_os_str().encode_wide().count() + appended_len < 260 {
-        return Ok(Cow::Borrowed(path));
+    let resolved = if path.is_absolute() {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(std::path::absolute(path)?)
+    };
+    if resolved.as_os_str().encode_wide().count() + appended_len < 260 {
+        return Ok(resolved);
     }
 
     // Normalize DOS aliases before the verbatim prefix disables normalization.
-    let absolute = std::path::absolute(path)?;
+    let absolute = match resolved {
+        Cow::Borrowed(path) => std::path::absolute(path)?,
+        Cow::Owned(path) => path,
+    };
     if let Some(raw) = absolute.to_str() {
         let (prefix, rest) = windows_verbatim_parts(raw);
         if !prefix.is_empty() {
@@ -2694,6 +2702,74 @@ mod tests {
                 drop(staged);
                 assert_eq!(Some("replacement".to_string()), target.read());
                 assert!(!temp.exists());
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_staging_path_uses_verbatim_at_legacy_limit() {
+            use std::os::windows::ffi::OsStrExt;
+
+            let make_path = |prefix: &str, suffix: &str, total_len: usize| {
+                let pad = total_len - prefix.encode_utf16().count() - suffix.encode_utf16().count();
+                std::path::PathBuf::from(format!("{prefix}{}{suffix}", "d".repeat(pad)))
+            };
+
+            let short = make_path(r"C:\", r"\a.sav", 259);
+            assert_eq!(short.as_path(), windows_staging_path(&short, 0).unwrap().as_ref());
+
+            let at_limit = make_path(r"C:\", r"\a.sav", 260);
+            assert_eq!(
+                std::path::PathBuf::from(format!(r"\\?\{}", at_limit.display())),
+                windows_staging_path(&at_limit, 0).unwrap().as_ref(),
+            );
+
+            let template_short = make_path(r"C:\", r"\.ludusavi-tmp-", 253);
+            assert_eq!(
+                template_short.as_path(),
+                windows_staging_path(&template_short, 6).unwrap().as_ref(),
+            );
+
+            let template_at_limit = make_path(r"C:\", r"\.ludusavi-tmp-", 254);
+            assert_eq!(
+                std::path::PathBuf::from(format!(r"\\?\{}", template_at_limit.display())),
+                windows_staging_path(&template_at_limit, 6).unwrap().as_ref(),
+            );
+
+            let trailing_dot = make_path(r"C:\saves.\", r"\a.sav", 260);
+            let normalized = trailing_dot.to_string_lossy().replacen(r"\saves.\", r"\saves\", 1);
+            assert_eq!(
+                std::path::PathBuf::from(format!(r"\\?\{normalized}")),
+                windows_staging_path(&trailing_dot, 0).unwrap().as_ref(),
+            );
+
+            let unc = make_path(r"\\server\share\", r"\a.sav", 260);
+            assert_eq!(
+                std::path::PathBuf::from(format!(r"\\?\UNC\{}", &unc.to_string_lossy()[2..])),
+                windows_staging_path(&unc, 0).unwrap().as_ref(),
+            );
+
+            let already_verbatim = make_path(r"\\?\C:\", r"\a.sav", 264);
+            assert_eq!(
+                already_verbatim.as_path(),
+                windows_staging_path(&already_verbatim, 0).unwrap().as_ref(),
+            );
+
+            let already_verbatim_unc = make_path(r"\\?\UNC\server\share\", r"\a.sav", 268);
+            assert_eq!(
+                already_verbatim_unc.as_path(),
+                windows_staging_path(&already_verbatim_unc, 0).unwrap().as_ref(),
+            );
+
+            let cwd = std::env::current_dir().unwrap();
+            let base_len = cwd.join(r"x\a.sav").as_os_str().encode_wide().count() - 1;
+            if let Some(pad) = 260usize.checked_sub(base_len)
+                && pad > 0
+            {
+                let relative = std::path::PathBuf::from(format!(r"{}\a.sav", "d".repeat(pad)));
+                assert!(relative.as_os_str().encode_wide().count() < 260);
+                let expected = std::path::PathBuf::from(format!(r"\\?\{}", cwd.join(&relative).display()));
+                assert_eq!(expected, windows_staging_path(&relative, 0).unwrap().as_ref());
             }
         }
 
