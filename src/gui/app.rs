@@ -3738,6 +3738,13 @@ impl App {
                             }
                         }
                     }
+                    rclone_monitor::Event::Succeeded | rclone_monitor::Event::Failed(_)
+                        if self.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed) =>
+                    {
+                        // Rclone finished just as the operation was cancelled, so don't continue it.
+                        self.go_idle();
+                        return self.close_specific_modal(modal::Kind::ConfirmCloudSync);
+                    }
                     rclone_monitor::Event::Succeeded => {
                         if let Some(cmd) = self.transition_from_cloud_step() {
                             return cmd;
@@ -3763,9 +3770,17 @@ impl App {
                             self.show_error(Error::UnableToSynchronizeCloud(e)),
                         ]);
                     }
-                    rclone_monitor::Event::Cancelled => {
-                        self.go_idle();
-                        return self.close_specific_modal(modal::Kind::ConfirmCloudSync);
+                    rclone_monitor::Event::Cancelled(error) => {
+                        let mut tasks = vec![];
+                        // The operation may have already finished, and another may have started since.
+                        if self.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            self.go_idle();
+                            tasks.push(self.close_specific_modal(modal::Kind::ConfirmCloudSync));
+                        }
+                        if let Some(error) = error {
+                            tasks.push(self.show_error(Error::UnableToSynchronizeCloud(error)));
+                        }
+                        return Task::batch(tasks);
                     }
                 }
                 Task::none()
@@ -5835,9 +5850,50 @@ mod tests {
                 state: CloudModalState::Previewing,
             },
         ];
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled));
+        let _ = app.update(Message::CancelOperation);
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(None)));
         assert!(app.operation.idle());
         assert_eq!(app.modals, vec![Modal::NoMissingRoots]);
+
+        // If Rclone could not be stopped, the cancellation still finishes, but the error is shown.
+        let unstopped = CommandError::Unstopped {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+            raw: "Rclone did not exit after being killed".to_string(),
+        };
+        app.operation = Operation::new_cloud(SyncDirection::Upload, Finality::Final);
+        app.modals.clear();
+        let _ = app.update(Message::CancelOperation);
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(Some(
+            unstopped.clone(),
+        ))));
+        assert!(app.operation.idle());
+        assert_eq!(
+            app.modals,
+            vec![Modal::Error {
+                variant: Error::UnableToSynchronizeCloud(unstopped),
+            }],
+        );
+        app.modals.clear();
+
+        // Rclone may finish just as the operation is cancelled, but the backup must not continue.
+        let cmd_err = CommandError::Terminated {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+        };
+        for event in [rclone_monitor::Event::Succeeded, rclone_monitor::Event::Failed(cmd_err)] {
+            app.operation = Operation::new_backup(Finality::Final, None);
+            app.operation.update_integrated_cloud(Finality::Preview);
+            let _ = app.update(Message::CancelOperation);
+            let _ = app.update(Message::RcloneMonitor(event));
+            assert!(app.operation.idle());
+            assert!(!app.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed));
+
+            // The monitor still acknowledges the cancellation, but that must not stop the next operation.
+            app.operation = Operation::new_backup(Finality::Final, None);
+            let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(None)));
+            assert!(!app.operation.idle());
+        }
     }
 
     #[test]

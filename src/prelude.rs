@@ -165,6 +165,12 @@ pub enum CommandError {
         stdout: Option<String>,
         stderr: Option<String>,
     },
+    /// The command could not be stopped, so it may still be running.
+    Unstopped {
+        program: String,
+        args: Vec<String>,
+        raw: String,
+    },
 }
 
 impl CommandError {
@@ -173,6 +179,7 @@ impl CommandError {
             Self::Launched { program, args, .. } => (program, args),
             Self::Terminated { program, args } => (program, args),
             Self::Exited { program, args, .. } => (program, args),
+            Self::Unstopped { program, args, .. } => (program, args),
         };
 
         let program = quote(program);
@@ -362,12 +369,11 @@ pub fn register_sigint() -> Arc<AtomicBool> {
 
     let guard = HANDLER_SIGINT.lock();
     if let Ok(mut guard) = guard {
-        if let Some(id) = guard.as_ref() {
-            signal_hook::low_level::unregister(*id);
-            *guard = None;
-        }
-
+        // Add the new handler before removing the old one, so that Ctrl-C is never ignored in between.
         let res = signal_hook::flag::register(signal_hook::consts::SIGINT, flag.clone());
+        if let Some(id) = guard.take() {
+            signal_hook::low_level::unregister(id);
+        }
         if let Ok(id) = res {
             *guard = Some(id);
         }
@@ -380,15 +386,14 @@ pub fn register_sigint() -> Arc<AtomicBool> {
 pub fn unregister_sigint() {
     let guard = HANDLER_SIGINT.lock();
     if let Ok(mut guard) = guard {
-        if let Some(id) = guard.as_ref() {
-            signal_hook::low_level::unregister(*id);
-            *guard = None;
-        }
-
+        // Add the default handler before removing the old one, so that Ctrl-C is never ignored in between.
         let res = signal_hook::flag::register_conditional_default(
             signal_hook::consts::SIGINT,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         );
+        if let Some(id) = guard.take() {
+            signal_hook::low_level::unregister(id);
+        }
         if let Ok(id) = res {
             *guard = Some(id);
         }

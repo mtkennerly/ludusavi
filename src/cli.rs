@@ -1707,12 +1707,22 @@ fn sync_cloud(
     };
 
     let rclone = Rclone::new(config.apps.rclone.clone(), remote);
+    // Handle Ctrl-C before starting Rclone, so that it can't be left running.
+    let interrupted = register_sigint();
+    let stop_handling_interrupts = || {
+        unregister_sigint();
+        // Ctrl-C may have arrived just as Rclone finished or failed to start.
+        if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+            std::process::exit(1);
+        }
+    };
     let mut process = match rclone.sync(local, cloud, sync, finality, &games) {
         Ok(p) => p,
-        Err(e) => return Err(Error::UnableToSynchronizeCloud(e)),
+        Err(e) => {
+            stop_handling_interrupts();
+            return Err(Error::UnableToSynchronizeCloud(e));
+        }
     };
-
-    let interrupted = register_sigint();
 
     let progress_bar = cloud_progress_bar();
     let mut changes = vec![];
@@ -1724,7 +1734,7 @@ fn sync_cloud(
             std::process::exit(1);
         }
 
-        let events = process.events();
+        let events = process.events(Duration::from_millis(100));
         for event in events {
             match event {
                 crate::cloud::RcloneProcessEvent::Progress { current, max } => {
@@ -1737,17 +1747,15 @@ fn sync_cloud(
                 }
             }
         }
-        match process.succeeded() {
-            Some(Ok(_)) => {
-                unregister_sigint();
-                return Ok(changes);
-            }
-            Some(Err(e)) => {
-                unregister_sigint();
-                progress_bar.finish_and_clear();
-                return Err(Error::UnableToSynchronizeCloud(e));
-            }
-            None => (),
+        if let Some(outcome) = process.succeeded() {
+            stop_handling_interrupts();
+            return match outcome {
+                Ok(_) => Ok(changes),
+                Err(e) => {
+                    progress_bar.finish_and_clear();
+                    Err(Error::UnableToSynchronizeCloud(e))
+                }
+            };
         }
     }
 }
