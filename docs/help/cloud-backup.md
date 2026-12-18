@@ -32,6 +32,30 @@ For example:
 * If you use Rclone's mounting functionality,
   then you can set Ludusavi's backup target to the mount folder.
 
+## Smart sync
+The upload and download buttons make one side an exact copy of the other.
+That works well with one computer, but with two or more it can remove data:
+if computer A uploads, any game that was only backed up from computer B is deleted from the cloud,
+and if computer B then downloads, its own newer backups are replaced.
+
+The "smart sync" button on the "other" screen works one game at a time instead:
+
+* A game that is only on this computer is uploaded,
+  and a game that is only in the cloud is downloaded.
+  Smart sync never deletes a game from either side.
+* If a game is on both sides, Ludusavi compares the backup times in each side's `mapping.yaml`
+  with the version from the last smart sync on this computer.
+  If only one side changed since then, that side is copied to the other.
+* If both sides changed (or the game was never smart-synced and the two sides differ),
+  the game is shown as a conflict.
+  The newer copy is preselected, and you can choose to keep this computer's copy,
+  keep the cloud's copy, or skip the game for now.
+
+Ludusavi shows the plan before transferring anything.
+Each game's files are transferred before its `mapping.yaml`,
+so a game that is interrupted partway through is simply transferred again next time.
+The versions from the last smart sync are stored in `smart-sync.yaml` in Ludusavi's application folder.
+
 ## Rclone and Flatpak
 For Linux users who have installed Ludusavi via Flatpak,
 the default Flatpak permissions will keep Ludusavi from seeing your system copy of Rclone.
