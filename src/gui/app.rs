@@ -1215,7 +1215,7 @@ impl App {
                     );
                     self.operation.remove_active_game(&scan_info.game_name);
 
-                    if scan_info.can_report_game() {
+                    if scan_info.can_report_game_with_result(backup_info.as_ref()) {
                         if let Some(backup_info) = backup_info.as_ref() {
                             scan_info.clear_processed_changes(backup_info, SCAN_KIND);
                         }

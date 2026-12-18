@@ -2129,12 +2129,29 @@ impl GameLayout {
     ) -> BackupInfo {
         log::trace!("[{}] beginning restore", scan.game_name);
 
+        // Only Windows restores the registry.
+        let hives = if cfg!(target_os = "windows") {
+            self.check_restore_registry(scan)
+        } else {
+            Ok(None)
+        };
+        let mut containers = HashMap::new();
+        #[cfg_attr(not(target_os = "windows"), allow(unused))]
+        let (checked, hives) =
+            match hives.and_then(|hives| Ok((self.check_restore_files(scan, &mut containers)?, hives))) {
+                Ok(checked) => checked,
+                Err(e) => {
+                    log::error!("[{}] restore aborted: {e}", scan.game_name);
+                    return BackupInfo {
+                        discarded: true,
+                        ..BackupInfo::total_failure(scan, BackupError::Raw(format!("Restore aborted: {e}")))
+                    };
+                }
+            };
+
         let mut failed_files = HashMap::new();
         #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut failed_registry = HashMap::new();
-
-        let mut containers: HashMap<StrictPath, zip::ZipArchive<std::fs::File>> = HashMap::new();
-        let mut failed_containers: HashMap<StrictPath, BackupError> = HashMap::new();
 
         for (scan_key, file) in &scan.found_files {
             let target = file.effective(scan_key);
@@ -2149,52 +2166,6 @@ impl GameLayout {
                     target
                 );
                 continue;
-            }
-
-            if let Some(container) = file.container.as_ref() {
-                if let Some(e) = failed_containers.get(container) {
-                    log::warn!(
-                        "[{}] skipping file because container had failed to load: {:?} -> {:?} -> {:?}",
-                        self.mapping.name,
-                        container,
-                        scan_key,
-                        target,
-                    );
-                    failed_files.insert(scan_key.clone(), e.clone());
-                    continue;
-                }
-
-                if !containers.contains_key(container) {
-                    log::debug!("[{}] loading zip archive: {:?}", self.mapping.name, container);
-                    let handle = match container.open() {
-                        Ok(handle) => handle,
-                        Err(e) => {
-                            log::error!(
-                                "[{}] failed to open zip archive: {:?} | {e:?}",
-                                self.mapping.name,
-                                container
-                            );
-                            failed_containers.insert(container.clone(), BackupError::Raw(e.to_string()));
-                            failed_files.insert(scan_key.clone(), BackupError::Raw(e.to_string()));
-                            continue;
-                        }
-                    };
-                    let archive = match zip::ZipArchive::new(handle) {
-                        Ok(archive) => archive,
-                        Err(e) => {
-                            log::error!(
-                                "[{}] failed to parse zip archive: {:?} | {e:?}",
-                                self.mapping.name,
-                                container
-                            );
-                            failed_containers.insert(container.clone(), BackupError::Raw(e.to_string()));
-                            failed_files.insert(scan_key.clone(), BackupError::Raw(e.to_string()));
-                            continue;
-                        }
-                    };
-                    log::debug!("[{}] loaded zip archive: {:?}", self.mapping.name, container);
-                    containers.insert(container.clone(), archive);
-                }
             }
 
             let outcome = match &file.container {
@@ -2225,11 +2196,28 @@ impl GameLayout {
 
         #[cfg(target_os = "windows")]
         {
-            if let Some(backup) = scan.backup.as_ref()
-                && let Some(hives) = self.registry_content(&backup.id())
+            if let Some(hives) = hives
                 && let Err(failed) = hives.restore(&scan.game_name, toggled)
             {
                 failed_registry.extend(failed);
+            }
+        }
+
+        for (scan_key, expected) in checked {
+            if failed_files.contains_key(scan_key) {
+                continue;
+            }
+            match scan.found_files[scan_key].effective(scan_key).try_sha1() {
+                Ok(hash) if hash == expected => {}
+                Ok(_) => {
+                    failed_files.insert(
+                        scan_key.clone(),
+                        BackupError::Raw("Restored file checksum mismatch".into()),
+                    );
+                }
+                Err(e) => {
+                    failed_files.insert(scan_key.clone(), BackupError::Raw(e.to_string()));
+                }
             }
         }
 
@@ -2493,123 +2481,190 @@ impl GameLayout {
         self.modify_backup(id, |x| x.locked = locked, |x| x.locked = locked);
     }
 
+    /// Read a ZIP member to EOF to check both its CRC and its declared length.
+    fn read_zip_member(
+        mut member: zip::read::ZipFile<'_, std::fs::File>,
+        writer: &mut impl Write,
+    ) -> Result<(), AnyError> {
+        if std::io::copy(&mut member, writer)? != member.size() {
+            return Err("Invalid ZIP member size".into());
+        }
+        Ok(())
+    }
+
     /// Returns whether the backup is valid.
     pub fn validate(&self, backup_id: BackupId) -> bool {
-        let Some((backup, diff)) = self.find_by_id(&backup_id) else {
+        let Some((full, diff)) = self.find_by_id(&backup_id) else {
             return false;
         };
+        // A differential doesn't use the parent files that it replaces. Other backups
+        // still need them, so they have to exist, but they don't have to be intact.
+        self.validate_files(
+            &full.name,
+            full.format(),
+            full.files
+                .keys()
+                .map(|path| (path, diff.is_none_or(|diff| !diff.files.contains_key(path)))),
+            full.registry
+                .hash
+                .is_some()
+                .then(|| diff.is_none_or(|diff| diff.registry.is_none())),
+        ) && diff.is_none_or(|diff| {
+            diff.only_inherits_and_overrides()
+                || self.validate_files(
+                    &diff.name,
+                    diff.format(),
+                    diff.files
+                        .iter()
+                        .filter_map(|(path, file)| file.as_ref().map(|_| (path, true))),
+                    diff.registry.as_ref().and_then(|reg| reg.hash.as_ref()).map(|_| true),
+                )
+        })
+    }
 
-        match backup.format() {
-            BackupFormat::Simple => {
-                for file in backup.files.keys() {
-                    let original_path = StrictPath::new(file.to_string());
-                    let stored = self
+    /// Each file and the registry is paired with whether to check its content, not just that it exists.
+    fn validate_files<'a>(
+        &self,
+        name: &str,
+        format: BackupFormat,
+        files: impl Iterator<Item = (&'a String, bool)>,
+        registry: Option<bool>,
+    ) -> bool {
+        let folder = self.path.joined(name);
+        let mut archive = match format {
+            BackupFormat::Simple => None,
+            BackupFormat::Zip => match folder.open().ok().and_then(|f| zip::ZipArchive::new(f).ok()) {
+                Some(archive) => Some(archive),
+                None => return false,
+            },
+        };
+        for (file, check_content) in files {
+            let original = StrictPath::new(file);
+            if let Some(archive) = &mut archive {
+                let stored = self.mapping.game_file_for_zip_immutable(&original);
+                let Ok(member) = archive.by_name(&stored) else {
+                    return false;
+                };
+                if check_content && Self::read_zip_member(member, &mut std::io::sink()).is_err() {
+                    return false;
+                }
+            } else if !self.mapping.game_file_immutable(&self.path, &original, name).is_file() {
+                return false;
+            }
+        }
+        let Some(check_content) = registry else {
+            return true;
+        };
+        match &mut archive {
+            None => registry::Format::ALL
+                .iter()
+                .any(|f| folder.joined(f.filename()).is_file()),
+            Some(archive) => registry::Format::ALL.iter().any(|f| {
+                archive
+                    .by_name(f.filename())
+                    .is_ok_and(|member| !check_content || Self::read_zip_member(member, &mut std::io::sink()).is_ok())
+            }),
+        }
+    }
+
+    fn open_restore_zip<'a>(
+        containers: &'a mut HashMap<StrictPath, zip::ZipArchive<std::fs::File>>,
+        path: &StrictPath,
+    ) -> Result<&'a mut zip::ZipArchive<std::fs::File>, AnyError> {
+        use std::collections::hash_map::Entry;
+        Ok(match containers.entry(path.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let handle = path.open().map_err(|e| format!("{}: {e}", path.render()))?;
+                entry.insert(zip::ZipArchive::new(handle).map_err(|e| format!("{}: {e}", path.render()))?)
+            }
+        })
+    }
+
+    /// Load the registry data that a restore would apply.
+    /// Fails if the mapping says that there should be some, but none can be read.
+    fn check_restore_registry(&self, scan: &ScanInfo) -> Result<Option<registry::Hives>, AnyError> {
+        let (hives, hash) = match &scan.backup {
+            None => return Ok(None),
+            Some(Backup::Full(full)) => (
+                self.registry_content_in(&full.name, &full.format()),
+                full.registry.hash.as_ref(),
+            ),
+            Some(Backup::Differential(diff)) => match &diff.registry {
+                // Don't fall back to older data from the full backup.
+                Some(registry) => (
+                    self.registry_content_in(&diff.name, &diff.format()),
+                    registry.hash.as_ref(),
+                ),
+                None => {
+                    // Old backups could share a name. Use the same data as a lookup by name,
+                    // but only require it if there's no doubt which backup this is.
+                    let id = BackupId::Named(diff.name.clone());
+                    let names = self
                         .mapping
-                        .game_file_immutable(&self.path, &original_path, &backup.name);
-                    if !stored.is_file() {
-                        #[cfg(test)]
-                        eprintln!("can't find {}", stored.render());
-                        return false;
-                    }
-                }
-                if backup.registry.hash.is_some()
-                    && !registry::Format::ALL
+                        .backups
                         .iter()
-                        .any(|f| self.path.joined(&backup.name).joined(f.filename()).is_file())
-                {
-                    return false;
+                        .flat_map(|full| std::iter::once(&full.name).chain(full.children.iter().map(|x| &x.name)));
+                    let unique = names.filter(|x| **x == diff.name).count() == 1;
+                    let full = self.find_by_id(&id).filter(|_| unique).map(|(full, _)| full);
+                    (self.registry_content(&id), full.and_then(|x| x.registry.hash.as_ref()))
                 }
-            }
-            BackupFormat::Zip => {
-                let Ok(handle) = self.path.joined(&backup.name).open() else {
-                    return false;
-                };
-                let Ok(mut archive) = zip::ZipArchive::new(handle) else {
-                    return false;
-                };
+            },
+        };
+        if hash.is_some() && hives.is_none() {
+            return Err("Unable to read registry backup".into());
+        }
+        Ok(hives)
+    }
 
-                for file in backup.files.keys() {
-                    let original_path = StrictPath::new(file.to_string());
-                    let stored = self.mapping.game_file_for_zip_immutable(&original_path);
-                    if archive.by_name(&stored).is_err() {
-                        #[cfg(test)]
-                        eprintln!("can't find {stored}");
-                        return false;
-                    }
-                }
-                if backup.registry.hash.is_some()
-                    && !registry::Format::ALL
-                        .iter()
-                        .any(|f| archive.by_name(f.filename()).is_ok())
-                {
-                    return false;
-                }
-            }
+    /// Read every file that a restore would use before it changes any live data.
+    /// Returns the hash that each enabled file should have afterward.
+    fn check_restore_files<'a>(
+        &self,
+        scan: &'a ScanInfo,
+        containers: &mut HashMap<StrictPath, zip::ZipArchive<std::fs::File>>,
+    ) -> Result<Vec<(&'a StrictPath, String)>, AnyError> {
+        use sha1::Digest;
+
+        // Nothing would be written, so there is nothing to protect.
+        if !scan.found_files.values().any(|x| x.change().is_changed() && !x.ignored) {
+            return Ok(vec![]);
         }
 
-        if let Some(backup) = diff
-            && !backup.only_inherits_and_overrides()
-        {
-            match backup.format() {
-                BackupFormat::Simple => {
-                    for (file, data) in &backup.files {
-                        if data.is_none() {
-                            // File is deliberately omitted.
-                            continue;
-                        }
-
-                        let original_path = StrictPath::new(file.to_string());
-                        let stored = self
-                            .mapping
-                            .game_file_immutable(&self.path, &original_path, &backup.name);
-                        if !stored.is_file() {
-                            #[cfg(test)]
-                            eprintln!("can't find {}", stored.render());
-                            return false;
-                        }
-                    }
-                    if backup.registry.as_ref().is_some_and(|x| x.hash.is_some())
-                        && !registry::Format::ALL
-                            .iter()
-                            .any(|f| self.path.joined(&backup.name).joined(f.filename()).is_file())
-                    {
-                        return false;
-                    }
-                }
-                BackupFormat::Zip => {
-                    let Ok(handle) = self.path.joined(&backup.name).open() else {
-                        return false;
-                    };
-                    let Ok(mut archive) = zip::ZipArchive::new(handle) else {
-                        return false;
-                    };
-
-                    for (file, data) in &backup.files {
-                        if data.is_none() {
-                            // File is deliberately omitted.
-                            continue;
-                        }
-
-                        let original_path = StrictPath::new(file.to_string());
-                        let stored = self.mapping.game_file_for_zip_immutable(&original_path);
-                        if archive.by_name(&stored).is_err() {
-                            #[cfg(test)]
-                            eprintln!("can't find {stored}");
-                            return false;
-                        }
-                    }
-                    if backup.registry.as_ref().is_some_and(|x| x.hash.is_some())
-                        && !registry::Format::ALL
-                            .iter()
-                            .any(|f| archive.by_name(f.filename()).is_ok())
-                    {
-                        return false;
-                    }
-                }
+        let mut checked = vec![];
+        for (key, file) in &scan.found_files {
+            if file.ignored {
+                continue;
             }
+            if !file.change().is_changed() {
+                // Restoring another file could still affect this one through a link.
+                checked.push((key, file.hash.clone()));
+                continue;
+            }
+            let mut digest = sha1::Sha1::new();
+            if let Some(container) = &file.container {
+                let archive = Self::open_restore_zip(containers, container)?;
+                let context = |e: AnyError| format!("{} ({}): {e}", container.render(), key.raw());
+                let member = archive.by_name(key.raw()).map_err(|e| context(e.into()))?;
+                Self::read_zip_member(member, &mut digest).map_err(context)?;
+            } else {
+                if !key.is_file() {
+                    return Err(format!("Backup file not found or not a regular file: {}", key.render()).into());
+                }
+                key.open()
+                    .and_then(|mut x| std::io::copy(&mut x, &mut digest))
+                    .map_err(|e| format!("{}: {e}", key.render()))?;
+            }
+            let hash = format!("{:x}", digest.finalize());
+            if !file.hash.is_empty() && hash != file.hash {
+                // The mapping records the hash from the backup's scan. If the file changed
+                // before it was copied, then the backup is intact, but the hash is stale.
+                log::warn!("[{}] backup file does not match mapping: {key:?}", self.mapping.name);
+            }
+            checked.push((key, hash));
         }
 
-        true
+        Ok(checked)
     }
 }
 
@@ -5991,6 +6046,280 @@ children: []
         }
 
         #[test]
+        fn check_restore_registry_requires_declared_data_and_keeps_old_fallbacks() {
+            let old = sample_hives("Software\\Ludusavi", "old");
+            let new = sample_hives("Software\\Ludusavi", "new");
+            let empty = registry::Hives::default();
+            let reg = registry::Format::Reg.filename();
+            let declared = Some(IndividualMappingRegistry { hash: Some(s("hash")) });
+            let omitted = Some(IndividualMappingRegistry { hash: None });
+
+            for (context, in_mapping, in_full, in_diff, expected) in [
+                ("inherited", None, Some(&old), None, Ok(Some(&old))),
+                ("inherited, but missing", None, None, None, Err(())),
+                // Some old versions could leave an empty file if the registry data disappeared during a backup.
+                // It isn't used, but it doesn't mean that the recorded data is missing either.
+                (
+                    "inherited, with an unused file",
+                    None,
+                    Some(&old),
+                    Some(&empty),
+                    Ok(Some(&empty)),
+                ),
+                ("declared", declared.clone(), Some(&old), Some(&new), Ok(Some(&new))),
+                ("declared, but missing", declared.clone(), Some(&old), None, Err(())),
+                ("omitted", omitted.clone(), Some(&old), None, Ok(None)),
+                // Some old versions could save registry data without recording it in the mapping.
+                ("not recorded", None, Some(&old), Some(&new), Ok(Some(&new))),
+                (
+                    "omitted, but stored",
+                    omitted.clone(),
+                    Some(&old),
+                    Some(&new),
+                    Ok(Some(&new)),
+                ),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = StrictPath::from(tmp.path());
+                for (name, hives) in [("full", in_full), ("diff", in_diff)] {
+                    if let Some(hives) = hives {
+                        hives.save(&path.joined(name).joined(reg)).unwrap();
+                    }
+                }
+                let mut mapping = IndividualMapping::new(s("game"));
+                mapping.backups.push_back(FullBackup {
+                    name: s("full"),
+                    registry: IndividualMappingRegistry { hash: Some(s("hash")) },
+                    children: VecDeque::from([DifferentialBackup {
+                        name: s("diff"),
+                        registry: in_mapping,
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                });
+                let layout = GameLayout::new(path, mapping);
+                let scan = ScanInfo {
+                    backup: layout.find_by_id_flattened(&BackupId::Latest),
+                    ..Default::default()
+                };
+                let actual = layout.check_restore_registry(&scan).map_err(|_| ());
+                assert_eq!(expected.map(|x| x.cloned()), actual, "{context}");
+            }
+
+            // Old backups made in the same second could share a name, so a name isn't enough
+            // to find the one that was scanned. The stored data comes from the latest one.
+            for (first, latest, stored, expected) in [
+                (&omitted, &declared, Some(&new), Some(&new)),
+                (&declared, &omitted, None, None),
+                // The same as a lookup by name, which finds the first one.
+                (&omitted, &None, None, None),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = StrictPath::from(tmp.path());
+                old.save(&path.joined("full").joined(reg)).unwrap();
+                if let Some(stored) = stored {
+                    stored.save(&path.joined("diff").joined(reg)).unwrap();
+                }
+                let mut mapping = IndividualMapping::new(s("game"));
+                mapping.backups.push_back(FullBackup {
+                    name: s("full"),
+                    registry: IndividualMappingRegistry { hash: Some(s("hash")) },
+                    children: [first, latest]
+                        .map(|registry| DifferentialBackup {
+                            name: s("diff"),
+                            registry: registry.clone(),
+                            ..Default::default()
+                        })
+                        .into(),
+                    ..Default::default()
+                });
+                let layout = GameLayout::new(path, mapping);
+                let scan = ScanInfo {
+                    backup: layout.find_by_id_flattened(&BackupId::Latest),
+                    ..Default::default()
+                };
+                assert_eq!(expected, layout.check_restore_registry(&scan).unwrap().as_ref());
+            }
+
+            // If there are identical differentials under different full backups,
+            // then don't use or require any data that a lookup by name wouldn't find.
+            let inherited = DifferentialBackup {
+                name: s("diff"),
+                ..Default::default()
+            };
+            let omitting = DifferentialBackup {
+                registry: omitted,
+                ..inherited.clone()
+            };
+            for (stored_in, first_children) in [
+                ("full-2", vec![inherited.clone()]),
+                ("full-1", vec![omitting, inherited.clone()]),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = StrictPath::from(tmp.path());
+                old.save(&path.joined(stored_in).joined(reg)).unwrap();
+                let mut mapping = IndividualMapping::new(s("game"));
+                for (name, children) in [("full-1", first_children), ("full-2", vec![inherited.clone()])] {
+                    mapping.backups.push_back(FullBackup {
+                        name: s(name),
+                        registry: IndividualMappingRegistry { hash: Some(s("hash")) },
+                        children: children.into(),
+                        ..Default::default()
+                    });
+                }
+                let layout = GameLayout::new(path, mapping);
+                let scan = ScanInfo {
+                    backup: layout.find_by_id_flattened(&BackupId::Latest),
+                    ..Default::default()
+                };
+                assert_eq!(None, layout.check_restore_registry(&scan).unwrap(), "{stored_in}");
+            }
+        }
+
+        /// An old version could leave an empty `registry.reg`,
+        /// and then an even older one could save `registry.yaml` in the same folder.
+        #[test]
+        fn restoring_a_legacy_backup_with_an_unused_registry_file_is_not_blocked() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = StrictPath::from(tmp.path());
+            let empty = registry::Hives::default();
+            let hives = sample_hives("Software\\Ludusavi", "old");
+            empty.save(&path.joined(registry::Format::Reg.filename())).unwrap();
+            hives.save(&path.joined(registry::Format::Yaml.filename())).unwrap();
+            let mut mapping = IndividualMapping::new(s("game"));
+            mapping.backups.push_back(FullBackup {
+                name: s(SOLO),
+                registry: IndividualMappingRegistry {
+                    hash: hives.sha1(registry::Format::Yaml),
+                },
+                children: VecDeque::from([DifferentialBackup {
+                    name: s("diff"),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            let layout = GameLayout::new(path, mapping);
+            for id in [BackupId::Named(s(SOLO)), BackupId::Latest] {
+                let scan = ScanInfo {
+                    backup: layout.find_by_id_flattened(&id),
+                    ..Default::default()
+                };
+                let loaded = layout.registry_content(&id);
+                assert_eq!(Some(&empty), loaded.as_ref());
+                assert_eq!(loaded, layout.check_restore_registry(&scan).unwrap());
+            }
+        }
+
+        /// Before version 0.23.0, full and differential backups used the same kind of name,
+        /// so a lookup could also find a full backup instead of the differential.
+        #[test]
+        fn restoring_a_legacy_differential_named_like_a_full_backup_is_not_blocked() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = StrictPath::from(tmp.path());
+            path.joined("backup-1").create_dirs().unwrap();
+            let hives = sample_hives("Software\\Ludusavi", "old");
+            write_zip_with_registry(&path.joined("backup-1.zip"), registry::Format::Reg, &hives);
+            let mut mapping = IndividualMapping::new(s("game"));
+            mapping.backups.push_back(FullBackup {
+                name: s("backup-1"),
+                ..Default::default()
+            });
+            mapping.backups.push_back(FullBackup {
+                name: s("backup-1.zip"),
+                registry: IndividualMappingRegistry {
+                    hash: hives.sha1(registry::Format::Reg),
+                },
+                children: VecDeque::from([DifferentialBackup {
+                    name: s("backup-1"),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            let layout = GameLayout::new(path, mapping);
+            let scan = ScanInfo {
+                backup: layout.find_by_id_flattened(&BackupId::Latest),
+                ..Default::default()
+            };
+            assert_eq!(None, layout.check_restore_registry(&scan).unwrap());
+        }
+
+        /// Version 0.31.0 and earlier could reuse a name for backups made in the same second.
+        /// This is based on a mapping that 0.31.0 wrote on Windows for four quick backups:
+        /// with registry data, after removing it, then two more without it.
+        /// The second full backup shares the first one's folder, which still has the old data.
+        #[test]
+        fn restoring_a_legacy_backup_with_a_reused_name_ignores_old_registry_data() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = StrictPath::from(tmp.path());
+            let old = sample_hives("Software\\Ludusavi", "old");
+            old.save(
+                &path
+                    .joined("backup-20261216T000819Z")
+                    .joined(registry::Format::Reg.filename()),
+            )
+            .unwrap();
+            GameLayout::mapping_file(&path)
+                .write_with_content(
+                    r#"---
+name: game
+drives:
+  drive-C: "C:"
+backups:
+  - name: backup-20261216T000819Z
+    when: "2026-12-16T00:08:19.499747600Z"
+    os: windows
+    files:
+      "C:/a.sav":
+        hash: 356a192b7913b04c54574d18c28d46e6395428ab
+        size: 1
+    registry:
+      hash: 475a1540317fb6239a939d621c262e5bad9dac7f
+    children:
+      - name: backup-20261216T000819Z-diff
+        when: "2026-12-16T00:08:19.613149800Z"
+        os: windows
+        files:
+          "C:/a.sav":
+            hash: da4b9237bacccdf19c0760cab7aec4a8359010b0
+            size: 1
+        registry:
+          hash: ~
+  - name: backup-20261216T000819Z
+    when: "2026-12-16T00:08:19.724875400Z"
+    os: windows
+    files:
+      "C:/a.sav":
+        hash: 77de68daecd823babbb58edb1c8e14d7106e83bb
+        size: 1
+    registry:
+      hash: ~
+    children:
+      - name: backup-20261216T000819Z-diff
+        when: "2026-12-16T00:08:19.838755Z"
+        os: windows
+        files:
+          "C:/a.sav":
+            hash: 1b6453892473a467d07372d45eb05abc2031647a
+            size: 1
+        registry: ~
+"#,
+                )
+                .unwrap();
+
+            let layout = GameLayout::load(path).unwrap();
+            let backup = layout.find_by_id_flattened(&BackupId::Latest);
+            assert_eq!(
+                Some(&layout.mapping.backups[1].children[0].when),
+                backup.as_ref().map(|x| x.when())
+            );
+            let scan = ScanInfo {
+                backup,
+                ..Default::default()
+            };
+            assert_eq!(None, layout.check_restore_registry(&scan).unwrap());
+        }
+
+        #[test]
         #[cfg(target_os = "windows")]
         fn can_back_up_and_restore_registry_in_simple_and_zip_formats() {
             for chosen in [BackupFormat::Simple, BackupFormat::Zip] {
@@ -6323,7 +6652,7 @@ children: []
 
     mod file_backups_and_restoration {
         use pretty_assertions::assert_eq;
-        use velcro::{btree_map, hash_map, hash_set};
+        use velcro::{btree_map, hash_map};
 
         use super::*;
         use crate::resource::config::RedirectKind;
@@ -7030,85 +7359,320 @@ children: []
             }
         }
 
-        #[test]
-        fn restore_reports_missing_and_corrupt_zip_containers_and_missing_members() {
-            let tmp = tempfile::tempdir().unwrap();
-            let root = StrictPath::from(tmp.path());
-            let backup_dir = root.joined("backup");
-            backup_dir.create_dirs().unwrap();
-
-            let missing_zip = backup_dir.joined("missing.zip");
-            let corrupt_zip = backup_dir.joined("corrupt.zip");
-            write_file(&corrupt_zip, b"not a zip archive");
-
-            let partial_zip = backup_dir.joined("partial.zip");
-            {
-                let file = partial_zip.create().unwrap();
-                let mut zip = zip::ZipWriter::new(file);
-                zip.start_file("drive-X/present.txt", zip::write::FileOptions::<()>::default())
-                    .unwrap();
-                zip.write_all(b"present-bytes").unwrap();
-                zip.finish().unwrap();
-            }
-
-            let target_dir = root.joined("targets");
-            let t_missing_1 = target_dir.joined("m1.txt");
-            let t_missing_2 = target_dir.joined("m2.txt");
-            let t_corrupt_1 = target_dir.joined("c1.txt");
-            let t_corrupt_2 = target_dir.joined("c2.txt");
-            let t_present = target_dir.joined("present.txt");
-            let t_absent_member = target_dir.joined("absent.txt");
-            let t_existing_absent_member = target_dir.joined("existing-absent.txt");
-            write_file(&t_existing_absent_member, b"keep-existing-save");
-
-            let make_zip_entry = |container: &StrictPath, original: &StrictPath| ScannedFile {
-                size: 10,
-                hash: s("abc"),
-                original_path: Some(original.clone()),
-                change: ScanChange::New,
-                container: Some(container.clone()),
-                ..Default::default()
-            };
-
+        fn two_file_zip(root: &StrictPath) -> (GameLayout, StrictPath, StrictPath) {
+            let mut layout = BackupLayout::new(root.joined("backups")).game_layout("game");
+            let a = root.joined("a.sav");
+            let b = root.joined("b.sav");
+            write_file(&a, b"alpha payload");
+            write_file(&b, b"bravo payload");
             let scan = ScanInfo {
                 game_name: s("game"),
                 found_files: hash_map! {
-                    StrictPath::new(s("drive-X/m1.txt")): make_zip_entry(&missing_zip, &t_missing_1),
-                    StrictPath::new(s("drive-X/m2.txt")): make_zip_entry(&missing_zip, &t_missing_2),
-                    StrictPath::new(s("drive-X/c1.txt")): make_zip_entry(&corrupt_zip, &t_corrupt_1),
-                    StrictPath::new(s("drive-X/c2.txt")): make_zip_entry(&corrupt_zip, &t_corrupt_2),
-                    StrictPath::new(s("drive-X/present.txt")): make_zip_entry(&partial_zip, &t_present),
-                    StrictPath::new(s("drive-X/absent.txt")): make_zip_entry(&partial_zip, &t_absent_member),
-                    StrictPath::new(s("drive-X/existing-absent.txt")): ScannedFile {
-                        change: ScanChange::Different,
-                        ..make_zip_entry(&partial_zip, &t_existing_absent_member)
-                    },
+                    a.clone(): scanned_file(&a, ScanChange::New),
+                    b.clone(): scanned_file(&b, ScanChange::New),
                 },
                 ..Default::default()
             };
-
-            let layout = GameLayout::new(backup_dir, IndividualMapping::new(s("game")));
-            let info = layout.restore(&scan, &Default::default());
-
-            assert!(!info.successful());
-            assert_eq!(
-                hash_set! {
-                    StrictPath::new(s("drive-X/m1.txt")),
-                    StrictPath::new(s("drive-X/m2.txt")),
-                    StrictPath::new(s("drive-X/c1.txt")),
-                    StrictPath::new(s("drive-X/c2.txt")),
-                    StrictPath::new(s("drive-X/absent.txt")),
-                    StrictPath::new(s("drive-X/existing-absent.txt")),
-                },
-                info.failed_files.keys().cloned().collect(),
+            let mut formats = BackupFormats {
+                chosen: BackupFormat::Zip,
+                ..Default::default()
+            };
+            formats.zip.compression = ZipCompression::None;
+            assert!(
+                layout
+                    .back_up(
+                        &scan,
+                        &timestamp("2024-06-15T12:00:00Z"),
+                        &formats,
+                        Retention::new(1, 0),
+                        false
+                    )
+                    .unwrap()
+                    .successful()
             );
-            assert_eq!(b"present-bytes", read_bytes(&t_present).as_slice());
-            assert!(!t_missing_1.exists());
-            assert!(!t_missing_2.exists());
-            assert!(!t_corrupt_1.exists());
-            assert!(!t_corrupt_2.exists());
-            assert!(!t_absent_member.exists());
-            assert_eq!(b"keep-existing-save", read_bytes(&t_existing_absent_member).as_slice());
+            (layout, a, b)
+        }
+
+        #[test]
+        fn invalid_zip_aborts_restore_before_touching_any_file() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut layout, a, b) = two_file_zip(&StrictPath::from(tmp.path()));
+            let archive = layout.path.joined(&layout.mapping.backups[0].name);
+            let mut bytes = read_bytes(&archive);
+            let at = bytes.windows(13).position(|w| w == b"bravo payload").unwrap();
+            bytes[at] ^= 1;
+
+            write_file(&a, b"live save");
+            b.remove().unwrap();
+            let scan = layout.scan_for_restoration(
+                "game",
+                &BackupId::Latest,
+                &[],
+                false,
+                &Default::default(),
+                &Default::default(),
+                None,
+            );
+            for damage in ["checksum", "missing member", "truncated", "missing archive"] {
+                match damage {
+                    "checksum" => write_file(&archive, &bytes),
+                    "missing member" => {
+                        let mut zip = zip::ZipWriter::new(archive.create().unwrap());
+                        zip.start_file(
+                            layout.mapping.game_file_for_zip_immutable(&a),
+                            zip::write::FileOptions::<()>::default(),
+                        )
+                        .unwrap();
+                        zip.write_all(b"alpha payload").unwrap();
+                        zip.finish().unwrap();
+                    }
+                    "truncated" => write_file(&archive, &bytes[..bytes.len() - 22]),
+                    _ => archive.remove().unwrap(),
+                }
+                assert!(!layout.validate(BackupId::Latest), "{damage}");
+                let info = layout.restore(&scan, &Default::default());
+                assert!(!info.successful(), "{damage}");
+                assert_eq!(2, info.failed_files.len());
+                assert_eq!(b"live save", read_bytes(&a).as_slice());
+                assert!(!b.exists());
+            }
+        }
+
+        #[test]
+        fn differential_restore_validates_its_inherited_files_before_writing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = StrictPath::from(tmp.path());
+            let mut layout = BackupLayout::new(root.joined("backups")).game_layout("game");
+            let inherited = root.joined("inherited.sav");
+            let changed = root.joined("changed.sav");
+            let parent_copy = layout.mapping.game_file(&layout.path, &inherited, "full");
+            let child_copy = layout.mapping.game_file(&layout.path, &changed, "diff");
+            write_file(&parent_copy, b"old-a");
+            write_file(&child_copy, b"old-b");
+            layout.mapping.backups.push_back(FullBackup {
+                name: s("full"),
+                files: btree_map! {
+                    inherited.render(): IndividualMappingFile { hash: parent_copy.sha1(), size: 5 },
+                    // The child supersedes this missing parent file.
+                    changed.render(): IndividualMappingFile::default(),
+                },
+                children: VecDeque::from([DifferentialBackup {
+                    name: s("diff"),
+                    // Legacy mapping without a size or hash.
+                    files: btree_map! { changed.render(): Some(IndividualMappingFile::default()) },
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+
+            write_file(&changed, b"live-b");
+            write_file(&inherited, b"live-a");
+            let scan = layout.scan_for_restoration(
+                "game",
+                &BackupId::Named(s("diff")),
+                &[],
+                false,
+                &Default::default(),
+                &Default::default(),
+                None,
+            );
+            parent_copy.remove().unwrap();
+            assert!(!layout.restore(&scan, &Default::default()).successful());
+            assert_eq!(b"live-a", read_bytes(&inherited).as_slice());
+            assert_eq!(b"live-b", read_bytes(&changed).as_slice());
+
+            write_file(&parent_copy, b"old-a");
+            assert!(layout.restore(&scan, &Default::default()).successful());
+            assert_eq!(b"old-a", read_bytes(&inherited).as_slice());
+            assert_eq!(b"old-b", read_bytes(&changed).as_slice());
+        }
+
+        fn scan_latest(layout: &mut GameLayout, toggled_paths: &ToggledPaths) -> ScanInfo {
+            layout.scan_for_restoration(
+                "game",
+                &BackupId::Latest,
+                &[],
+                false,
+                toggled_paths,
+                &Default::default(),
+                None,
+            )
+        }
+
+        #[test]
+        fn can_restore_a_file_that_changed_between_its_scan_and_backup() {
+            for chosen in [BackupFormat::Simple, BackupFormat::Zip] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = StrictPath::from(tmp.path());
+                let mut layout = BackupLayout::new(root.joined("backups")).game_layout("game");
+                let save = root.joined("save.dat");
+                write_file(&save, b"scanned");
+                let scan = ScanInfo {
+                    game_name: s("game"),
+                    found_files: hash_map! { save.clone(): scanned_file(&save, ScanChange::New) },
+                    ..Default::default()
+                };
+                // The mapping records the scanned hash and size, not those of the copied bytes.
+                write_file(&save, b"copied later");
+                let formats = BackupFormats {
+                    chosen,
+                    ..Default::default()
+                };
+                let when = timestamp("2024-06-15T12:00:00Z");
+                let info = layout.back_up(&scan, &when, &formats, Retention::new(1, 0), false);
+                assert!(info.unwrap().successful());
+
+                write_file(&save, b"live");
+                let scan = scan_latest(&mut layout, &Default::default());
+                assert!(layout.restore(&scan, &Default::default()).successful(), "{chosen:?}");
+                assert_eq!(b"copied later", read_bytes(&save).as_slice());
+            }
+        }
+
+        #[test]
+        fn restore_only_checks_files_that_it_would_write() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut layout, a, b) = two_file_zip(&StrictPath::from(tmp.path()));
+            let archive = layout.path.joined(&layout.mapping.backups[0].name);
+            let mut bytes = read_bytes(&archive);
+            let at = bytes.windows(13).position(|w| w == b"bravo payload").unwrap();
+            bytes[at] ^= 1;
+            write_file(&archive, &bytes);
+
+            // The damaged file already matches.
+            write_file(&a, b"live a");
+            let scan = scan_latest(&mut layout, &Default::default());
+            assert!(layout.restore(&scan, &Default::default()).successful());
+            assert_eq!(b"alpha payload", read_bytes(&a).as_slice());
+
+            // The damaged file differs, but the user excluded it.
+            write_file(&a, b"live a");
+            write_file(&b, b"live b");
+            let toggled = ToggledPaths::new(btree_map! { s("game"): btree_map! { b.clone(): false } });
+            let scan = scan_latest(&mut layout, &toggled);
+            assert!(layout.restore(&scan, &Default::default()).successful());
+            assert_eq!(b"alpha payload", read_bytes(&a).as_slice());
+            assert_eq!(b"live b", read_bytes(&b).as_slice());
+
+            let scan = scan_latest(&mut layout, &Default::default());
+            assert!(!layout.restore(&scan, &Default::default()).successful());
+            assert_eq!(b"live b", read_bytes(&b).as_slice());
+        }
+
+        #[test]
+        fn verify_final_contents_after_restoring_to_hard_links() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut layout, a, b) = two_file_zip(&StrictPath::from(tmp.path()));
+            write_file(&a, b"live save");
+            b.remove().unwrap();
+            std::fs::hard_link(a.as_std_path_buf().unwrap(), b.as_std_path_buf().unwrap()).unwrap();
+            let scan = layout.scan_for_restoration(
+                "game",
+                &BackupId::Latest,
+                &[],
+                false,
+                &Default::default(),
+                &Default::default(),
+                None,
+            );
+            let info = layout.restore(&scan, &Default::default());
+            assert_eq!(1, info.failed_files.len());
+            let (key, error) = info.failed_files.iter().next().unwrap();
+            assert!(error.message().contains("checksum mismatch"));
+            assert_ne!(scan.found_files[key].hash, a.sha1());
+            assert_eq!(read_bytes(&a), read_bytes(&b));
+        }
+
+        #[test]
+        fn verify_unchanged_files_that_share_storage_with_a_restored_file() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut layout, a, b) = two_file_zip(&StrictPath::from(tmp.path()));
+            b.remove().unwrap();
+            std::fs::hard_link(a.as_std_path_buf().unwrap(), b.as_std_path_buf().unwrap()).unwrap();
+
+            // Only `b` differs, but restoring it also overwrites `a`.
+            let scan = scan_latest(&mut layout, &Default::default());
+            let info = layout.restore(&scan, &Default::default());
+            assert_eq!(1, info.failed_files.len());
+            let key = info.failed_files.keys().next().unwrap();
+            assert_eq!(&a, scan.found_files[key].effective(key));
+        }
+
+        #[test]
+        fn validating_a_differential_only_needs_replaced_parent_files_to_exist() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut layout, a, b) = two_file_zip(&StrictPath::from(tmp.path()));
+            let archive = layout.path.joined(&layout.mapping.backups[0].name);
+            let original = read_bytes(&archive);
+            let child_copy = layout.mapping.game_file(&layout.path, &a, "diff");
+            write_file(&child_copy, b"newer");
+            let full = layout.mapping.backups.back_mut().unwrap();
+            full.children.push_back(DifferentialBackup {
+                name: s("diff"),
+                files: btree_map! {
+                    a.render(): Some(IndividualMappingFile { hash: child_copy.sha1(), size: 5 }),
+                },
+                ..Default::default()
+            });
+            let full = BackupId::Named(full.name.clone());
+
+            for (payload, differential_valid) in [(b"alpha payload", true), (b"bravo payload", false)] {
+                let mut bytes = original.clone();
+                let at = bytes.windows(13).position(|w| w == payload).unwrap();
+                bytes[at] ^= 1;
+                write_file(&archive, &bytes);
+                assert!(!layout.validate(full.clone()));
+                assert_eq!(differential_valid, layout.validate(BackupId::Latest));
+            }
+
+            // The whole game folder is synced to the cloud, so a file that's missing here
+            // could be deleted there, even if only older backups need it.
+            let mut zip = zip::ZipWriter::new(archive.create().unwrap());
+            let options = zip::write::FileOptions::<()>::default();
+            zip.start_file(layout.mapping.game_file_for_zip_immutable(&b), options)
+                .unwrap();
+            zip.write_all(b"bravo payload").unwrap();
+            zip.finish().unwrap();
+            assert!(!layout.validate(BackupId::Latest));
+        }
+
+        #[test]
+        fn unreadable_registry_backup_only_blocks_a_restore_that_would_use_it() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = StrictPath::from(tmp.path());
+            let mut layout = BackupLayout::new(root.joined("backups")).game_layout("game");
+            let save = root.joined("save.dat");
+            let stored = layout.mapping.game_file(&layout.path, &save, "full");
+            write_file(&stored, b"backup");
+            let registry = layout.path.joined("full").joined("registry.yaml");
+            layout.mapping.backups.push_back(FullBackup {
+                name: s("full"),
+                files: btree_map! {
+                    save.render(): IndividualMappingFile { hash: stored.sha1(), size: 6 },
+                },
+                registry: IndividualMappingRegistry {
+                    hash: Some(s("expected")),
+                },
+                ..Default::default()
+            });
+
+            for malformed in [true, false] {
+                if malformed {
+                    write_file(&registry, b"- not a registry");
+                } else {
+                    registry.remove().unwrap();
+                }
+                write_file(&save, b"live");
+                let scan = scan_latest(&mut layout, &Default::default());
+                let info = layout.restore(&scan, &Default::default());
+                if cfg!(target_os = "windows") {
+                    assert!(info.discarded);
+                    assert_eq!(b"live", read_bytes(&save).as_slice());
+                } else {
+                    assert!(info.successful());
+                    assert_eq!(b"backup", read_bytes(&save).as_slice());
+                }
+            }
         }
 
         #[test]

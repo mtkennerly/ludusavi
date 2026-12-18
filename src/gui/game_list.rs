@@ -711,7 +711,7 @@ impl GameList {
 
         match index {
             Some(i) => {
-                if scan_info.can_report_game() {
+                if scan_info.can_report_game_with_result(backup_info.as_ref()) {
                     let entry = &mut self.entries[i];
 
                     entry.scan_info = scan_info;
