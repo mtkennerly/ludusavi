@@ -17,12 +17,15 @@ macro_rules! possible_values {
 
 fn parse_strict_path(path: &str) -> Result<StrictPath, std::io::Error> {
     let cwd = StrictPath::cwd();
-    Ok(StrictPath::relative(path.to_owned(), Some(cwd.raw())))
+    Ok(StrictPath::relative(
+        StrictPath::normalize_user_input(path),
+        Some(cwd.raw()),
+    ))
 }
 
 fn parse_existing_strict_path(path: &str) -> Result<StrictPath, std::io::Error> {
     let cwd = StrictPath::cwd();
-    let sp = StrictPath::relative(path.to_owned(), Some(cwd.raw()));
+    let sp = StrictPath::relative(StrictPath::normalize_user_input(path), Some(cwd.raw()));
     sp.metadata()?;
     Ok(sp)
 }

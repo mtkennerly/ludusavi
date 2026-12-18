@@ -24,8 +24,10 @@ mod library {
         pub title: Option<String>,
         /// Path to executable.
         #[serde(rename = "path")]
+        #[serde(default, deserialize_with = "StrictPath::deserialize_native_optional")]
         pub exe: Option<StrictPath>,
         /// Path to prefix.
+        #[serde(default, deserialize_with = "StrictPath::deserialize_native_optional")]
         pub prefix: Option<StrictPath>,
     }
 }

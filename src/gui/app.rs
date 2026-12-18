@@ -269,6 +269,10 @@ pub struct App {
 }
 
 impl App {
+    fn custom_game_open_path(text: &str) -> StrictPath {
+        StrictPath::new(StrictPath::normalize_user_input(text))
+    }
+
     fn go_idle(&mut self) {
         if self.exiting {
             self.save();
@@ -2326,7 +2330,11 @@ impl App {
                     config::Event::RootLutrisDatabase(index, value) => {
                         self.text_histories.roots[index].lutris_database.push(&value);
                         if let Root::Lutris(root) = &mut self.config.roots[index] {
-                            root.database = if value.is_empty() { None } else { Some(value.into()) };
+                            root.database = if value.is_empty() {
+                                None
+                            } else {
+                                Some(StrictPath::new(StrictPath::normalize_user_input(&value)))
+                            };
                         }
                     }
                     config::Event::SecondaryManifest(action) => match action {
@@ -2576,7 +2584,8 @@ impl App {
                             }
                             EditAction::Change(index, value) => {
                                 self.text_histories.backup_filter_ignored_paths[index].push(&value);
-                                self.config.backup.filter.ignored_paths[index] = StrictPath::new(value);
+                                self.config.backup.filter.ignored_paths[index] =
+                                    StrictPath::new(StrictPath::normalize_user_input(&value));
                             }
                             EditAction::Remove(index) => {
                                 self.text_histories.backup_filter_ignored_paths.remove(index);
@@ -2661,7 +2670,9 @@ impl App {
                     }
                     config::Event::ToggleSpecificGamePathIgnored { name, path, scan_kind } => match scan_kind {
                         ScanKind::Backup => {
-                            self.config.backup.toggled_paths.toggle(&name, &path);
+                            if path.can_toggle() {
+                                self.config.backup.toggled_paths.toggle(&name, &path);
+                            }
                             self.backup_screen.log.refresh_game_tree(
                                 &name,
                                 &self.config,
@@ -2670,7 +2681,9 @@ impl App {
                             );
                         }
                         ScanKind::Restore => {
-                            self.config.restore.toggled_paths.toggle(&name, &path);
+                            if path.can_toggle() {
+                                self.config.restore.toggled_paths.toggle(&name, &path);
+                            }
                             self.restore_screen.log.refresh_game_tree(
                                 &name,
                                 &self.config,
@@ -3306,7 +3319,7 @@ impl App {
                     BrowseSubject::RedirectSource(i) => self.config.redirects[i].source.clone(),
                     BrowseSubject::RedirectTarget(i) => self.config.redirects[i].target.clone(),
                     BrowseSubject::CustomGameFile(i, j) => {
-                        StrictPath::new(self.config.custom_games[i].files[j].clone()).unescaped_glob()
+                        Self::custom_game_open_path(&self.config.custom_games[i].files[j]).unescaped_glob()
                     }
                     BrowseSubject::BackupFilterIgnoredPath(i) => {
                         self.config.backup.filter.ignored_paths[i].unescaped_glob()
@@ -3340,7 +3353,7 @@ impl App {
                         path.clone()
                     }
                     BrowseFileSubject::CustomGameExecutable(i, j) => {
-                        StrictPath::new(self.config.custom_games[i].executables[j].clone())
+                        Self::custom_game_open_path(&self.config.custom_games[i].executables[j])
                     }
                 };
 
@@ -4009,6 +4022,32 @@ mod tests {
         gui::game_list::GameListEntry,
         scan::{Duplication, ScanChange, ScanInfo, ScannedFile},
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn editing_ignored_path_normalizes_user_separators() {
+        let mut app = App::default();
+        for action in [EditAction::Add, EditAction::Change(0, r"/saves\private".into())] {
+            let _ = app.update(Message::Config {
+                event: config::Event::BackupFilterIgnoredPath(action),
+            });
+        }
+        app.config.backup.filter.build_globs();
+        assert!(
+            app.config
+                .backup
+                .filter
+                .is_path_ignored(&StrictPath::new("/saves/private"))
+        );
+        let loaded: StrictPath = serde_json::from_str(r#""/saves\\private""#).unwrap();
+        assert_eq!(loaded, app.config.backup.filter.ignored_paths[0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_game_open_path_normalizes_user_separators() {
+        assert_eq!("/saves/private", App::custom_game_open_path(r"/saves\private").raw());
+    }
 
     #[test]
     fn clearing_duplicates_filter_restores_visible_games_after_disabling_all_matches() {

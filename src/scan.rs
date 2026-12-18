@@ -150,6 +150,9 @@ pub fn parse_paths(
 ) -> HashSet<(StrictPath, bool)> {
     use crate::resource::manifest::placeholder as p;
 
+    let normalized_path = StrictPath::normalize_user_input(path);
+    let path = normalized_path.as_str();
+
     const DRIVE_C: &str = "C:";
 
     let mut paths = HashSet::new();
@@ -803,12 +806,6 @@ pub fn scan_game_for_backup(
                     .into_iter()
                     .filter_map(|x| filter_map_walkdir(name, x))
                 {
-                    #[cfg(not(target_os = "windows"))]
-                    if child.path().to_string_lossy().contains('\\') {
-                        // TODO: Support names containing a slash.
-                        continue;
-                    }
-
                     if child.file_type().is_file() {
                         let Ok(scan_key) = StrictPath::from(&child).interpreted().map(|x| x.rendered()) else {
                             continue;
@@ -1770,7 +1767,10 @@ mod tests {
     #[test]
     fn can_scan_game_for_backup_with_file_matches_and_ignored_directory() {
         let mut filter = BackupFilter {
-            ignored_paths: vec![StrictPath::new(format!("{}\\tests/root1/game1/subdir", repo()))],
+            ignored_paths: vec![StrictPath::new(StrictPath::normalize_user_input(&format!(
+                "{}\\tests/root1/game1/subdir",
+                repo()
+            )))],
             ..Default::default()
         };
         let ignored = ToggledPaths::default();
@@ -1810,7 +1810,7 @@ mod tests {
         let mut filter = BackupFilter::default();
         let ignored = ToggledPaths::new(btree_map! {
             s("game1"): btree_map! {
-                StrictPath::new(format!("{}\\tests/root1/game1/subdir", repo())): false
+                StrictPath::new(StrictPath::normalize_user_input(&format!("{}\\tests/root1/game1/subdir", repo()))): false
             }
         });
         let found = hash_map! {
@@ -1850,7 +1850,7 @@ mod tests {
         let mut filter = BackupFilter::default();
         let ignored = ToggledPaths::new(btree_map! {
             s("game1"): btree_map! {
-                StrictPath::new(format!("{}\\tests/root1/game1/subdir/file2.txt", repo())): false
+                StrictPath::new(StrictPath::normalize_user_input(&format!("{}\\tests/root1/game1/subdir/file2.txt", repo()))): false
             }
         });
         let found = hash_map! {
@@ -3257,7 +3257,9 @@ mod tests {
                 None,
                 Os::Windows,
             ));
-            assert!(backward.contains(&(format!("{saved_games}/MyGame\\save.dat"), false)));
+            // User-authored `\` separators are normalized before placeholders are expanded.
+            assert!(backward.contains(&(format!("{saved_games}/MyGame/save.dat"), false)));
+            assert_eq!(forward, backward);
         }
 
         let data_local = CommonPath::DataLocal.get_globbable().unwrap();
