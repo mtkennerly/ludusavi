@@ -257,6 +257,7 @@ pub struct App {
     text_histories: TextHistories,
     active_text_input: Option<(UndoSubject, usize)>,
     rclone_monitor_sender: Option<iced::futures::channel::mpsc::Sender<rclone_monitor::Input>>,
+    rclone_monitor_generation: u64,
     exiting: bool,
     system_theme: iced::theme::Mode,
     pending_save: HashMap<SaveKind, Instant>,
@@ -462,7 +463,8 @@ impl App {
                         self.operation.update_integrated_cloud(finality);
                     }
                     self.progress.start();
-                    let _ = sender.try_send(rclone_monitor::Input::Process(process));
+                    self.rclone_monitor_generation = self.rclone_monitor_generation.wrapping_add(1);
+                    let _ = sender.try_send(rclone_monitor::Input::Process(self.rclone_monitor_generation, process));
                 }
             }
             Err(e) => {
@@ -1764,7 +1766,7 @@ impl App {
         if self.operation.is_cloud_active()
             && let Some(sender) = self.rclone_monitor_sender.as_mut()
         {
-            let _ = sender.try_send(rclone_monitor::Input::Cancel);
+            let _ = sender.try_send(rclone_monitor::Input::Cancel(self.rclone_monitor_generation));
         }
         Task::none()
     }
@@ -3723,29 +3725,33 @@ impl App {
                     rclone_monitor::Event::Ready(sender) => {
                         self.rclone_monitor_sender = Some(sender);
                     }
-                    rclone_monitor::Event::Data(events) => {
-                        for event in events {
-                            match event {
-                                crate::cloud::RcloneProcessEvent::Progress { current, max } => {
-                                    self.progress.set(current, max);
-                                }
-                                crate::cloud::RcloneProcessEvent::Change(change) => {
-                                    self.operation.add_cloud_change();
-                                    if let Some(modal) = self.modals.last_mut() {
-                                        modal.add_cloud_change(change);
+                    rclone_monitor::Event::Data(id, events) => {
+                        if id == self.rclone_monitor_generation && self.operation.is_cloud_active() {
+                            for event in events {
+                                match event {
+                                    crate::cloud::RcloneProcessEvent::Progress { current, max } => {
+                                        self.progress.set(current, max);
+                                    }
+                                    crate::cloud::RcloneProcessEvent::Change(change) => {
+                                        self.operation.add_cloud_change();
+                                        if let Some(modal) = self.modals.last_mut() {
+                                            modal.add_cloud_change(change);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    rclone_monitor::Event::Succeeded | rclone_monitor::Event::Failed(_)
+                    rclone_monitor::Event::Succeeded(id) | rclone_monitor::Event::Failed(id, _)
+                        if id != self.rclone_monitor_generation || !self.operation.is_cloud_active() => {}
+                    rclone_monitor::Event::Succeeded(_) | rclone_monitor::Event::Failed(_, _)
                         if self.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed) =>
                     {
                         // Rclone finished just as the operation was cancelled, so don't continue it.
                         self.go_idle();
                         return self.close_specific_modal(modal::Kind::ConfirmCloudSync);
                     }
-                    rclone_monitor::Event::Succeeded => {
+                    rclone_monitor::Event::Succeeded(_) => {
                         if let Some(cmd) = self.transition_from_cloud_step() {
                             return cmd;
                         }
@@ -3758,7 +3764,7 @@ impl App {
                             self.go_idle();
                         }
                     }
-                    rclone_monitor::Event::Failed(e) => {
+                    rclone_monitor::Event::Failed(_, e) => {
                         self.operation.push_error(Error::UnableToSynchronizeCloud(e.clone()));
                         if let Some(cmd) = self.transition_from_cloud_step() {
                             return cmd;
@@ -3770,10 +3776,18 @@ impl App {
                             self.show_error(Error::UnableToSynchronizeCloud(e)),
                         ]);
                     }
-                    rclone_monitor::Event::Cancelled(error) => {
+                    rclone_monitor::Event::Cancelled(id, error) => {
                         let mut tasks = vec![];
                         // The operation may have already finished, and another may have started since.
-                        if self.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        let active = id == self.rclone_monitor_generation
+                            && self.operation.is_cloud_active()
+                            && self.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed);
+                        if error.is_some() && self.exiting {
+                            // Cancel the exit so the user sees that Rclone may still be running.
+                            self.exiting = false;
+                            tasks.push(self.close_specific_modal(modal::Kind::Exiting));
+                        }
+                        if active {
                             self.go_idle();
                             tasks.push(self.close_specific_modal(modal::Kind::ConfirmCloudSync));
                         }
@@ -4824,7 +4838,7 @@ mod tests {
         assert!(matches!(app.operation, Operation::Cloud { cancelling: true, .. }));
         assert!(matches!(
             receiver.next().now_or_never(),
-            Some(Some(rclone_monitor::Input::Cancel)),
+            Some(Some(rclone_monitor::Input::Cancel(0))),
         ));
     }
 
@@ -5684,20 +5698,23 @@ mod tests {
         });
 
         // Data updates progress, increments cloud_changes, and appends sorted changes to modal.
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Data(vec![
-            RcloneProcessEvent::Progress {
-                current: 50.0,
-                max: 200.0,
-            },
-            RcloneProcessEvent::Change(CloudChange {
-                path: "b.sav".to_string(),
-                change: ScanChange::New,
-            }),
-            RcloneProcessEvent::Change(CloudChange {
-                path: "a.sav".to_string(),
-                change: ScanChange::Different,
-            }),
-        ])));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Data(
+            0,
+            vec![
+                RcloneProcessEvent::Progress {
+                    current: 50.0,
+                    max: 200.0,
+                },
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "b.sav".to_string(),
+                    change: ScanChange::New,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "a.sav".to_string(),
+                    change: ScanChange::Different,
+                }),
+            ],
+        )));
         assert_eq!(app.progress.current, 50.0);
         assert_eq!(app.progress.max, 200.0);
         assert_eq!(app.operation.cloud_changes(), 2);
@@ -5723,7 +5740,7 @@ mod tests {
         );
 
         // Succeeded on standalone preview transitions modal to Previewed and resets operation/progress.
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded(0)));
         assert!(app.operation.idle());
         assert!(!app.progress.visible());
         assert!(matches!(
@@ -5735,6 +5752,7 @@ mod tests {
         ));
 
         // Succeeded with no changes transitions Previewing -> NoChanges; Syncing with changes -> Synced.
+        app.operation = Operation::new_cloud(SyncDirection::Upload, Finality::Preview);
         app.modals = vec![Modal::ConfirmCloudSync {
             local: "/local".to_string(),
             cloud: "cloud".to_string(),
@@ -5743,7 +5761,7 @@ mod tests {
             page: 0,
             state: CloudModalState::Previewing,
         }];
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded(0)));
         assert!(matches!(
             app.modals.last(),
             Some(Modal::ConfirmCloudSync {
@@ -5752,6 +5770,7 @@ mod tests {
             }),
         ));
 
+        app.operation = Operation::new_cloud(SyncDirection::Upload, Finality::Final);
         app.modals = vec![Modal::ConfirmCloudSync {
             local: "/local".to_string(),
             cloud: "cloud".to_string(),
@@ -5763,7 +5782,7 @@ mod tests {
             page: 0,
             state: CloudModalState::Syncing,
         }];
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded(0)));
         assert!(matches!(
             app.modals.last(),
             Some(Modal::ConfirmCloudSync {
@@ -5776,7 +5795,7 @@ mod tests {
         app.modals.clear();
         app.operation = Operation::new_backup(Finality::Final, None);
         app.operation.update_integrated_cloud(Finality::Preview);
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded(0)));
         assert!(!app.operation.integrated_checking_cloud());
         assert!(app.operation.should_sync_cloud_after());
         assert!(app.operation.errors().unwrap().is_empty());
@@ -5784,13 +5803,14 @@ mod tests {
 
         app.operation = Operation::new_backup(Finality::Final, None);
         app.operation.update_integrated_cloud(Finality::Preview);
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Data(vec![
-            RcloneProcessEvent::Change(CloudChange {
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Data(
+            0,
+            vec![RcloneProcessEvent::Change(CloudChange {
                 path: "conflict.sav".to_string(),
                 change: ScanChange::Different,
-            }),
-        ])));
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+            })],
+        )));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded(0)));
         assert!(!app.operation.integrated_checking_cloud());
         assert!(!app.operation.should_sync_cloud_after());
         assert_eq!(app.operation.errors(), Some(&vec![Error::CloudConflict]));
@@ -5798,7 +5818,7 @@ mod tests {
         // Integrated cloud sync after Backup finishes and returns to Idle.
         app.operation = Operation::new_backup(Finality::Final, None);
         app.operation.update_integrated_cloud(Finality::Final);
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded(0)));
         assert!(app.operation.idle());
 
         // Failed on standalone sync goes idle, closes ConfirmCloudSync, and shows an Error modal.
@@ -5815,7 +5835,10 @@ mod tests {
             page: 0,
             state: CloudModalState::Syncing,
         }];
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Failed(cmd_err.clone())));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Failed(
+            0,
+            cmd_err.clone(),
+        )));
         assert!(app.operation.idle());
         assert_eq!(
             app.modals,
@@ -5828,7 +5851,10 @@ mod tests {
         app.modals.clear();
         app.operation = Operation::new_backup(Finality::Final, None);
         app.operation.update_integrated_cloud(Finality::Preview);
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Failed(cmd_err.clone())));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Failed(
+            0,
+            cmd_err.clone(),
+        )));
         assert!(!app.operation.idle());
         assert!(!app.operation.integrated_checking_cloud());
         assert_eq!(
@@ -5851,7 +5877,7 @@ mod tests {
             },
         ];
         let _ = app.update(Message::CancelOperation);
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(None)));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(0, None)));
         assert!(app.operation.idle());
         assert_eq!(app.modals, vec![Modal::NoMissingRoots]);
 
@@ -5864,9 +5890,29 @@ mod tests {
         app.operation = Operation::new_cloud(SyncDirection::Upload, Finality::Final);
         app.modals.clear();
         let _ = app.update(Message::CancelOperation);
-        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(Some(
-            unstopped.clone(),
-        ))));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(
+            0,
+            Some(unstopped.clone()),
+        )));
+        assert!(app.operation.idle());
+        assert_eq!(
+            app.modals,
+            vec![Modal::Error {
+                variant: Error::UnableToSynchronizeCloud(unstopped.clone()),
+            }],
+        );
+        app.modals.clear();
+
+        // If Rclone could not be stopped while exiting, abort the exit and show the error.
+        app.operation = Operation::new_cloud(SyncDirection::Upload, Finality::Final);
+        app.exiting = true;
+        app.modals = vec![Modal::Exiting];
+        let _ = app.update(Message::CancelOperation);
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(
+            0,
+            Some(unstopped.clone()),
+        )));
+        assert!(!app.exiting);
         assert!(app.operation.idle());
         assert_eq!(
             app.modals,
@@ -5881,7 +5927,10 @@ mod tests {
             program: "rclone".to_string(),
             args: vec!["sync".to_string()],
         };
-        for event in [rclone_monitor::Event::Succeeded, rclone_monitor::Event::Failed(cmd_err)] {
+        for event in [
+            rclone_monitor::Event::Succeeded(0),
+            rclone_monitor::Event::Failed(0, cmd_err),
+        ] {
             app.operation = Operation::new_backup(Finality::Final, None);
             app.operation.update_integrated_cloud(Finality::Preview);
             let _ = app.update(Message::CancelOperation);
@@ -5889,10 +5938,23 @@ mod tests {
             assert!(app.operation.idle());
             assert!(!app.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed));
 
-            // The monitor still acknowledges the cancellation, but that must not stop the next operation.
+            // A stale cancellation acknowledgement must not idle a new non-cloud operation being cancelled.
             app.operation = Operation::new_backup(Finality::Final, None);
-            let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(None)));
+            let _ = app.update(Message::CancelOperation);
+            let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(0, None)));
             assert!(!app.operation.idle());
+            assert!(app.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed));
+            app.go_idle();
+
+            // Nor must a stale cancellation from an earlier generation idle a newer cloud operation being cancelled.
+            app.rclone_monitor_generation = 1;
+            app.operation = Operation::new_cloud(SyncDirection::Upload, Finality::Final);
+            let _ = app.update(Message::CancelOperation);
+            let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Cancelled(0, None)));
+            assert!(!app.operation.idle());
+            assert!(app.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed));
+            app.go_idle();
+            app.rclone_monitor_generation = 0;
         }
     }
 
@@ -5932,7 +5994,7 @@ mod tests {
         let _ = app.update(Message::CancelOperation);
         assert!(matches!(
             receiver.next().now_or_never(),
-            Some(Some(rclone_monitor::Input::Cancel)),
+            Some(Some(rclone_monitor::Input::Cancel(0))),
         ));
 
         // `go_idle` resets all transient operation state and closes only ActiveScanGames.

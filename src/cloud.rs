@@ -81,6 +81,7 @@ pub struct RcloneProcess {
     /// Returns the retained warnings and errors once Rclone closes its output.
     reader: Option<std::thread::JoinHandle<VecDeque<String>>>,
     output_closed: bool,
+    kill_attempted: bool,
 }
 
 impl RcloneProcess {
@@ -118,6 +119,7 @@ impl RcloneProcess {
             events,
             reader: None,
             output_closed: false,
+            kill_attempted: false,
         };
         // If the thread can't start, dropping the process stops Rclone.
         process.reader =
@@ -129,27 +131,38 @@ impl RcloneProcess {
     pub fn events(&mut self, timeout: Duration) -> Vec<RcloneProcessEvent> {
         if self.output_closed {
             // Rclone is about to exit, so avoid checking again immediately.
-            std::thread::sleep(timeout);
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout);
+            }
             return vec![];
         }
 
         let mut events = vec![];
-        let mut next = self.events.recv_timeout(timeout);
-        loop {
-            match next {
-                Ok(event) => {
-                    events.push(event);
-                    if events.len() >= MAX_EVENTS_PER_CHECK {
-                        break;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+        let first = if timeout.is_zero() {
+            self.events.try_recv().map_err(|e| match e {
+                mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+            })
+        } else {
+            self.events.recv_timeout(timeout)
+        };
+        match first {
+            Ok(event) => events.push(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => return events,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.output_closed = true;
+                return events;
+            }
+        }
+        while events.len() < MAX_EVENTS_PER_CHECK {
+            match self.events.try_recv() {
+                Ok(event) => events.push(event),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
                     self.output_closed = true;
                     break;
                 }
             }
-            next = self.events.recv_timeout(Duration::ZERO);
         }
 
         if !events.is_empty() {
@@ -324,12 +337,15 @@ impl RcloneProcess {
 
     /// Stop Rclone if it is still running, and wait for it to exit so that it is cleaned up.
     pub fn kill(&mut self) -> Result<(), std::io::Error> {
+        self.kill_attempted = true;
         let res = match self.child.try_wait() {
             Ok(Some(_)) => Ok(()),
-            Ok(None) => self
-                .child
-                .kill()
-                .and_then(|_| Self::wait_for_exit(&mut self.child, KILL_TIMEOUT)),
+            Ok(None) => match self.child.kill() {
+                Ok(()) => Self::wait_for_exit(&mut self.child, KILL_TIMEOUT),
+                // The child may have exited between `try_wait` and `kill`.
+                Err(_) if matches!(self.child.try_wait(), Ok(Some(_))) => Ok(()),
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         };
         if let Err(e) = &res {
@@ -364,8 +380,10 @@ impl RcloneProcess {
 
 impl Drop for RcloneProcess {
     fn drop(&mut self) {
-        // Don't leave Rclone running when a sync is cancelled or abandoned.
-        let _ = self.kill();
+        if !self.kill_attempted {
+            // Don't leave Rclone running when a sync is cancelled or abandoned.
+            let _ = self.kill();
+        }
     }
 }
 
@@ -1510,13 +1528,35 @@ backups:
                 process.events(Duration::from_millis(100))
             );
             assert!(process.succeeded().is_none());
+            assert!(!process.kill_attempted);
             process.kill().unwrap();
+            assert!(process.kill_attempted);
             assert!(start.elapsed() < Duration::from_secs(30), "{mode}");
 
             // Killing waits for the process, so it has already exited and been cleaned up.
             let status = process.child.try_wait().unwrap();
             assert!(status.is_some_and(|x| !x.success()), "{mode}");
         }
+    }
+
+    #[test]
+    fn rclone_process_kill_succeeds_after_exit_and_zero_timeout_polls_without_blocking() {
+        let mut process = launch_fake_rclone("success");
+        process.child.wait().unwrap();
+        // Calling kill/stop after the child has already exited should succeed cleanly.
+        assert!(process.stop().is_ok());
+        assert!(process.kill_attempted);
+
+        // Drain all buffered events with zero timeout until output closes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut total = 0;
+        while !process.output_closed {
+            assert!(std::time::Instant::now() < deadline, "Rclone output did not close");
+            total += process.events(Duration::ZERO).len();
+        }
+        assert_eq!(1000, total);
+        assert!(process.events(Duration::ZERO).is_empty());
+        assert!(matches!(process.succeeded(), Some(Ok(()))));
     }
 
     #[test]
@@ -1846,25 +1886,25 @@ pub mod rclone_monitor {
     #[derive(Debug, Clone)]
     pub enum Event {
         Ready(mpsc::Sender<Input>),
-        Data(Vec<RcloneProcessEvent>),
-        Succeeded,
-        Failed(CommandError),
+        Data(u64, Vec<RcloneProcessEvent>),
+        Succeeded(u64),
+        Failed(u64, CommandError),
         /// Includes an error if Rclone could not be stopped.
-        Cancelled(Option<CommandError>),
+        Cancelled(u64, Option<CommandError>),
     }
 
     #[derive(Debug)]
     pub enum Input {
-        Process(RcloneProcess),
+        Process(u64, RcloneProcess),
         Tick,
-        Cancel,
+        Cancel(u64),
     }
 
     enum State {
         Starting,
         Ready {
             receiver: mpsc::Receiver<Input>,
-            process: Option<RcloneProcess>,
+            process: Option<(u64, RcloneProcess)>,
             interval: tokio::time::Interval,
         },
     }
@@ -1902,18 +1942,19 @@ pub mod rclone_monitor {
                         );
 
                         match input {
-                            Input::Process(new_process) => {
-                                if let Some(old) = process.replace(new_process) {
+                            Input::Process(id, new_process) => {
+                                if let Some((_, old)) = process.replace((id, new_process)) {
                                     // Dropping the process stops Rclone and waits for it to exit.
                                     let _ = tokio::task::spawn_blocking(move || drop(old)).await;
                                 }
                             }
                             Input::Tick => {
-                                if let Some(proc) = process.as_mut() {
+                                if let Some((id, proc)) = process.as_mut() {
+                                    let id = *id;
                                     let events = proc.events(std::time::Duration::ZERO);
                                     if !events.is_empty() {
                                         return Some((
-                                            Event::Data(events),
+                                            Event::Data(id, events),
                                             State::Ready {
                                                 receiver,
                                                 process,
@@ -1925,7 +1966,7 @@ pub mod rclone_monitor {
                                         match outcome {
                                             Ok(_) => {
                                                 return Some((
-                                                    Event::Succeeded,
+                                                    Event::Succeeded(id),
                                                     State::Ready {
                                                         receiver,
                                                         process: None,
@@ -1935,7 +1976,7 @@ pub mod rclone_monitor {
                                             }
                                             Err(e) => {
                                                 return Some((
-                                                    Event::Failed(e),
+                                                    Event::Failed(id, e),
                                                     State::Ready {
                                                         receiver,
                                                         process: None,
@@ -1947,20 +1988,20 @@ pub mod rclone_monitor {
                                     }
                                 }
                             }
-                            Input::Cancel => {
-                                let error = match process.take() {
+                            Input::Cancel(cancel_id) => {
+                                let error = match process.take_if(|(id, _)| *id == cancel_id) {
                                     // Stopping Rclone waits for it to exit, which can block.
-                                    Some(mut proc) => tokio::task::spawn_blocking(move || proc.stop().err())
+                                    Some((_, mut proc)) => tokio::task::spawn_blocking(move || proc.stop().err())
                                         .await
                                         .ok()
                                         .flatten(),
                                     None => None,
                                 };
                                 return Some((
-                                    Event::Cancelled(error),
+                                    Event::Cancelled(cancel_id, error),
                                     State::Ready {
                                         receiver,
-                                        process: None,
+                                        process,
                                         interval,
                                     },
                                 ));

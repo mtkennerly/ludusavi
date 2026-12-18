@@ -1728,8 +1728,9 @@ fn sync_cloud(
     let mut changes = vec![];
     loop {
         if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Err(e) = process.kill() {
-                eprintln!("Unable to stop Rclone: {e:?}");
+            progress_bar.finish_and_clear();
+            if let Err(e) = process.stop() {
+                eprintln!("{}", TRANSLATOR.handle_error(&Error::UnableToSynchronizeCloud(e)));
             }
             std::process::exit(1);
         }
