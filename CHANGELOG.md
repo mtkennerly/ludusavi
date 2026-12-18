@@ -82,6 +82,16 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/686))
   * When a cloud sync fails, any underlying error message from Rclone is now shown.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/693))
+  * Cancelling a cloud sync, including with Ctrl-C in the CLI,
+    could wait until Rclone printed more output,
+    which might not happen until the sync finished.
+    Rclone is now stopped right away.
+    If Rclone cannot be stopped, Ludusavi now reports that it may still be running.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/695))
+  * If Rclone printed several changes just before finishing,
+    Ludusavi could miss some of them.
+    This could hide a cloud conflict before a backup, which would then upload anyway.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/695))
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
