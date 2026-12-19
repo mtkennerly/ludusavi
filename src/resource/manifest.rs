@@ -523,13 +523,22 @@ impl Manifest {
         app_dir().joined("cache/manifest.bin")
     }
 
-    fn cache_key(content: &str) -> String {
+    fn cache_key(content: &[u8]) -> String {
         use sha1::Digest;
-        format!("{}:{:x}", env!("CARGO_PKG_VERSION"), sha1::Sha1::digest(content))
+        format!(
+            "{}:{}:{:x}",
+            env!("CARGO_PKG_VERSION"),
+            env!("LUDUSAVI_MANIFEST_SCHEMA_HASH"),
+            sha1::Sha1::digest(content)
+        )
     }
 
     fn save_cache_for_content(cache_path: &StrictPath, content: &str, manifest: Manifest) -> Manifest {
-        if let Err(e) = Self::save_cache(cache_path, &Self::cache_key(content), &manifest) {
+        Self::save_cache_with_key(cache_path, &Self::cache_key(content.as_bytes()), manifest)
+    }
+
+    fn save_cache_with_key(cache_path: &StrictPath, key: &str, manifest: Manifest) -> Manifest {
+        if let Err(e) = Self::save_cache(cache_path, key, &manifest) {
             log::warn!("Unable to write manifest cache: {cache_path:?} - {e}");
         }
         manifest
@@ -539,8 +548,8 @@ impl Manifest {
         if !path.exists() {
             return Ok(Self::default().initialize());
         }
-        let content = Self::load_raw(path)?;
-        let key = Self::cache_key(&content);
+        let raw = path.as_std_path_buf().and_then(std::fs::read)?;
+        let key = Self::cache_key(&raw);
         if let Ok(bytes) = cache_path.as_std_path_buf().and_then(std::fs::read)
             && let Some(body) = bytes
                 .strip_prefix(key.as_bytes())
@@ -550,8 +559,9 @@ impl Manifest {
             return Ok(manifest);
         }
 
+        let content = String::from_utf8(raw)?;
         let manifest = Self::load_from_string(&content)?;
-        Ok(Self::save_cache_for_content(cache_path, &content, manifest))
+        Ok(Self::save_cache_with_key(cache_path, &key, manifest))
     }
 
     /// Readers must never see a partial or mixed file, so publish a complete temporary file by rename.
@@ -1145,6 +1155,10 @@ game:
         let expected = Manifest::load_from_string("game: {}\n").unwrap();
 
         cache.write_with_content("{").unwrap();
+        assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
+
+        let stale = Manifest::load_from_string("stale: {}\n").unwrap();
+        Manifest::save_cache(&cache, "0.0.0:0000000000000000:deadbeef", &stale).unwrap();
         assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
 
         std::fs::remove_file(cache.as_std_path_buf().unwrap()).unwrap();
@@ -2393,7 +2407,7 @@ secondary-game:
         assert!(cache.exists());
 
         let (key, stored) = decode_cache(&std::fs::read(cache.as_std_path_buf().unwrap()).unwrap());
-        assert_eq!(Manifest::cache_key(content), key);
+        assert_eq!(Manifest::cache_key(content.as_bytes()), key);
         assert_eq!(parsed, stored);
         assert_eq!(parsed, Manifest::load_cached(&yaml, &cache).unwrap());
     }
