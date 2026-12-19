@@ -592,6 +592,7 @@ impl Translator {
         decision: &OperationStepDecision,
         duplicated: bool,
         change: ScanChange,
+        failed: bool,
     ) -> String {
         let mut labels = vec![];
         match change {
@@ -602,6 +603,9 @@ impl Translator {
                 labels.push(format!("[{}]", crate::lang::CHANGE_SYMBOL));
             }
             ScanChange::Removed | ScanChange::Same | ScanChange::Unknown => (),
+        }
+        if failed {
+            labels.push(self.label_failed());
         }
         if *decision == OperationStepDecision::Ignored {
             labels.push(self.label_ignored());

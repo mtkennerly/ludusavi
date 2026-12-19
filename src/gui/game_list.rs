@@ -707,11 +707,11 @@ impl GameList {
     ) {
         let game_name = scan_info.game_name.clone();
         let index = self.find_game(&game_name);
-        let scanned = scan_info.found_anything();
+        let scanned = scan_info.can_report_game_with_result(backup_info.as_ref());
 
         match index {
             Some(i) => {
-                if scan_info.can_report_game_with_result(backup_info.as_ref()) {
+                if scanned {
                     let entry = &mut self.entries[i];
 
                     entry.scan_info = scan_info;
@@ -1727,5 +1727,54 @@ mod tests {
                 game_filter::Manifest::new(manifest::Source::Secondary("sec-b".to_string())),
             ]
         );
+    }
+
+    #[test]
+    fn update_game_marks_aborted_empty_restore_as_scanned_and_visible() {
+        let mut config = Config::default();
+        config.scan.show_unscanned_games = false;
+        let sort = Sort::default();
+        let detector = DuplicateDetector::default();
+        let manifest = Manifest::default();
+        let mut list = GameList::default();
+
+        let scan_info = ScanInfo {
+            game_name: "RegOnly".to_string(),
+            backup: Some(Backup::Full(FullBackup::default())),
+            ..Default::default()
+        };
+        let backup_info = BackupInfo {
+            discarded: true,
+            ..Default::default()
+        };
+
+        list.update_game(
+            scan_info.clone(),
+            Some(backup_info.clone()),
+            &sort,
+            &detector,
+            &HashSet::new(),
+            None,
+            &config,
+            ScanKind::Restore,
+        );
+
+        assert_eq!(list.entries.len(), 1);
+        assert!(list.entries[0].scanned);
+        assert!(list.filter_game(&list.entries[0], ScanKind::Restore, &config, &manifest, &detector, None,));
+
+        // Re-updating the existing entry keeps it rather than removing it.
+        list.update_game(
+            scan_info,
+            Some(backup_info),
+            &sort,
+            &detector,
+            &HashSet::new(),
+            None,
+            &config,
+            ScanKind::Restore,
+        );
+        assert_eq!(list.entries.len(), 1);
+        assert!(list.entries[0].scanned);
     }
 }

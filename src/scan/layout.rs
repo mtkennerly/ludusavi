@@ -1118,7 +1118,9 @@ impl GameLayout {
                 let diff_reg = self.registry_content_in(&diff.name, &diff.format());
                 if diff_reg.is_some() {
                     diff_reg
-                } else if diff.omits_registry() {
+                } else if diff.registry.is_some() {
+                    // Either the differential explicitly omitted the registry or declared its own
+                    // (which is missing/unreadable); don't fall back to older data from the full backup.
                     None
                 } else {
                     self.registry_content_in(&full.name, &full.format())
@@ -1145,9 +1147,9 @@ impl GameLayout {
                 let mut archive = zip::ZipArchive::new(handle).ok()?;
 
                 for format in registry::Format::ALL {
-                    if let Ok(mut file) = archive.by_name(format.filename()) {
+                    if let Ok(file) = archive.by_name(format.filename()) {
                         let mut buffer = vec![];
-                        std::io::copy(&mut file, &mut buffer).ok()?;
+                        Self::read_zip_member(file, &mut buffer).ok()?;
                         let content = String::from_utf8(buffer).ok()?;
 
                         return registry::Hives::deserialize(&content, *format);
@@ -2203,20 +2205,34 @@ impl GameLayout {
             }
         }
 
-        for (scan_key, expected) in checked {
-            if failed_files.contains_key(scan_key) {
+        for file in checked {
+            if failed_files.contains_key(file.scan_key) {
                 continue;
             }
-            match scan.found_files[scan_key].effective(scan_key).try_sha1() {
-                Ok(hash) if hash == expected => {}
-                Ok(_) => {
+            match file.target.try_sha1() {
+                Ok(hash) if hash == file.expected_hash => {}
+                Ok(hash) => {
+                    log::error!(
+                        "[{}] restored file checksum mismatch: {:?} -> {:?} (expected {}, got {})",
+                        self.mapping.name,
+                        file.scan_key,
+                        file.target,
+                        file.expected_hash,
+                        hash,
+                    );
                     failed_files.insert(
-                        scan_key.clone(),
+                        file.scan_key.clone(),
                         BackupError::Raw("Restored file checksum mismatch".into()),
                     );
                 }
                 Err(e) => {
-                    failed_files.insert(scan_key.clone(), BackupError::Raw(e.to_string()));
+                    log::error!(
+                        "[{}] failed to verify restored file: {:?} -> {:?} | {e}",
+                        self.mapping.name,
+                        file.scan_key,
+                        file.target,
+                    );
+                    failed_files.insert(file.scan_key.clone(), BackupError::Raw(e.to_string()));
                 }
             }
         }
@@ -2497,38 +2513,28 @@ impl GameLayout {
         let Some((full, diff)) = self.find_by_id(&backup_id) else {
             return false;
         };
-        // A differential doesn't use the parent files that it replaces. Other backups
-        // still need them, so they have to exist, but they don't have to be intact.
         self.validate_files(
             &full.name,
             full.format(),
-            full.files
-                .keys()
-                .map(|path| (path, diff.is_none_or(|diff| !diff.files.contains_key(path)))),
-            full.registry
-                .hash
-                .is_some()
-                .then(|| diff.is_none_or(|diff| diff.registry.is_none())),
+            full.files.keys(),
+            full.registry.hash.is_some(),
         ) && diff.is_none_or(|diff| {
             diff.only_inherits_and_overrides()
                 || self.validate_files(
                     &diff.name,
                     diff.format(),
-                    diff.files
-                        .iter()
-                        .filter_map(|(path, file)| file.as_ref().map(|_| (path, true))),
-                    diff.registry.as_ref().and_then(|reg| reg.hash.as_ref()).map(|_| true),
+                    diff.files.iter().filter_map(|(path, file)| file.as_ref().map(|_| path)),
+                    diff.registry.as_ref().is_some_and(|reg| reg.hash.is_some()),
                 )
         })
     }
 
-    /// Each file and the registry is paired with whether to check its content, not just that it exists.
     fn validate_files<'a>(
         &self,
         name: &str,
         format: BackupFormat,
-        files: impl Iterator<Item = (&'a String, bool)>,
-        registry: Option<bool>,
+        files: impl Iterator<Item = &'a String>,
+        has_registry: bool,
     ) -> bool {
         let folder = self.path.joined(name);
         let mut archive = match format {
@@ -2538,23 +2544,23 @@ impl GameLayout {
                 None => return false,
             },
         };
-        for (file, check_content) in files {
+        for file in files {
             let original = StrictPath::new(file);
             if let Some(archive) = &mut archive {
                 let stored = self.mapping.game_file_for_zip_immutable(&original);
                 let Ok(member) = archive.by_name(&stored) else {
                     return false;
                 };
-                if check_content && Self::read_zip_member(member, &mut std::io::sink()).is_err() {
+                if Self::read_zip_member(member, &mut std::io::sink()).is_err() {
                     return false;
                 }
             } else if !self.mapping.game_file_immutable(&self.path, &original, name).is_file() {
                 return false;
             }
         }
-        let Some(check_content) = registry else {
+        if !has_registry {
             return true;
-        };
+        }
         match &mut archive {
             None => registry::Format::ALL
                 .iter()
@@ -2562,7 +2568,7 @@ impl GameLayout {
             Some(archive) => registry::Format::ALL.iter().any(|f| {
                 archive
                     .by_name(f.filename())
-                    .is_ok_and(|member| !check_content || Self::read_zip_member(member, &mut std::io::sink()).is_ok())
+                    .is_ok_and(|member| Self::read_zip_member(member, &mut std::io::sink()).is_ok())
             }),
         }
     }
@@ -2617,28 +2623,18 @@ impl GameLayout {
         Ok(hives)
     }
 
-    /// Read every file that a restore would use before it changes any live data.
-    /// Returns the hash that each enabled file should have afterward.
+    /// Read every file that a restore would write before it changes any live data.
+    /// Returns the hash that each restored file should have afterward.
     fn check_restore_files<'a>(
         &self,
         scan: &'a ScanInfo,
         containers: &mut HashMap<StrictPath, zip::ZipArchive<std::fs::File>>,
-    ) -> Result<Vec<(&'a StrictPath, String)>, AnyError> {
+    ) -> Result<Vec<CheckedRestoreFile<'a>>, AnyError> {
         use sha1::Digest;
-
-        // Nothing would be written, so there is nothing to protect.
-        if !scan.found_files.values().any(|x| x.change().is_changed() && !x.ignored) {
-            return Ok(vec![]);
-        }
 
         let mut checked = vec![];
         for (key, file) in &scan.found_files {
-            if file.ignored {
-                continue;
-            }
-            if !file.change().is_changed() {
-                // Restoring another file could still affect this one through a link.
-                checked.push((key, file.hash.clone()));
+            if !file.change().is_changed() || file.ignored {
                 continue;
             }
             let mut digest = sha1::Sha1::new();
@@ -2655,17 +2651,27 @@ impl GameLayout {
                     .and_then(|mut x| std::io::copy(&mut x, &mut digest))
                     .map_err(|e| format!("{}: {e}", key.render()))?;
             }
-            let hash = format!("{:x}", digest.finalize());
-            if !file.hash.is_empty() && hash != file.hash {
+            let expected_hash = format!("{:x}", digest.finalize());
+            if !file.hash.is_empty() && expected_hash != file.hash {
                 // The mapping records the hash from the backup's scan. If the file changed
                 // before it was copied, then the backup is intact, but the hash is stale.
                 log::warn!("[{}] backup file does not match mapping: {key:?}", self.mapping.name);
             }
-            checked.push((key, hash));
+            checked.push(CheckedRestoreFile {
+                scan_key: key,
+                target: file.effective(key),
+                expected_hash,
+            });
         }
 
         Ok(checked)
     }
+}
+
+struct CheckedRestoreFile<'a> {
+    scan_key: &'a StrictPath,
+    target: &'a StrictPath,
+    expected_hash: String,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -6025,6 +6031,13 @@ children: []
                                 registry: Some(IndividualMappingRegistry { hash: None }),
                                 ..Default::default()
                             },
+                            DifferentialBackup {
+                                name: s("backup-missing-override-diff"),
+                                registry: Some(IndividualMappingRegistry {
+                                    hash: diff_hives.sha1(registry::Format::Reg),
+                                }),
+                                ..Default::default()
+                            },
                         ]),
                         ..Default::default()
                     }]),
@@ -6042,6 +6055,10 @@ children: []
             assert_eq!(
                 None,
                 diff_layout.registry_content(&BackupId::Named(s("backup-omit-diff"))),
+            );
+            assert_eq!(
+                None,
+                diff_layout.registry_content(&BackupId::Named(s("backup-missing-override-diff"))),
             );
         }
 
@@ -7584,22 +7601,7 @@ backups:
         }
 
         #[test]
-        fn verify_unchanged_files_that_share_storage_with_a_restored_file() {
-            let tmp = tempfile::tempdir().unwrap();
-            let (mut layout, a, b) = two_file_zip(&StrictPath::from(tmp.path()));
-            b.remove().unwrap();
-            std::fs::hard_link(a.as_std_path_buf().unwrap(), b.as_std_path_buf().unwrap()).unwrap();
-
-            // Only `b` differs, but restoring it also overwrites `a`.
-            let scan = scan_latest(&mut layout, &Default::default());
-            let info = layout.restore(&scan, &Default::default());
-            assert_eq!(1, info.failed_files.len());
-            let key = info.failed_files.keys().next().unwrap();
-            assert_eq!(&a, scan.found_files[key].effective(key));
-        }
-
-        #[test]
-        fn validating_a_differential_only_needs_replaced_parent_files_to_exist() {
+        fn validating_a_differential_checks_all_parent_files_while_restore_only_checks_used_ones() {
             let tmp = tempfile::tempdir().unwrap();
             let (mut layout, a, b) = two_file_zip(&StrictPath::from(tmp.path()));
             let archive = layout.path.joined(&layout.mapping.backups[0].name);
@@ -7616,17 +7618,26 @@ backups:
             });
             let full = BackupId::Named(full.name.clone());
 
-            for (payload, differential_valid) in [(b"alpha payload", true), (b"bravo payload", false)] {
+            for (payload, restore_succeeds) in [(b"alpha payload", true), (b"bravo payload", false)] {
                 let mut bytes = original.clone();
                 let at = bytes.windows(13).position(|w| w == payload).unwrap();
                 bytes[at] ^= 1;
                 write_file(&archive, &bytes);
+                // Validation checks the full archive because the whole game folder is synced to the cloud.
                 assert!(!layout.validate(full.clone()));
-                assert_eq!(differential_valid, layout.validate(BackupId::Latest));
+                assert!(!layout.validate(BackupId::Latest));
+
+                // Restoring the differential only needs the parent files that it inherits.
+                write_file(&a, b"live a");
+                write_file(&b, b"live b");
+                let scan = scan_latest(&mut layout, &Default::default());
+                assert_eq!(
+                    restore_succeeds,
+                    layout.restore(&scan, &Default::default()).successful()
+                );
             }
 
-            // The whole game folder is synced to the cloud, so a file that's missing here
-            // could be deleted there, even if only older backups need it.
+            // A missing replaced parent file also fails validation.
             let mut zip = zip::ZipWriter::new(archive.create().unwrap());
             let options = zip::write::FileOptions::<()>::default();
             zip.start_file(layout.mapping.game_file_for_zip_immutable(&b), options)

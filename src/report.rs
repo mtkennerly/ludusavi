@@ -331,18 +331,16 @@ impl Reporter {
         let mut successful = !aborted;
         match self {
             Self::Standard { parts, status, .. } => {
+                let header_failed = aborted
+                    && backup_info.is_some_and(|info| info.failed_files.is_empty() && info.failed_registry.is_empty());
                 parts.push(TRANSLATOR.cli_game_header(
                     name,
                     scan_info.sum_bytes(backup_info),
                     decision,
                     !duplicate_detector.is_game_duplicated(&scan_info.game_name).resolved(),
                     scan_info.overall_change(),
+                    header_failed,
                 ));
-                if aborted
-                    && backup_info.is_some_and(|info| info.failed_files.is_empty() && info.failed_registry.is_empty())
-                {
-                    parts.push(TRANSLATOR.label_failed());
-                }
                 for (scan_key, entry) in itertools::sorted(&scan_info.found_files) {
                     let entry_successful = backup_info
                         .as_ref()
@@ -2395,6 +2393,81 @@ Overall:
             "#
             .trim(),
             json.render(&StrictPath::new("/dev/null")),
+        );
+    }
+
+    #[test]
+    fn can_render_aborted_restore_without_scanned_items() {
+        let scan_info = ScanInfo {
+            game_name: s("foo"),
+            backup: Some(Backup::Full(Default::default())),
+            ..Default::default()
+        };
+        let backup_info = BackupInfo {
+            discarded: true,
+            ..Default::default()
+        };
+
+        let mut standard = Reporter::standard();
+        assert!(!standard.add_game(
+            "foo",
+            &scan_info,
+            Some(&backup_info),
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        ));
+        assert_eq!(
+            r#"
+foo [0 B] [FAILED]:
+
+Overall:
+  Games: 1
+  Size: 0 B
+  Location: /dev/null
+            "#
+            .trim(),
+            standard.render(&StrictPath::new(s("/dev/null"))),
+        );
+
+        let mut json = Reporter::json();
+        assert!(!json.add_game(
+            "foo",
+            &scan_info,
+            Some(&backup_info),
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        ));
+        assert_eq!(
+            r#"
+{
+  "errors": {
+    "someGamesFailed": true
+  },
+  "overall": {
+    "totalGames": 1,
+    "totalBytes": 0,
+    "processedGames": 1,
+    "processedBytes": 0,
+    "changedGames": {
+      "new": 0,
+      "different": 0,
+      "same": 0
+    }
+  },
+  "games": {
+    "foo": {
+      "decision": "Processed",
+      "change": "Unknown",
+      "files": {},
+      "registry": {}
+    }
+  }
+}
+            "#
+            .trim(),
+            json.render(&StrictPath::new(s("/dev/null"))),
         );
     }
 }

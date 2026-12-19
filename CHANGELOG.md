@@ -70,6 +70,10 @@
     Colliding folder names are now disambiguated with a numeric suffix.
     ([Contributed by dkxmercury](https://github.com/mtkennerly/ludusavi/pull/631))
   * Restoring from a zip backup with a missing entry would create or truncate the target file before checking whether the entry existed in the archive.
+  * Restoring a damaged backup could overwrite existing save data before reporting the problem.
+    Ludusavi now validates the backup before restoring and verifies the restored files afterward.
+    Validating backups also now checks zip checksums.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/696))
   * Validating a zip differential backup that only recorded file deletions would falsely report it as invalid.
   * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
   * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) as downgraded.
