@@ -148,6 +148,8 @@
     ([Contributed by MeowLuckly](https://github.com/mtkennerly/ludusavi/pull/673))
   * CLI: `find --lutris-id` now includes the Lutris ID in the unrecognized games error when no match is found.
 * Changed:
+  * Title normalization now replaces ` & ` with ` and ` (e.g. `Foo & Bar` will become `foo and bar`, `Foo&Bar`
+    does not change).
   * The Mac download is now packaged as `Ludusavi.app` for more standard integration.
     To use the CLI, run `Ludusavi.app/Contents/MacOS/Ludusavi` (or symlink it into your `PATH`).
     ([Contributed by marcodallagatta](https://github.com/mtkennerly/ludusavi/pull/642))
