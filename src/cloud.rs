@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::{BufRead, BufReader},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -11,7 +11,8 @@ use std::{
 use crate::{
     lang::TRANSLATOR,
     prelude::{
-        CommandError, CommandOutput, Error, Finality, Privacy, StrictPath, SyncDirection, run_command, stop_child,
+        CommandError, CommandOutput, Error, Finality, Privacy, StrictPath, SyncDirection, run_command_tracked,
+        stop_child,
     },
     resource::{
         ResourceFile, SaveableResourceFile,
@@ -470,6 +471,25 @@ impl Remote {
         }
     }
 
+    fn choose_id(&mut self, listed: &HashSet<String>, old: Option<&Remote>) {
+        let id = match self {
+            Self::Custom { .. } => return,
+            Self::Box { id }
+            | Self::Dropbox { id }
+            | Self::GoogleDrive { id }
+            | Self::OneDrive { id }
+            | Self::Ftp { id, .. }
+            | Self::Smb { id, .. }
+            | Self::WebDav { id, .. } => id,
+        };
+        let base = id.clone();
+        let mut suffix = 2;
+        while listed.contains(id.as_str()) || old.is_some_and(|old| old.id() == id) {
+            *id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+    }
+
     pub fn slug(&self) -> &str {
         match self {
             Self::Custom { .. } => "",
@@ -560,7 +580,10 @@ impl Remote {
     }
 
     pub fn generate_id() -> String {
-        format!("ludusavi-{}", chrono::Utc::now().timestamp())
+        use std::hash::{BuildHasher, RandomState};
+
+        let suffix = RandomState::new().hash_one(()) as u32;
+        format!("ludusavi-{}-{suffix:08x}", chrono::Utc::now().timestamp())
     }
 }
 
@@ -709,6 +732,13 @@ pub struct RemoteSetup {
     pub new: Remote,
 }
 
+#[derive(Clone, Debug)]
+pub struct RemoteCreation {
+    remote: Remote,
+    invoked: bool,
+    pub result: Result<(), CommandError>,
+}
+
 impl RemoteSetup {
     pub fn new(config: &Config, new: Remote) -> Self {
         Self {
@@ -718,25 +748,34 @@ impl RemoteSetup {
         }
     }
 
-    pub fn create(&self, cancel: &AtomicBool) -> Result<(), CommandError> {
-        Rclone::new(self.app.clone(), self.new.clone()).configure_remote(cancel)
+    pub fn create(&self, cancel: &AtomicBool) -> RemoteCreation {
+        let mut rclone = Rclone::new(self.app.clone(), self.new.clone());
+        let mut invoked = false;
+        let result = if self.new.needs_configuration() {
+            rclone.list_remotes(Some(cancel)).and_then(|listed| {
+                rclone.remote.choose_id(&listed, self.old.as_ref());
+                rclone.configure_remote(cancel, &mut invoked)
+            })
+        } else {
+            Ok(())
+        };
+        RemoteCreation {
+            remote: rclone.remote,
+            invoked,
+            result,
+        }
     }
 
     /// A successful save commits the replacement. Return false for a cancellation.
-    pub fn commit(
-        &self,
-        config: &mut Config,
-        result: Result<(), CommandError>,
-        cancel: &AtomicBool,
-    ) -> Result<bool, Error> {
-        if cancel.load(Ordering::Relaxed) && !matches!(result, Err(CommandError::Unstopped { .. })) {
+    pub fn commit(&self, config: &mut Config, created: &RemoteCreation, cancel: &AtomicBool) -> Result<bool, Error> {
+        if cancel.load(Ordering::Relaxed) && !matches!(created.result, Err(CommandError::Unstopped { .. })) {
             return Ok(false);
         }
-        result.map_err(Error::UnableToConfigureCloud)?;
+        created.result.clone().map_err(Error::UnableToConfigureCloud)?;
 
         let mut updated = config.clone();
-        updated.cloud.remote = Some(self.new.clone());
-        updated.try_save().map_err(|e| Error::UnableToSaveCloudConfig {
+        updated.cloud.remote = Some(created.remote.clone());
+        updated.save_atomically().map_err(|e| Error::UnableToSaveCloudConfig {
             path: Config::path(),
             why: e.to_string(),
         })?;
@@ -745,15 +784,30 @@ impl RemoteSetup {
     }
 
     /// Clean up the old remote after commit, or roll back only this attempt before commit.
-    pub fn finish(self, committed: bool) {
-        if self.old.as_ref().is_some_and(|old| old.id() == self.new.id()) {
+    pub fn finish(self, created: RemoteCreation, committed: bool) {
+        if self.old.as_ref().is_some_and(|old| old.id() == created.remote.id()) {
             return;
         }
-        let target = if committed { self.old } else { Some(self.new) };
-        if let Some(remote) = target
-            && let Err(e) = Rclone::new(self.app, remote).unconfigure_remote()
-        {
+        let target = if committed {
+            self.old
+        } else {
+            created.invoked.then_some(created.remote)
+        };
+        let Some(remote) = target.filter(Remote::needs_configuration) else {
+            return;
+        };
+        let rclone = Rclone::new(self.app, remote);
+        if let Err(e) = rclone.unconfigure_remote() {
             log::warn!("Unable to remove Rclone remote: {e:?}");
+        }
+        if committed {
+            match rclone.list_remotes(None) {
+                Ok(listed) if listed.contains(rclone.remote.id()) => {
+                    log::warn!("Unable to remove Rclone remote: {} is still listed", rclone.remote.id());
+                }
+                Err(e) => log::warn!("Unable to remove Rclone remote: could not verify deletion: {e:?}"),
+                Ok(_) => {}
+            }
         }
     }
 }
@@ -793,10 +847,20 @@ impl Rclone {
         success: &[i32],
         privacy: Privacy,
         cancel: Option<&AtomicBool>,
+        spawned: Option<&mut bool>,
     ) -> Result<CommandOutput, CommandError> {
         let args = self.args(args);
         let args: Vec<_> = args.iter().map(|x| x.as_str()).collect();
-        run_command(self.app.path.raw(), &args, success, privacy, cancel)
+        run_command_tracked(self.app.path.raw(), &args, success, privacy, cancel, spawned)
+    }
+
+    fn list_remotes(&self, cancel: Option<&AtomicBool>) -> Result<HashSet<String>, CommandError> {
+        let out = self.run(&["listremotes".into()], &[0], Privacy::Public, cancel, None)?;
+        Ok(out
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_suffix(':').map(str::to_owned))
+            .collect())
     }
 
     fn obscure(&self, credential: &str, cancel: &AtomicBool) -> Result<String, CommandError> {
@@ -805,11 +869,12 @@ impl Rclone {
             &[0],
             Privacy::Private,
             Some(cancel),
+            None,
         )?;
         Ok(out.stdout)
     }
 
-    pub fn configure_remote(&self, cancel: &AtomicBool) -> Result<(), CommandError> {
+    fn configure_remote(&self, cancel: &AtomicBool, invoked: &mut bool) -> Result<(), CommandError> {
         if !self.remote.needs_configuration() {
             return Ok(());
         }
@@ -848,7 +913,17 @@ impl Rclone {
             args.extend(config_args);
         }
 
-        self.run(&args, &[0], privacy, Some(cancel))?;
+        let output = self.run(&args, &[0], privacy, Some(cancel), Some(invoked))?;
+        // Rclone may exit successfully and print the new section even when it couldn't save it.
+        if !self.list_remotes(Some(cancel))?.contains(remote.id()) {
+            return Err(CommandError::Exited {
+                program: self.app.path.raw().to_string(),
+                args: args[..4].to_vec(),
+                code: output.code,
+                stdout: None,
+                stderr: (!output.stderr.is_empty()).then_some(output.stderr),
+            });
+        }
         Ok(())
     }
 
@@ -859,7 +934,7 @@ impl Rclone {
 
         let args = vec!["config".to_string(), "delete".to_string(), self.remote.id().to_string()];
 
-        self.run(&args, &[0], Privacy::Public, None)?;
+        self.run(&args, &[0], Privacy::Public, None, None)?;
         Ok(())
     }
 
@@ -1743,8 +1818,30 @@ backups:
         );
 
         // Custom remote needs_configuration() == false, so configure/unconfigure are no-ops.
-        assert!(rclone.configure_remote(&AtomicBool::new(false)).is_ok());
+        assert!(rclone.configure_remote(&AtomicBool::new(false), &mut false).is_ok());
         assert!(rclone.unconfigure_remote().is_ok());
+    }
+
+    #[test]
+    fn choosing_a_remote_id_skips_unlisted_old_id_and_taken_suffixes() {
+        let old = Remote::Box { id: "a".into() };
+        let mut new = old.clone();
+        new.choose_id(&HashSet::from(["a-2".into(), "a-3".into()]), Some(&old));
+        assert_eq!("a-4", new.id());
+    }
+
+    #[test]
+    fn generated_remote_ids_differ_in_the_same_second() {
+        let pattern = regex::Regex::new(r"^ludusavi-([0-9]+)-[0-9a-f]{8}$").unwrap();
+        let mut first = Remote::generate_id();
+        loop {
+            let second = Remote::generate_id();
+            if pattern.captures(&first).unwrap()[1] == pattern.captures(&second).unwrap()[1] {
+                assert_ne!(first, second);
+                break;
+            }
+            first = second;
+        }
     }
 
     #[test]

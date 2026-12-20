@@ -153,6 +153,8 @@ fn fake_rclone() {
 }
 
 const PERSONAL: &str = "[personal]\r\ntype = local\r\n# keep this exactly\r\n";
+const COLLISION: &str = "[ludusavi-2]\r\ntype = webdav\r\nurl = https://example.org\r\n";
+pub const SUFFIXED: &str = "[ludusavi-2-2]\ntype = dropbox\n";
 pub const OLD: &str = "[ludusavi-1]\ntype = box\n";
 pub const NEW: &str = "[ludusavi-2]\ntype = dropbox\n";
 
@@ -185,10 +187,44 @@ fn fake_setup() {
     let path = fake_config();
     let case = std::env::var("LUDUSAVI_SETUP_CASE").unwrap();
     let mut args = std::env::args().skip_while(|x| x != "fake-rclone=setup").skip(1);
-    assert_eq!("config", args.next().unwrap());
+    let contents = fs::read_to_string(&path).unwrap();
+    let command = args.next().unwrap();
+    match (command.as_str(), case.as_str()) {
+        ("listremotes", "list-interrupt") | ("obscure", "obscure-interrupt") => {
+            fs::write(path.with_extension("ready"), "").unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        ("listremotes", _) => {
+            if case == "list-failure"
+                || (case == "verify-failure" && path.with_extension("port").exists())
+                || (case == "cleanup-list" && path.with_extension("deleted").exists())
+            {
+                writeln!(std::io::stderr(), "Listing failed").unwrap();
+                std::process::exit(2);
+            }
+            let mut stdout = std::io::stdout();
+            for line in contents.lines() {
+                if let Some(name) = line.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+                    writeln!(stdout, "{name}:").unwrap();
+                }
+            }
+            return;
+        }
+        ("config", _) => {}
+        _ => panic!("Unexpected fake command"),
+    }
     let action = args.next().unwrap();
     let id = args.next().unwrap();
-    let mut contents = fs::read_to_string(&path).unwrap();
+    let mut contents = contents
+        .split_inclusive('\n')
+        .scan(true, |keep, line| {
+            if line.starts_with('[') {
+                *keep = line.trim_end() != format!("[{id}]");
+            }
+            Some(if *keep { line } else { "" })
+        })
+        .collect::<String>();
     match action.as_str() {
         "create" => {
             // A file lock models Rclone's exclusive auth port and is released on process exit.
@@ -203,16 +239,18 @@ fn fake_setup() {
                 writeln!(std::io::stderr(), "address already in use").unwrap();
                 std::process::exit(2);
             }
-            if id != "ludusavi-1" {
-                contents.push_str(&format!("[{id}]\ntype = {}\n", args.next().unwrap()));
-                fs::write(&path, contents).unwrap();
+            if case == "create-unsaved" {
+                writeln!(std::io::stderr(), "Failed to save config").unwrap();
+                return;
             }
+            contents.push_str(&format!("[{id}]\ntype = {}\n", args.next().unwrap()));
+            fs::write(&path, contents).unwrap();
             match case.as_str() {
-                "refused" | "equal" => {
+                "refused" | "collision-refused" | "equal-refused" => {
                     writeln!(std::io::stderr(), "Auth Error").unwrap();
                     std::process::exit(2);
                 }
-                "interrupt" | "exit" | "concurrent" => {
+                "interrupt" | "collision-interrupt" | "exit" | "concurrent" => {
                     fs::write(path.with_extension("ready"), "").unwrap();
                     std::thread::sleep(Duration::from_secs(30));
                 }
@@ -224,27 +262,21 @@ fn fake_setup() {
             let saved = Config::load_from_existing(&StrictPath::from(path.with_file_name("config.yaml")))
                 .ok()
                 .and_then(|c| c.cloud.remote);
-            fs::write(
-                path.with_extension("deleted"),
-                format!("{}@{}", id, saved.as_ref().map_or("-", Remote::id)),
-            )
-            .unwrap();
+            let mut deleted = fs::File::options()
+                .create(true)
+                .append(true)
+                .open(path.with_extension("deleted"))
+                .unwrap();
+            writeln!(deleted, "{}@{}", id, saved.as_ref().map_or("-", Remote::id)).unwrap();
             if case == "after-interrupt" {
                 wait_for_fake_file("interrupted");
             }
             if case == "cleanup" {
                 std::process::exit(2);
             }
-            let kept = contents
-                .split_inclusive('\n')
-                .scan(true, |keep, line| {
-                    if line.starts_with('[') {
-                        *keep = line.trim_end() != format!("[{id}]");
-                    }
-                    Some(if *keep { line } else { "" })
-                })
-                .collect::<String>();
-            fs::write(&path, kept).unwrap();
+            if case != "cleanup-unsaved" {
+                fs::write(&path, contents).unwrap();
+            }
         }
         _ => panic!("Unexpected fake command"),
     }
@@ -254,7 +286,8 @@ fn fake_setup() {
 pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: &str, code: i32) {
     with_temp_config_dir(|dir| {
         let path = dir.joined("fake-setup.conf").as_std_path_buf().unwrap();
-        fs::write(&path, format!("{PERSONAL}{OLD}")).unwrap();
+        let collision = if case.starts_with("collision") { COLLISION } else { "" };
+        fs::write(&path, format!("{PERSONAL}{collision}{OLD}")).unwrap();
         let mut config = Config::default();
         config.apps.rclone.path = StrictPath::from(std::env::current_exe().unwrap());
         config.apps.rclone.arguments = "--exact testing::fake_rclone fake-rclone=setup".into();
@@ -265,7 +298,13 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
                 id: "ludusavi-1".into(),
             }),
         };
-        config.try_save().unwrap();
+        config.save();
+        let original = Config::path().try_read().unwrap();
+        if case == "readonly" {
+            let mut permissions = Config::path().metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(Config::path().as_std_path_buf().unwrap(), permissions).unwrap();
+        }
         let start = Instant::now();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test])
@@ -273,34 +312,43 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
             .env("LUDUSAVI_SETUP_CASE", case)
             .output()
             .unwrap();
+        let actual = fs::read_to_string(&path).unwrap();
+        assert!(
+            actual.starts_with(&format!("{PERSONAL}{collision}")),
+            "{case}: {actual:?}"
+        );
         assert_eq!(Some(code), output.status.code(), "{case}: {output:?}");
-        if matches!(case, "interrupt" | "exit" | "concurrent") {
-            // The fake create waits 30 seconds unless it is stopped.
+        if matches!(case, "list-failure" | "list-interrupt" | "obscure-interrupt") {
+            assert!(!path.with_extension("port").exists(), "{case}: create was invoked");
+        }
+        if saved == "ludusavi-1" {
+            assert_eq!(original, Config::path().try_read().unwrap(), "{case}");
+        }
+        if case.ends_with("interrupt") || matches!(case, "exit" | "concurrent") {
+            // The fake command waits 30 seconds unless it is stopped.
             assert!(
                 start.elapsed() < Duration::from_secs(20),
                 "{case}: {:?}",
                 start.elapsed()
             );
         }
-        if case == "cleanup" {
+        if case.starts_with("cleanup") {
             assert!(String::from_utf8_lossy(&output.stderr).contains("Unable to remove Rclone remote"));
         }
         if case == "after-interrupt" {
             assert!(path.with_extension("interrupted").exists());
         }
+        assert_eq!(format!("{PERSONAL}{collision}{sections}"), actual, "{case}");
         assert_eq!(
             Some(saved),
             Config::load().unwrap().cloud.remote.as_ref().map(Remote::id),
             "{case}"
         );
         assert_eq!(
-            format!("{PERSONAL}{sections}"),
-            fs::read_to_string(&path).unwrap(),
-            "{case}"
-        );
-        assert_eq!(
             deleted,
-            fs::read_to_string(path.with_extension("deleted")).unwrap_or_default(),
+            fs::read_to_string(path.with_extension("deleted"))
+                .unwrap_or_default()
+                .trim_end(),
             "{case}"
         );
         if path.with_extension("port").exists() {

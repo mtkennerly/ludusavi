@@ -55,26 +55,36 @@ where
     Self: ResourceFile + serde::Serialize,
 {
     fn save(&self) {
-        let _ = self.try_save();
+        let new_content = serde_yaml::to_string(&self).unwrap();
+
+        if let Ok(old_content) = Self::load_raw(&Self::path())
+            && old_content == new_content
+        {
+            return;
+        }
+
+        if Self::path().create_parent_dir().is_ok() {
+            let _ = Self::path().write_with_content(&new_content);
+        }
     }
 
-    fn try_save(&self) -> Result<(), AnyError> {
+    fn save_atomically(&self) -> Result<(), AnyError> {
         let path = Self::path();
-        let new_content = serde_yaml::to_string(self)?;
-
-        let old_content = Self::load_raw(&path).ok();
-        if old_content.as_ref() == Some(&new_content) {
+        let content = serde_yaml::to_string(self)?;
+        if Self::load_raw(&path).is_ok_and(|old| old == content) {
             return Ok(());
         }
 
-        path.create_parent_dir()?;
-        if let Err(e) = path.write_with_content(&new_content) {
-            // The write may have truncated the file before failing, such as when the disk is full.
-            if let Some(old_content) = old_content {
-                let _ = path.write_with_content(&old_content);
-            }
+        // Replacing a file can succeed even when writing to it directly would fail.
+        if let Err(e) = std::fs::File::options().write(true).open(path.as_std_path_buf()?)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
             return Err(e.into());
         }
+
+        let staged = path.stage()?;
+        staged.path().write_with_content(&content)?;
+        staged.commit()?;
         Ok(())
     }
 }
@@ -86,7 +96,56 @@ pub(crate) use crate::testing::with_temp_config_dir;
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use super::*;
+    use super::{config::Config, *};
+
+    #[test]
+    fn atomic_save_leaves_readonly_config_intact() {
+        with_temp_config_dir(|_| {
+            let path = Config::path();
+            let original = "# original config\r\n{}\r\n";
+            path.write_with_content(original).unwrap();
+            let mut permissions = path.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path.as_std_path_buf().unwrap(), permissions).unwrap();
+
+            assert!(Config::default().save_atomically().is_err());
+            assert_eq!(original, path.try_read().unwrap());
+        });
+    }
+
+    #[test]
+    fn atomic_save_skips_unchanged_config() {
+        with_temp_config_dir(|_| {
+            let config = Config::default();
+            let path = Config::path();
+            config.save_atomically().unwrap();
+            path.set_mtime(std::time::UNIX_EPOCH).unwrap();
+            let before = path.get_mtime().unwrap();
+
+            config.save_atomically().unwrap();
+            assert_eq!(before, path.get_mtime().unwrap());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_preserves_symlink_and_target_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        with_temp_config_dir(|dir| {
+            let target = dir.joined("target.yaml");
+            target.write_with_content("{}").unwrap();
+            let file = target.as_std_path_buf().unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+            symlink(&file, Config::path().as_std_path_buf().unwrap()).unwrap();
+
+            let config = Config::default();
+            config.save_atomically().unwrap();
+            assert!(Config::path().is_symlink());
+            assert_eq!(serde_yaml::to_string(&config).unwrap(), target.try_read().unwrap());
+            assert_eq!(0o640, target.metadata().unwrap().permissions().mode() & 0o777);
+        });
+    }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     #[serde(default)]

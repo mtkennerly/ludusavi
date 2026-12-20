@@ -1992,10 +1992,13 @@ impl App {
         self.operation = Operation::new_configure_cloud(id, setup.clone());
         let cancel = self.operation_should_cancel.clone();
         Task::future(async move {
-            let result = tokio::task::spawn_blocking(move || setup.create(&cancel))
+            let created = tokio::task::spawn_blocking(move || setup.create(&cancel))
                 .await
                 .unwrap();
-            Message::ConfigureCloudCreated { id, result }
+            Message::ConfigureCloudCreated {
+                id,
+                created: Box::new(created),
+            }
         })
     }
 
@@ -3693,7 +3696,7 @@ impl App {
                     Task::none()
                 }
             }
-            Message::ConfigureCloudCreated { id, result } => {
+            Message::ConfigureCloudCreated { id, created } => {
                 let Operation::ConfigureCloud { id: active, setup, .. } = &self.operation else {
                     log::debug!("Ignoring inactive Rclone setup {id}");
                     return Task::none();
@@ -3705,7 +3708,7 @@ impl App {
 
                 let setup = setup.clone();
                 self.text_histories.clear_modal_fields();
-                let outcome = setup.commit(&mut self.config, result, &self.operation_should_cancel);
+                let outcome = setup.commit(&mut self.config, &created, &self.operation_should_cancel);
                 let committed = matches!(outcome, Ok(true));
                 let mut tasks = vec![];
                 match outcome {
@@ -3723,7 +3726,7 @@ impl App {
                     }
                 }
                 tasks.push(Task::future(async move {
-                    tokio::task::spawn_blocking(move || setup.finish(committed))
+                    tokio::task::spawn_blocking(move || setup.finish(*created, committed))
                         .await
                         .unwrap();
                     Message::ConfigureCloudFinished { id }
@@ -5737,6 +5740,14 @@ mod tests {
             }
             cloud_case(test, "save", "ludusavi-1", OLD, "ludusavi-2@-", 0);
             cloud_case(test, "after", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
+            cloud_case(
+                test,
+                "collision",
+                "ludusavi-2-2",
+                SUFFIXED,
+                "ludusavi-1@ludusavi-2-2",
+                0,
+            );
             return;
         };
         let mut app = App {
@@ -5760,7 +5771,11 @@ mod tests {
             let _ = app.update(Message::EditedCloudRemote(RemoteChoice::Box));
             let _ = app.update(Message::EditedCloudRemote(RemoteChoice::None));
             let _ = app.update(Message::FinalizeRemote(replacement()));
-            let _ = app.update(Message::ConfigureCloudCreated { id: 0, result: Ok(()) });
+            let stale = RemoteSetup::new(&app.config, Remote::Custom { id: "stale".into() });
+            let _ = app.update(Message::ConfigureCloudCreated {
+                id: 0,
+                created: Box::new(stale.create(&app.operation_should_cancel)),
+            });
             let _ = app.update(Message::ConfigureCloudFinished { id: 0 });
             assert_eq!(active, app.operation);
             assert_eq!(id, app.rclone_monitor_generation);
@@ -5789,21 +5804,21 @@ mod tests {
         // Drive the two background steps independently of Iced's event loop.
         let path = Config::path().as_std_path_buf().unwrap();
         let backup = path.with_extension("saved");
-        let result = if case == "exit" {
+        let created = if case == "exit" {
             let flag = app.operation_should_cancel.clone();
             let worker = setup.clone();
             let handle = std::thread::spawn(move || worker.create(&flag));
             wait_for_fake_file("ready");
             let _ = app.exit(true);
             assert!(app.exiting);
-            let result = handle.join().unwrap();
-            assert!(matches!(result, Err(CommandError::Terminated { .. })));
-            result
+            let created = handle.join().unwrap();
+            assert!(matches!(created.result, Err(CommandError::Terminated { .. })));
+            created
         } else {
-            let result = setup.create(&app.operation_should_cancel);
+            let mut created = setup.create(&app.operation_should_cancel);
             match case.as_str() {
                 "before" => {
-                    assert!(result.is_ok());
+                    assert!(created.result.is_ok());
                     let _ = app.update(Message::CancelOperation);
                     assert!(matches!(
                         app.operation,
@@ -5813,6 +5828,11 @@ mod tests {
                 "unstopped" => {
                     let _ = app.exit(true);
                     assert!(app.exiting);
+                    created.result = Err(CommandError::Unstopped {
+                        program: "fake".into(),
+                        args: vec![],
+                        raw: "timeout".into(),
+                    });
                 }
                 "save" => {
                     fs::rename(&path, &backup).unwrap();
@@ -5820,28 +5840,27 @@ mod tests {
                 }
                 _ => {}
             }
-            if case == "unstopped" {
-                Err(CommandError::Unstopped {
-                    program: "fake".into(),
-                    args: vec![],
-                    raw: "timeout".into(),
-                })
-            } else {
-                result
-            }
+            created
         };
-        let _ = app.update(Message::ConfigureCloudCreated { id, result });
+        let _ = app.update(Message::ConfigureCloudCreated {
+            id,
+            created: Box::new(created.clone()),
+        });
         assert!(matches!(app.operation, Operation::ConfigureCloud { .. }));
         check_busy(&mut app);
-        let committed = case == "after";
+        let committed = matches!(case.as_str(), "after" | "collision");
+        let expected = if case == "collision" {
+            Remote::Dropbox {
+                id: "ludusavi-2-2".into(),
+            }
+        } else {
+            replacement()
+        };
         if committed {
-            assert_eq!(Some(replacement()), Config::load().unwrap().cloud.remote);
+            assert_eq!(Some(expected.clone()), Config::load().unwrap().cloud.remote);
             let _ = app.update(Message::CancelOperation);
         }
-        assert_eq!(
-            if committed { Some(replacement()) } else { old },
-            app.config.cloud.remote
-        );
+        assert_eq!(if committed { Some(expected) } else { old }, app.config.cloud.remote);
         match case.as_str() {
             "refused" => assert!(matches!(
                 app.modals.last(),
@@ -5871,7 +5890,7 @@ mod tests {
             "exit" => assert!(matches!(app.modals.as_slice(), [Modal::Exiting])),
             _ => assert!(app.modals.is_empty()),
         }
-        setup.finish(committed);
+        setup.finish(created, committed);
         if case == "save" {
             fs::remove_dir(&path).unwrap();
             fs::rename(backup, path).unwrap();

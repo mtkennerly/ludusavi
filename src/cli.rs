@@ -1646,9 +1646,9 @@ fn run_inner(
 fn configure_cloud(config: &mut Config, remote: Remote) -> Result<(), Error> {
     let setup = RemoteSetup::new(config, remote);
     let interrupted = register_sigint();
-    let result = setup.create(&interrupted);
-    let outcome = setup.commit(config, result, &interrupted);
-    setup.finish(matches!(outcome, Ok(true)));
+    let created = setup.create(&interrupted);
+    let outcome = setup.commit(config, &created, &interrupted);
+    setup.finish(created, matches!(outcome, Ok(true)));
     unregister_sigint();
 
     match outcome {
@@ -1801,15 +1801,56 @@ mod tests {
         let Some((case, mut config)) = setup_child() else {
             let test = "cli::tests::cloud_setup_cli";
             let both = format!("{OLD}{NEW}");
+            cloud_case(
+                test,
+                "collision",
+                "ludusavi-2-2",
+                SUFFIXED,
+                "ludusavi-1@ludusavi-2-2",
+                0,
+            );
+            cloud_case(
+                test,
+                "collision-refused",
+                "ludusavi-1",
+                OLD,
+                "ludusavi-2-2@ludusavi-1",
+                0,
+            );
+            cloud_case(
+                test,
+                "collision-interrupt",
+                "ludusavi-1",
+                OLD,
+                "ludusavi-2-2@ludusavi-1",
+                1,
+            );
             cloud_case(test, "replace", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
             cloud_case(test, "initial", "ludusavi-2", &both, "", 0);
             cloud_case(test, "from-custom", "ludusavi-2", &both, "", 0);
             cloud_case(test, "custom", "personal", "", "ludusavi-1@personal", 0);
-            cloud_case(test, "equal", "ludusavi-1", OLD, "", 0);
+            cloud_case(
+                test,
+                "equal",
+                "ludusavi-1-2",
+                "[ludusavi-1-2]\ntype = box\n",
+                "ludusavi-1@ludusavi-1-2",
+                0,
+            );
+            cloud_case(test, "equal-refused", "ludusavi-1", OLD, "ludusavi-1-2@ludusavi-1", 0);
+            cloud_case(test, "list-failure", "ludusavi-1", OLD, "", 0);
+            cloud_case(test, "verify-failure", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
+            cloud_case(test, "list-interrupt", "ludusavi-1", OLD, "", 1);
+            cloud_case(test, "obscure-interrupt", "ludusavi-1", OLD, "", 1);
+            cloud_case(test, "create-unsaved", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
+            cloud_case(test, "readonly", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
             cloud_case(test, "refused", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
             cloud_case(test, "interrupt", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 1);
             cloud_case(test, "after-interrupt", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
-            cloud_case(test, "cleanup", "ludusavi-2", &both, "ludusavi-1@ludusavi-2", 0);
+            for case in ["cleanup", "cleanup-unsaved"] {
+                cloud_case(test, case, "ludusavi-2", &both, "ludusavi-1@ludusavi-2", 0);
+            }
+            cloud_case(test, "cleanup-list", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
             cloud_case(test, "concurrent", "ludusavi-1", &both, "ludusavi-3@ludusavi-1", 0);
             cloud_case(test, "command", "ludusavi-1", OLD, "", 0);
             return;
@@ -1819,8 +1860,8 @@ mod tests {
         let old = config.cloud.remote.clone();
         let new = match case.as_str() {
             "custom" => Remote::Custom { id: "personal".into() },
-            "equal" => old.clone().unwrap(),
-            "interrupt" | "after-interrupt" => {
+            "equal" | "equal-refused" => old.clone().unwrap(),
+            "interrupt" | "collision-interrupt" | "after-interrupt" | "list-interrupt" | "obscure-interrupt" => {
                 let after = case == "after-interrupt";
                 std::thread::spawn(move || {
                     wait_for_fake_file(if after { "deleted" } else { "ready" });
@@ -1832,7 +1873,17 @@ mod tests {
                             .unwrap();
                     }
                 });
-                replacement()
+                if case == "obscure-interrupt" {
+                    Remote::Ftp {
+                        id: "ludusavi-2".into(),
+                        host: "example.org".into(),
+                        port: 21,
+                        username: String::new(),
+                        password: String::new(),
+                    }
+                } else {
+                    replacement()
+                }
             }
             "concurrent" => {
                 let first = RemoteSetup::new(&config, replacement());
@@ -1849,7 +1900,10 @@ mod tests {
                 );
                 assert_eq!(old, config.cloud.remote);
                 cancel.store(true, Ordering::Relaxed);
-                assert!(matches!(handle.join().unwrap(), Err(CommandError::Terminated { .. })));
+                assert!(matches!(
+                    handle.join().unwrap().result,
+                    Err(CommandError::Terminated { .. })
+                ));
                 return;
             }
             "command" => {
@@ -1880,14 +1934,38 @@ mod tests {
             _ => replacement(),
         };
         let outcome = configure_cloud(&mut config, new.clone());
-        if matches!(case.as_str(), "refused" | "equal") {
-            assert!(
-                matches!(outcome, Err(Error::UnableToConfigureCloud(CommandError::Exited { stderr: Some(ref msg), .. })) if msg == "Auth Error")
-            );
-            assert_eq!(old, config.cloud.remote);
-        } else {
-            outcome.unwrap();
-            assert_eq!(Some(new), config.cloud.remote);
+        match case.as_str() {
+            "refused" | "collision-refused" | "equal-refused" | "create-unsaved" | "list-failure"
+            | "verify-failure" => {
+                let (expected_code, expected_error) = match case.as_str() {
+                    "create-unsaved" => (0, "Failed to save config"),
+                    "list-failure" | "verify-failure" => (2, "Listing failed"),
+                    _ => (2, "Auth Error"),
+                };
+                let Err(Error::UnableToConfigureCloud(CommandError::Exited { stderr, code, .. })) = outcome else {
+                    panic!("{outcome:?}");
+                };
+                assert_eq!(expected_code, code);
+                assert_eq!(Some(expected_error), stderr.as_deref());
+                assert_eq!(old, config.cloud.remote);
+            }
+            "readonly" => {
+                assert!(matches!(outcome, Err(Error::UnableToSaveCloudConfig { .. })));
+                assert_eq!(old, config.cloud.remote);
+            }
+            _ => {
+                outcome.unwrap();
+                let expected = match case.as_str() {
+                    "collision" => Remote::Dropbox {
+                        id: "ludusavi-2-2".into(),
+                    },
+                    "equal" => Remote::Box {
+                        id: "ludusavi-1-2".into(),
+                    },
+                    _ => new,
+                };
+                assert_eq!(Some(expected), config.cloud.remote);
+            }
         }
     }
 

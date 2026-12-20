@@ -340,6 +340,17 @@ pub fn run_command(
     privacy: Privacy,
     cancel: Option<&AtomicBool>,
 ) -> Result<CommandOutput, CommandError> {
+    run_command_tracked(executable, args, success, privacy, cancel, None)
+}
+
+pub(crate) fn run_command_tracked(
+    executable: &str,
+    args: &[&str],
+    success: &[i32],
+    privacy: Privacy,
+    cancel: Option<&AtomicBool>,
+    spawned: Option<&mut bool>,
+) -> Result<CommandOutput, CommandError> {
     let mut command = std::process::Command::new(executable);
     command.stdin(std::process::Stdio::null());
     command.stdout(std::process::Stdio::piped());
@@ -389,6 +400,9 @@ pub fn run_command(
             return Err(terminated());
         }
         let mut child = command.spawn().map_err(launch_error)?;
+        if let Some(spawned) = spawned {
+            *spawned = true;
+        }
         let stdout = drain(child.stdout.take().unwrap());
         let stderr = drain(child.stderr.take().unwrap());
         loop {

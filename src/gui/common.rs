@@ -6,13 +6,13 @@ use std::{
 use iced::{Length, widget::text_input};
 
 use crate::{
-    cloud::{Remote, RemoteChoice, RemoteSetup, rclone_monitor},
+    cloud::{Remote, RemoteChoice, RemoteCreation, RemoteSetup, rclone_monitor},
     gui::{
         icon::Icon,
         modal::{ModalField, ModalInputKind},
     },
     lang::TRANSLATOR,
-    prelude::{CommandError, EditAction, Error, Finality, Privacy, RedirectEditActionField, StrictPath, SyncDirection},
+    prelude::{EditAction, Error, Finality, Privacy, RedirectEditActionField, StrictPath, SyncDirection},
     resource::{
         config::{self, Root},
         manifest::{self, Manifest, ManifestUpdate},
@@ -307,7 +307,7 @@ pub enum Message {
     EditedCloudRemote(RemoteChoice),
     ConfigureCloudCreated {
         id: u64,
-        result: Result<(), CommandError>,
+        created: Box<RemoteCreation>,
     },
     ConfigureCloudFinished {
         id: u64,
