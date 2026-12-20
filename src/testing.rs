@@ -274,7 +274,7 @@ fn fake_setup() {
             if case == "cleanup" {
                 std::process::exit(2);
             }
-            if case != "cleanup-unsaved" {
+            if !matches!(case.as_str(), "cleanup-unsaved" | "rollback-unsaved") {
                 fs::write(&path, contents).unwrap();
             }
         }
@@ -300,7 +300,7 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
         };
         config.save();
         let original = Config::path().try_read().unwrap();
-        if case == "readonly" {
+        if matches!(case, "readonly" | "rollback-unsaved") {
             let mut permissions = Config::path().metadata().unwrap().permissions();
             permissions.set_readonly(true);
             fs::set_permissions(Config::path().as_std_path_buf().unwrap(), permissions).unwrap();
@@ -332,7 +332,7 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
                 start.elapsed()
             );
         }
-        if case.starts_with("cleanup") {
+        if case.starts_with("cleanup") || case == "rollback-unsaved" {
             assert!(String::from_utf8_lossy(&output.stderr).contains("Unable to remove Rclone remote"));
         }
         if case == "after-interrupt" {

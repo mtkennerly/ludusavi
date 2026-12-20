@@ -768,13 +768,14 @@ impl RemoteSetup {
 
     /// A successful save commits the replacement. Return false for a cancellation.
     pub fn commit(&self, config: &mut Config, created: &RemoteCreation, cancel: &AtomicBool) -> Result<bool, Error> {
+        // Prepare first, so that the last cancellation check comes right before the save.
+        let mut updated = config.clone();
+        updated.cloud.remote = Some(created.remote.clone());
         if cancel.load(Ordering::Relaxed) && !matches!(created.result, Err(CommandError::Unstopped { .. })) {
             return Ok(false);
         }
         created.result.clone().map_err(Error::UnableToConfigureCloud)?;
 
-        let mut updated = config.clone();
-        updated.cloud.remote = Some(created.remote.clone());
         updated.save_atomically().map_err(|e| Error::UnableToSaveCloudConfig {
             path: Config::path(),
             why: e.to_string(),
@@ -790,6 +791,13 @@ impl RemoteSetup {
         }
         let target = if committed {
             self.old
+        } else if matches!(created.result, Err(CommandError::Unstopped { .. })) {
+            // Rclone may still be writing this remote, so don't race it with a delete.
+            log::warn!(
+                "Not removing Rclone remote {} while Rclone may still be running",
+                created.remote.id()
+            );
+            None
         } else {
             created.invoked.then_some(created.remote)
         };
@@ -800,14 +808,12 @@ impl RemoteSetup {
         if let Err(e) = rclone.unconfigure_remote() {
             log::warn!("Unable to remove Rclone remote: {e:?}");
         }
-        if committed {
-            match rclone.list_remotes(None) {
-                Ok(listed) if listed.contains(rclone.remote.id()) => {
-                    log::warn!("Unable to remove Rclone remote: {} is still listed", rclone.remote.id());
-                }
-                Err(e) => log::warn!("Unable to remove Rclone remote: could not verify deletion: {e:?}"),
-                Ok(_) => {}
+        match rclone.list_remotes(None) {
+            Ok(listed) if listed.contains(rclone.remote.id()) => {
+                log::warn!("Unable to remove Rclone remote: {} is still listed", rclone.remote.id());
             }
+            Err(e) => log::warn!("Unable to remove Rclone remote: could not verify deletion: {e:?}"),
+            Ok(_) => {}
         }
     }
 }

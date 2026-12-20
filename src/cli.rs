@@ -1844,6 +1844,14 @@ mod tests {
             cloud_case(test, "obscure-interrupt", "ludusavi-1", OLD, "", 1);
             cloud_case(test, "create-unsaved", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
             cloud_case(test, "readonly", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
+            cloud_case(
+                test,
+                "rollback-unsaved",
+                "ludusavi-1",
+                &both,
+                "ludusavi-2@ludusavi-1",
+                0,
+            );
             cloud_case(test, "refused", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
             cloud_case(test, "interrupt", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 1);
             cloud_case(test, "after-interrupt", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
@@ -1949,7 +1957,7 @@ mod tests {
                 assert_eq!(Some(expected_error), stderr.as_deref());
                 assert_eq!(old, config.cloud.remote);
             }
-            "readonly" => {
+            "readonly" | "rollback-unsaved" => {
                 assert!(matches!(outcome, Err(Error::UnableToSaveCloudConfig { .. })));
                 assert_eq!(old, config.cloud.remote);
             }

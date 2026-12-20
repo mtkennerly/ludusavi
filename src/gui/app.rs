@@ -2216,6 +2216,8 @@ impl App {
                 tray::Event::Exit => self.exit(true),
             },
             Message::CloseModal => self.close_modal(),
+            // A tick queued before an aborted exit must not restart it.
+            Message::Exit { user: false } if !self.exiting => Task::none(),
             Message::Exit { user } => self.exit(user),
             Message::SystemThemeChanged(mode) => {
                 self.system_theme = mode;
@@ -5735,9 +5737,11 @@ mod tests {
 
         let Some((case, config)) = setup_child() else {
             let test = "gui::app::tests::cloud_setup_gui";
-            for case in ["refused", "before", "exit", "unstopped"] {
+            for case in ["refused", "before", "exit"] {
                 cloud_case(test, case, "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
             }
+            // Rclone may still be running, so its entry is left alone rather than deleted.
+            cloud_case(test, "unstopped", "ludusavi-1", &format!("{OLD}{NEW}"), "", 0);
             cloud_case(test, "save", "ludusavi-1", OLD, "ludusavi-2@-", 0);
             cloud_case(test, "after", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
             cloud_case(
@@ -5879,6 +5883,9 @@ mod tests {
                 assert!(message.contains("config.yaml") && message.contains(why));
             }
             "unstopped" => {
+                assert!(!app.exiting);
+                // A tick queued before the abort must not restart the exit.
+                let _ = app.update(Message::Exit { user: false });
                 assert!(!app.exiting);
                 assert!(matches!(
                     app.modals.as_slice(),

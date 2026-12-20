@@ -76,10 +76,15 @@ where
         }
 
         // Replacing a file can succeed even when writing to it directly would fail.
-        if let Err(e) = std::fs::File::options().write(true).open(path.as_std_path_buf()?)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e.into());
+        match std::fs::File::options().write(true).open(path.as_std_path_buf()?) {
+            Ok(_) => {}
+            // With no previous file to protect, write it like `save()`, which also follows a dangling symlink.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                path.create_parent_dir()?;
+                path.write_with_content(&content)?;
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
         }
 
         let staged = path.stage()?;
@@ -144,6 +149,24 @@ mod tests {
             assert!(Config::path().is_symlink());
             assert_eq!(serde_yaml::to_string(&config).unwrap(), target.try_read().unwrap());
             assert_eq!(0o640, target.metadata().unwrap().permissions().mode() & 0o777);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_follows_dangling_symlink() {
+        with_temp_config_dir(|dir| {
+            let target = dir.joined("target.yaml");
+            std::os::unix::fs::symlink(
+                target.as_std_path_buf().unwrap(),
+                Config::path().as_std_path_buf().unwrap(),
+            )
+            .unwrap();
+
+            let config = Config::default();
+            config.save_atomically().unwrap();
+            assert!(Config::path().is_symlink());
+            assert_eq!(serde_yaml::to_string(&config).unwrap(), target.try_read().unwrap());
         });
     }
 
