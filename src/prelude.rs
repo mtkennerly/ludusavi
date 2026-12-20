@@ -2,7 +2,7 @@ use std::{
     io::{self, Read},
     num::NonZeroUsize,
     path::PathBuf,
-    process::{Child, Output},
+    process::{Child, Command, Output},
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -333,23 +333,52 @@ fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<io::Re
     })
 }
 
+/// Like `Command::output`, but stop the child once `cancel` is set.
+/// `Err(None)` means it was stopped, and `Err(Some(_))` that stopping it failed.
+fn output_unless_cancelled(
+    command: &mut Command,
+    cancel: &AtomicBool,
+) -> Result<io::Result<Output>, Option<io::Error>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(None);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return Ok(Err(e)),
+    };
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            // Don't wait for the readers when stopping the child.
+            return Err(stop_child(&mut child).err());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let read = |reader: std::thread::JoinHandle<io::Result<Vec<u8>>>| reader.join().unwrap();
+                return Ok(read(stdout).and_then(|stdout| {
+                    Ok(Output {
+                        status,
+                        stdout,
+                        stderr: read(stderr)?,
+                    })
+                }));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = stop_child(&mut child);
+                return Ok(Err(e));
+            }
+        }
+    }
+}
+
 pub fn run_command(
     executable: &str,
     args: &[&str],
     success: &[i32],
     privacy: Privacy,
     cancel: Option<&AtomicBool>,
-) -> Result<CommandOutput, CommandError> {
-    run_command_tracked(executable, args, success, privacy, cancel, None)
-}
-
-pub(crate) fn run_command_tracked(
-    executable: &str,
-    args: &[&str],
-    success: &[i32],
-    privacy: Privacy,
-    cancel: Option<&AtomicBool>,
-    spawned: Option<&mut bool>,
 ) -> Result<CommandOutput, CommandError> {
     let mut command = std::process::Command::new(executable);
     command.stdin(std::process::Stdio::null());
@@ -379,87 +408,70 @@ pub(crate) fn run_command_tracked(
     };
     log::debug!("Running command: {} {:?}", executable, collect_args());
 
-    let launch_error = |error: io::Error| {
-        log::warn!("Command did not launch: {} {}", executable, format_args());
-        CommandError::Launched {
-            program: executable.to_string(),
-            args: collect_args(),
-            raw: error.to_string(),
-        }
-    };
-    let terminated = || {
-        log::warn!("Command terminated: {} {}", executable, format_args());
-        CommandError::Terminated {
-            program: executable.to_string(),
-            args: collect_args(),
-        }
-    };
-
-    let output = if let Some(cancel) = cancel {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(terminated());
-        }
-        let mut child = command.spawn().map_err(launch_error)?;
-        if let Some(spawned) = spawned {
-            *spawned = true;
-        }
-        let stdout = drain(child.stdout.take().unwrap());
-        let stderr = drain(child.stderr.take().unwrap());
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                // Don't wait for the readers when stopping the child.
-                stop_child(&mut child).map_err(|e| CommandError::Unstopped {
+    let output = match cancel {
+        None => command.output(),
+        Some(cancel) => match output_unless_cancelled(&mut command, cancel) {
+            Ok(output) => output,
+            Err(None) => {
+                log::warn!("Command terminated: {} {}", executable, format_args());
+                return Err(CommandError::Terminated {
                     program: executable.to_string(),
                     args: collect_args(),
-                    raw: e.to_string(),
-                })?;
-                return Err(terminated());
+                });
             }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    break Output {
-                        status,
-                        stdout: stdout.join().unwrap().map_err(launch_error)?,
-                        stderr: stderr.join().unwrap().map_err(launch_error)?,
-                    };
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => {
-                    let _ = stop_child(&mut child);
-                    return Err(launch_error(e));
-                }
+            Err(Some(error)) => {
+                log::warn!("Command could not be stopped: {} {}", executable, format_args());
+                return Err(CommandError::Unstopped {
+                    program: executable.to_string(),
+                    args: collect_args(),
+                    raw: error.to_string(),
+                });
             }
-        }
-    } else {
-        command.output().map_err(launch_error)?
+        },
     };
 
-    match output.status.code() {
-        Some(code) if success.contains(&code) => {
-            log::debug!("Command succeeded with {}: {} {}", code, executable, format_args());
+    match output {
+        Ok(output) => match output.status.code() {
+            Some(code) if success.contains(&code) => {
+                log::debug!("Command succeeded with {}: {} {}", code, executable, format_args());
 
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
-            Ok(CommandOutput { code, stdout, stderr })
-        }
-        Some(code) => {
-            log::error!("Command failed with {}: {} {}", code, executable, format_args());
+                Ok(CommandOutput { code, stdout, stderr })
+            }
+            Some(code) => {
+                log::error!("Command failed with {}: {} {}", code, executable, format_args());
 
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            log::error!("Command stdout: {}", stdout);
-            log::error!("Command stderr: {}", stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                log::error!("Command stdout: {}", stdout);
+                log::error!("Command stderr: {}", stderr);
 
-            Err(CommandError::Exited {
+                Err(CommandError::Exited {
+                    program: executable.to_string(),
+                    args: collect_args(),
+                    code,
+                    stdout: (!stdout.is_empty()).then_some(stdout),
+                    stderr: (!stderr.is_empty()).then_some(stderr),
+                })
+            }
+            None => {
+                log::warn!("Command terminated: {} {}", executable, format_args());
+                Err(CommandError::Terminated {
+                    program: executable.to_string(),
+                    args: collect_args(),
+                })
+            }
+        },
+        Err(error) => {
+            log::warn!("Command did not launch: {} {}", executable, format_args());
+            Err(CommandError::Launched {
                 program: executable.to_string(),
                 args: collect_args(),
-                code,
-                stdout: (!stdout.is_empty()).then_some(stdout),
-                stderr: (!stderr.is_empty()).then_some(stderr),
+                raw: error.to_string(),
             })
         }
-        None => Err(terminated()),
     }
 }
 

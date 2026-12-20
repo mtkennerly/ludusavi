@@ -11,8 +11,7 @@ use std::{
 use crate::{
     lang::TRANSLATOR,
     prelude::{
-        CommandError, CommandOutput, Error, Finality, Privacy, StrictPath, SyncDirection, run_command_tracked,
-        stop_child,
+        CommandError, CommandOutput, Error, Finality, Privacy, StrictPath, SyncDirection, run_command, stop_child,
     },
     resource::{
         ResourceFile, SaveableResourceFile,
@@ -735,7 +734,8 @@ pub struct RemoteSetup {
 #[derive(Clone, Debug)]
 pub struct RemoteCreation {
     remote: Remote,
-    invoked: bool,
+    /// The remotes that Rclone listed before this attempt chose its ID.
+    listed: Option<HashSet<String>>,
     pub result: Result<(), CommandError>,
 }
 
@@ -750,18 +750,19 @@ impl RemoteSetup {
 
     pub fn create(&self, cancel: &AtomicBool) -> RemoteCreation {
         let mut rclone = Rclone::new(self.app.clone(), self.new.clone());
-        let mut invoked = false;
+        let mut listed = None;
         let result = if self.new.needs_configuration() {
-            rclone.list_remotes(Some(cancel)).and_then(|listed| {
-                rclone.remote.choose_id(&listed, self.old.as_ref());
-                rclone.configure_remote(cancel, &mut invoked)
+            rclone.list_remotes(Some(cancel)).and_then(|before| {
+                rclone.remote.choose_id(&before, self.old.as_ref());
+                listed = Some(before);
+                rclone.configure_remote(cancel)
             })
         } else {
             Ok(())
         };
         RemoteCreation {
             remote: rclone.remote,
-            invoked,
+            listed,
             result,
         }
     }
@@ -786,34 +787,40 @@ impl RemoteSetup {
 
     /// Clean up the old remote after commit, or roll back only this attempt before commit.
     pub fn finish(self, created: RemoteCreation, committed: bool) {
+        // A Custom remote can reuse the old remote's name.
         if self.old.as_ref().is_some_and(|old| old.id() == created.remote.id()) {
             return;
         }
-        let target = if committed {
-            self.old
-        } else if matches!(created.result, Err(CommandError::Unstopped { .. })) {
-            // Rclone may still be writing this remote, so don't race it with a delete.
-            log::warn!(
-                "Not removing Rclone remote {} while Rclone may still be running",
-                created.remote.id()
-            );
-            None
-        } else {
-            created.invoked.then_some(created.remote)
-        };
-        let Some(remote) = target.filter(Remote::needs_configuration) else {
+        if committed {
+            if let Some(old) = self.old.filter(Remote::needs_configuration) {
+                Rclone::new(self.app, old).delete_remote();
+            }
+            return;
+        }
+
+        // Roll back only a remote that this attempt added, and only while Rclone's config looks intact.
+        let Some(before) = created.listed else {
             return;
         };
-        let rclone = Rclone::new(self.app, remote);
-        if let Err(e) = rclone.unconfigure_remote() {
-            log::warn!("Unable to remove Rclone remote: {e:?}");
+        let id = created.remote.id().to_string();
+        if matches!(created.result, Err(CommandError::Unstopped { .. })) {
+            log::warn!("Not removing Rclone remote {id} while Rclone may still be running");
+            return;
         }
+        let rclone = Rclone::new(self.app, created.remote);
         match rclone.list_remotes(None) {
-            Ok(listed) if listed.contains(rclone.remote.id()) => {
-                log::warn!("Unable to remove Rclone remote: {} is still listed", rclone.remote.id());
+            Ok(now) if !before.is_subset(&now) => {
+                // Rclone may have been stopped while saving its config, which it does by renaming it away
+                // first. Changing it now could replace the user's remotes, so leave it as it is.
+                let missing: Vec<_> = before.difference(&now).collect();
+                log::warn!(
+                    "Not removing Rclone remote {id}, because Rclone no longer lists {missing:?}. \
+                     Its config may be missing or incomplete; a backup may be next to it as rclone.conf.old*"
+                );
             }
-            Err(e) => log::warn!("Unable to remove Rclone remote: could not verify deletion: {e:?}"),
+            Ok(now) if now.contains(&id) => rclone.delete_remote(),
             Ok(_) => {}
+            Err(e) => log::warn!("Not removing Rclone remote {id}, because Rclone couldn't list remotes: {e:?}"),
         }
     }
 }
@@ -853,15 +860,14 @@ impl Rclone {
         success: &[i32],
         privacy: Privacy,
         cancel: Option<&AtomicBool>,
-        spawned: Option<&mut bool>,
     ) -> Result<CommandOutput, CommandError> {
         let args = self.args(args);
         let args: Vec<_> = args.iter().map(|x| x.as_str()).collect();
-        run_command_tracked(self.app.path.raw(), &args, success, privacy, cancel, spawned)
+        run_command(self.app.path.raw(), &args, success, privacy, cancel)
     }
 
     fn list_remotes(&self, cancel: Option<&AtomicBool>) -> Result<HashSet<String>, CommandError> {
-        let out = self.run(&["listremotes".into()], &[0], Privacy::Public, cancel, None)?;
+        let out = self.run(&["listremotes".into()], &[0], Privacy::Public, cancel)?;
         Ok(out
             .stdout
             .lines()
@@ -875,12 +881,11 @@ impl Rclone {
             &[0],
             Privacy::Private,
             Some(cancel),
-            None,
         )?;
         Ok(out.stdout)
     }
 
-    fn configure_remote(&self, cancel: &AtomicBool, invoked: &mut bool) -> Result<(), CommandError> {
+    fn configure_remote(&self, cancel: &AtomicBool) -> Result<(), CommandError> {
         if !self.remote.needs_configuration() {
             return Ok(());
         }
@@ -919,7 +924,7 @@ impl Rclone {
             args.extend(config_args);
         }
 
-        let output = self.run(&args, &[0], privacy, Some(cancel), Some(invoked))?;
+        let output = self.run(&args, &[0], privacy, Some(cancel))?;
         // Rclone may exit successfully and print the new section even when it couldn't save it.
         if !self.list_remotes(Some(cancel))?.contains(remote.id()) {
             return Err(CommandError::Exited {
@@ -940,8 +945,22 @@ impl Rclone {
 
         let args = vec!["config".to_string(), "delete".to_string(), self.remote.id().to_string()];
 
-        self.run(&args, &[0], Privacy::Public, None, None)?;
+        self.run(&args, &[0], Privacy::Public, None)?;
         Ok(())
+    }
+
+    /// Delete this remote, and warn if Rclone still lists it afterwards, since it exits 0 when it can't save.
+    fn delete_remote(&self) {
+        if let Err(e) = self.unconfigure_remote() {
+            log::warn!("Unable to remove Rclone remote: {e:?}");
+        }
+        match self.list_remotes(None) {
+            Ok(listed) if listed.contains(self.remote.id()) => {
+                log::warn!("Unable to remove Rclone remote: {} is still listed", self.remote.id());
+            }
+            Err(e) => log::warn!("Unable to remove Rclone remote: could not verify deletion: {e:?}"),
+            Ok(_) => {}
+        }
     }
 
     // Rclone combines include rules and lets filter rules reset earlier ones.
@@ -1824,7 +1843,7 @@ backups:
         );
 
         // Custom remote needs_configuration() == false, so configure/unconfigure are no-ops.
-        assert!(rclone.configure_remote(&AtomicBool::new(false), &mut false).is_ok());
+        assert!(rclone.configure_remote(&AtomicBool::new(false)).is_ok());
         assert!(rclone.unconfigure_remote().is_ok());
     }
 

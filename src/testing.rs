@@ -187,7 +187,8 @@ fn fake_setup() {
     let path = fake_config();
     let case = std::env::var("LUDUSAVI_SETUP_CASE").unwrap();
     let mut args = std::env::args().skip_while(|x| x != "fake-rclone=setup").skip(1);
-    let contents = fs::read_to_string(&path).unwrap();
+    // Like Rclone, treat a missing config as an empty one.
+    let contents = fs::read_to_string(&path).unwrap_or_default();
     let command = args.next().unwrap();
     match (command.as_str(), case.as_str()) {
         ("listremotes", "list-interrupt") | ("obscure", "obscure-interrupt") => {
@@ -242,6 +243,16 @@ fn fake_setup() {
             if case == "create-unsaved" {
                 writeln!(std::io::stderr(), "Failed to save config").unwrap();
                 return;
+            }
+            if matches!(case.as_str(), "vanished" | "replaced") {
+                // Rclone's save renames the config away before moving the new one in. Pause in between,
+                // or, for "replaced", act as if Rclone had then started from an empty config.
+                fs::rename(&path, path.with_extension("conf.old")).unwrap();
+                if case == "replaced" {
+                    fs::write(&path, format!("[{id}]\ntype = {}\n", args.next().unwrap())).unwrap();
+                }
+                fs::write(path.with_extension("ready"), "").unwrap();
+                std::thread::sleep(Duration::from_secs(30));
             }
             contents.push_str(&format!("[{id}]\ntype = {}\n", args.next().unwrap()));
             fs::write(&path, contents).unwrap();
@@ -312,7 +323,14 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
             .env("LUDUSAVI_SETUP_CASE", case)
             .output()
             .unwrap();
-        let actual = fs::read_to_string(&path).unwrap();
+        let actual = if matches!(case, "vanished" | "replaced") {
+            // Ludusavi must leave Rclone's config as it found it, because the remotes are only in the renamed copy.
+            let left = fs::read_to_string(&path).ok();
+            assert_eq!((case == "replaced").then_some(NEW), left.as_deref(), "{case}");
+            fs::read_to_string(path.with_extension("conf.old")).unwrap()
+        } else {
+            fs::read_to_string(&path).unwrap()
+        };
         assert!(
             actual.starts_with(&format!("{PERSONAL}{collision}")),
             "{case}: {actual:?}"
@@ -324,7 +342,7 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
         if saved == "ludusavi-1" {
             assert_eq!(original, Config::path().try_read().unwrap(), "{case}");
         }
-        if case.ends_with("interrupt") || matches!(case, "exit" | "concurrent") {
+        if case.ends_with("interrupt") || matches!(case, "exit" | "concurrent" | "vanished" | "replaced") {
             // The fake command waits 30 seconds unless it is stopped.
             assert!(
                 start.elapsed() < Duration::from_secs(20),
@@ -334,6 +352,9 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
         }
         if case.starts_with("cleanup") || case == "rollback-unsaved" {
             assert!(String::from_utf8_lossy(&output.stderr).contains("Unable to remove Rclone remote"));
+        }
+        if matches!(case, "vanished" | "replaced" | "verify-failure") {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Not removing Rclone remote"));
         }
         if case == "after-interrupt" {
             assert!(path.with_extension("interrupted").exists());

@@ -1650,6 +1650,8 @@ fn configure_cloud(config: &mut Config, remote: Remote) -> Result<(), Error> {
     let outcome = setup.commit(config, &created, &interrupted);
     setup.finish(created, matches!(outcome, Ok(true)));
     unregister_sigint();
+    // `process::exit` below would otherwise drop warnings from `finish` that are still buffered.
+    log::logger().flush();
 
     match outcome {
         Ok(true) => Ok(()),
@@ -1839,10 +1841,11 @@ mod tests {
             );
             cloud_case(test, "equal-refused", "ludusavi-1", OLD, "ludusavi-1-2@ludusavi-1", 0);
             cloud_case(test, "list-failure", "ludusavi-1", OLD, "", 0);
-            cloud_case(test, "verify-failure", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
+            // Rclone can't confirm what changed, so its config is left alone.
+            cloud_case(test, "verify-failure", "ludusavi-1", &both, "", 0);
             cloud_case(test, "list-interrupt", "ludusavi-1", OLD, "", 1);
             cloud_case(test, "obscure-interrupt", "ludusavi-1", OLD, "", 1);
-            cloud_case(test, "create-unsaved", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
+            cloud_case(test, "create-unsaved", "ludusavi-1", OLD, "", 0);
             cloud_case(test, "readonly", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
             cloud_case(
                 test,
@@ -1859,7 +1862,10 @@ mod tests {
                 cloud_case(test, case, "ludusavi-2", &both, "ludusavi-1@ludusavi-2", 0);
             }
             cloud_case(test, "cleanup-list", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
-            cloud_case(test, "concurrent", "ludusavi-1", &both, "ludusavi-3@ludusavi-1", 0);
+            cloud_case(test, "concurrent", "ludusavi-1", &both, "", 0);
+            for case in ["vanished", "replaced"] {
+                cloud_case(test, case, "ludusavi-1", OLD, "", 1);
+            }
             cloud_case(test, "command", "ludusavi-1", OLD, "", 0);
             return;
         };
@@ -1869,7 +1875,13 @@ mod tests {
         let new = match case.as_str() {
             "custom" => Remote::Custom { id: "personal".into() },
             "equal" | "equal-refused" => old.clone().unwrap(),
-            "interrupt" | "collision-interrupt" | "after-interrupt" | "list-interrupt" | "obscure-interrupt" => {
+            "interrupt"
+            | "collision-interrupt"
+            | "after-interrupt"
+            | "list-interrupt"
+            | "obscure-interrupt"
+            | "vanished"
+            | "replaced" => {
                 let after = case == "after-interrupt";
                 std::thread::spawn(move || {
                     wait_for_fake_file(if after { "deleted" } else { "ready" });

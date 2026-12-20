@@ -95,9 +95,160 @@ where
 
         let staged = path.stage()?;
         staged.path().write_with_content(&content)?;
+        ensure_replaceable(&path.as_std_path_buf()?, &staged.path().as_std_path_buf()?)?;
         staged.commit()?;
         Ok(())
     }
+}
+
+/// Replacing a file gives it the staged file's identity. Refuse, before anything changes,
+/// when that would lose something that writing to the file in place would keep.
+/// `StagedFile::commit` then carries over the Unix mode and group.
+#[cfg(unix)]
+fn ensure_replaceable(target: &std::path::Path, staged: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let existing = std::fs::metadata(target)?;
+    if existing.nlink() > 1 {
+        return Err(unreplaceable("it has other hard links"));
+    }
+    let new = std::fs::metadata(staged)?;
+    let uid = (new.uid() != existing.uid()).then_some(existing.uid());
+    let gid = (new.gid() != existing.gid()).then_some(existing.gid());
+    // Changing the owner needs privileges. A group that can't be kept is left to `commit`.
+    if (uid.is_some() || gid.is_some()) && std::os::unix::fs::chown(staged, uid, gid).is_err() && uid.is_some() {
+        return Err(unreplaceable("its owner can't be kept"));
+    }
+    if has_acl(target)? {
+        return Err(unreplaceable("it has an access control list"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn has_acl(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn getxattr(
+            path: *const std::ffi::c_char,
+            name: *const std::ffi::c_char,
+            value: *mut std::ffi::c_void,
+            size: usize,
+        ) -> isize;
+    }
+    const ENODATA: i32 = 61;
+    const EOPNOTSUPP: i32 = 95;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: Both strings are NUL-terminated, and a null buffer with size 0 only queries the size.
+    let size = unsafe {
+        getxattr(
+            path.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if size >= 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(ENODATA | EOPNOTSUPP) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn has_acl(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn acl_get_file(path: *const std::ffi::c_char, kind: std::ffi::c_int) -> *mut std::ffi::c_void;
+        fn acl_free(acl: *mut std::ffi::c_void) -> std::ffi::c_int;
+    }
+    const ACL_TYPE_EXTENDED: std::ffi::c_int = 0x100;
+    const ENOENT: i32 = 2;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: The path is NUL-terminated, and a returned ACL is freed exactly once.
+    let acl = unsafe { acl_get_file(path.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = std::io::Error::last_os_error();
+        // The file exists, so ENOENT means that it has no ACL.
+        return if error.raw_os_error() == Some(ENOENT) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    unsafe { acl_free(acl) };
+    Ok(true)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn has_acl(_path: &std::path::Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// A file that only inherits its permissions matches the staged file next to it.
+#[cfg(windows)]
+fn ensure_replaceable(target: &std::path::Path, staged: &std::path::Path) -> std::io::Result<()> {
+    if security(target)? != security(staged)? {
+        return Err(unreplaceable("its owner or permissions differ from a new file's"));
+    }
+    Ok(())
+}
+
+/// The owner and DACL as an SDDL string.
+#[cfg(windows)]
+fn security(path: &std::path::Path) -> std::io::Result<String> {
+    use windows::{
+        Win32::{
+            Foundation::{HLOCAL, LocalFree},
+            Security::{
+                Authorization::{
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+                    SE_FILE_OBJECT,
+                },
+                DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            },
+        },
+        core::{HSTRING, PWSTR},
+    };
+
+    let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let mut text = PWSTR::null();
+    // SAFETY: Windows allocates both outputs, and each is freed once with LocalFree.
+    unsafe {
+        GetNamedSecurityInfoW(
+            &HSTRING::from(path),
+            SE_FILE_OBJECT,
+            info,
+            None,
+            None,
+            None,
+            None,
+            &mut descriptor,
+        )
+        .ok()?;
+        let converted =
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, info, &mut text, None);
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        converted?;
+        let sddl = text.to_string();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        sddl.map_err(std::io::Error::other)
+    }
+}
+
+fn unreplaceable(why: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("Not replacing the file because {why}"),
+    )
 }
 
 #[cfg(test)]
@@ -122,6 +273,71 @@ mod tests {
             assert!(Config::default().save_atomically().is_err());
             assert_eq!(original, path.try_read().unwrap());
         });
+    }
+
+    /// An ordinary file, with inherited permissions on Windows, is replaced.
+    #[test]
+    fn atomic_save_replaces_ordinary_config() {
+        with_temp_config_dir(|_| {
+            Config::path().write_with_content("# original config\n{}\n").unwrap();
+            let config = Config::default();
+            config.save_atomically().unwrap();
+            assert_eq!(
+                serde_yaml::to_string(&config).unwrap(),
+                Config::path().try_read().unwrap()
+            );
+        });
+    }
+
+    /// Replacing must not lose what a write in place would keep, so it refuses before changing anything.
+    #[test]
+    fn atomic_save_refuses_to_lose_file_metadata() {
+        let original = "# original config\n{}\n";
+        let refuses = |prepare: &dyn Fn(&std::path::Path) -> bool| {
+            with_temp_config_dir(|_| {
+                let path = Config::path();
+                path.write_with_content(original).unwrap();
+                if !prepare(&path.as_std_path_buf().unwrap()) {
+                    return;
+                }
+                let error = Config::default().save_atomically().unwrap_err();
+                assert!(error.to_string().contains("Not replacing the file"), "{error}");
+                assert_eq!(original, path.try_read().unwrap());
+            });
+        };
+        let run = |program: &str, args: &[&std::ffi::OsStr]| {
+            std::process::Command::new(program)
+                .args(args)
+                .output()
+                .is_ok_and(|x| x.status.success())
+        };
+
+        #[cfg(unix)]
+        refuses(&|path| {
+            std::fs::hard_link(path, path.with_extension("link")).unwrap();
+            true
+        });
+        #[cfg(target_os = "macos")]
+        refuses(&|path| {
+            assert!(run(
+                "/bin/chmod",
+                &["+a".as_ref(), "everyone allow read".as_ref(), path.as_os_str()]
+            ));
+            true
+        });
+        // Skipped where `setfacl` or ACL support is missing.
+        #[cfg(target_os = "linux")]
+        refuses(&|path| run("setfacl", &["-m".as_ref(), "u:nobody:r".as_ref(), path.as_os_str()]));
+        #[cfg(windows)]
+        refuses(&|path| {
+            // An explicit entry for BUILTIN\Guests, which a new file wouldn't inherit.
+            assert!(run(
+                "icacls",
+                &[path.as_os_str(), "/grant".as_ref(), "*S-1-5-32-546:(R)".as_ref()]
+            ));
+            true
+        });
+        let _ = &run;
     }
 
     #[test]
