@@ -62,14 +62,19 @@ where
         let path = Self::path();
         let new_content = serde_yaml::to_string(self)?;
 
-        if let Ok(old_content) = Self::load_raw(&path)
-            && old_content == new_content
-        {
+        let old_content = Self::load_raw(&path).ok();
+        if old_content.as_ref() == Some(&new_content) {
             return Ok(());
         }
 
         path.create_parent_dir()?;
-        path.write_with_content(&new_content)?;
+        if let Err(e) = path.write_with_content(&new_content) {
+            // The write may have truncated the file before failing, such as when the disk is full.
+            if let Some(old_content) = old_content {
+                let _ = path.write_with_content(&old_content);
+            }
+            return Err(e.into());
+        }
         Ok(())
     }
 }

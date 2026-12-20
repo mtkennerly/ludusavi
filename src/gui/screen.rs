@@ -745,18 +745,23 @@ pub fn other<'a>(
                         )
                         .push(
                             Container::new({
-                                let mut column = Column::new().spacing(5).push(
-                                    Row::new()
-                                        .spacing(20)
-                                        .align_y(Alignment::Center)
-                                        .push(text(TRANSLATOR.rclone_label()).width(70))
-                                        .push(histories.input(UndoSubject::RcloneExecutable))
+                                let row = Row::new()
+                                    .spacing(20)
+                                    .align_y(Alignment::Center)
+                                    .push(text(TRANSLATOR.rclone_label()).width(70));
+                                // Setup keeps using the Rclone settings it started with, so freeze them until it ends.
+                                let row = if matches!(operation, Operation::ConfigureCloud { .. }) {
+                                    row.push(text(config.apps.rclone.path.render()).width(Length::Fill))
+                                        .push(text(config.apps.rclone.arguments.clone()).width(Length::Fill))
+                                } else {
+                                    row.push(histories.input(UndoSubject::RcloneExecutable))
                                         .push_if(!is_rclone_valid, || {
                                             Icon::Error.text().width(Length::Shrink).class(style::Text::Failure)
                                         })
                                         .push(button::choose_file(BrowseFileSubject::RcloneExecutable, modifiers))
-                                        .push(histories.input(UndoSubject::RcloneArguments)),
-                                );
+                                        .push(histories.input(UndoSubject::RcloneArguments))
+                                };
+                                let mut column = Column::new().spacing(5).push(row);
 
                                 if is_rclone_valid || matches!(operation, Operation::ConfigureCloud { .. }) {
                                     let remote = match operation {

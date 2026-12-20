@@ -266,6 +266,7 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
             }),
         };
         config.try_save().unwrap();
+        let start = Instant::now();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test])
             .env("RCLONE_CONFIG", &path)
@@ -273,6 +274,14 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
             .output()
             .unwrap();
         assert_eq!(Some(code), output.status.code(), "{case}: {output:?}");
+        if matches!(case, "interrupt" | "exit" | "concurrent") {
+            // The fake create waits 30 seconds unless it is stopped.
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{case}: {:?}",
+                start.elapsed()
+            );
+        }
         if case == "cleanup" {
             assert!(String::from_utf8_lossy(&output.stderr).contains("Unable to remove Rclone remote"));
         }
