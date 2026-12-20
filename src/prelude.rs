@@ -392,29 +392,29 @@ pub fn run_command(
         let stdout = drain(child.stdout.take().unwrap());
         let stderr = drain(child.stderr.take().unwrap());
         loop {
-            if !cancel.load(Ordering::Relaxed) {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        break Output {
-                            status,
-                            stdout: stdout.join().unwrap().map_err(launch_error)?,
-                            stderr: stderr.join().unwrap().map_err(launch_error)?,
-                        };
-                    }
-                    Ok(None) => {
-                        std::thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
-                    Err(e) => log::warn!("Unable to wait for {}: {e}", executable),
+            if cancel.load(Ordering::Relaxed) {
+                // Don't wait for the readers when stopping the child.
+                stop_child(&mut child).map_err(|e| CommandError::Unstopped {
+                    program: executable.to_string(),
+                    args: collect_args(),
+                    raw: e.to_string(),
+                })?;
+                return Err(terminated());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    break Output {
+                        status,
+                        stdout: stdout.join().unwrap().map_err(launch_error)?,
+                        stderr: stderr.join().unwrap().map_err(launch_error)?,
+                    };
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => {
+                    let _ = stop_child(&mut child);
+                    return Err(launch_error(e));
                 }
             }
-            // Don't wait for the readers when stopping the child.
-            stop_child(&mut child).map_err(|e| CommandError::Unstopped {
-                program: executable.to_string(),
-                args: collect_args(),
-                raw: e.to_string(),
-            })?;
-            return Err(terminated());
         }
     } else {
         command.output().map_err(launch_error)?

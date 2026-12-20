@@ -68,10 +68,8 @@ where
             return Ok(());
         }
 
-        // A failed write must leave the previously saved configuration intact.
-        let staged = path.stage()?;
-        staged.path().write_with_content(&new_content)?;
-        staged.commit()?;
+        path.create_parent_dir()?;
+        path.write_with_content(&new_content)?;
         Ok(())
     }
 }
