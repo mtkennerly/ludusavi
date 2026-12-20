@@ -2275,6 +2275,16 @@ impl App {
 
                 iced::widget::operation::move_cursor_to(subject.input_id(), cursor_position)
             }
+            // Setup keeps using the Rclone settings it started with, so they can't change until it ends.
+            Message::Config {
+                event: config::Event::RcloneExecutable(_) | config::Event::RcloneArguments(_),
+            }
+            | Message::SelectedFile(BrowseFileSubject::RcloneExecutable, _)
+            | Message::UndoRedo(_, UndoSubject::RcloneExecutable | UndoSubject::RcloneArguments)
+                if matches!(self.operation, Operation::ConfigureCloud { .. }) =>
+            {
+                Task::none()
+            }
             Message::Config { event } => {
                 let mut task = None;
                 let invalidates_watch = event.invalidates_watch();
@@ -5754,6 +5764,24 @@ mod tests {
             let _ = app.update(Message::ConfigureCloudFinished { id: 0 });
             assert_eq!(active, app.operation);
             assert_eq!(id, app.rclone_monitor_generation);
+
+            // The Rclone settings the setup started with can't change until it ends.
+            let rclone = app.config.apps.rclone.clone();
+            let _ = app.update(Message::Config {
+                event: config::Event::RcloneArguments("--config other.conf".into()),
+            });
+            let _ = app.update(Message::Config {
+                event: config::Event::RcloneExecutable("other-rclone".into()),
+            });
+            let _ = app.update(Message::SelectedFile(
+                BrowseFileSubject::RcloneExecutable,
+                StrictPath::new("other-rclone".to_string()),
+            ));
+            let _ = app.update(Message::UndoRedo(
+                crate::gui::undoable::Action::Undo,
+                UndoSubject::RcloneArguments,
+            ));
+            assert_eq!(rclone, app.config.apps.rclone);
         };
         check_busy(&mut app);
         assert_eq!(old, app.config.cloud.remote);
