@@ -244,7 +244,7 @@ fn fake_setup() {
                 writeln!(std::io::stderr(), "Failed to save config").unwrap();
                 return;
             }
-            if matches!(case.as_str(), "vanished" | "replaced") {
+            if case.starts_with("vanished") || case == "replaced" {
                 // Rclone's save renames the config away before moving the new one in. Pause in between,
                 // or, for "replaced", act as if Rclone had then started from an empty config.
                 fs::rename(&path, path.with_extension("conf.old")).unwrap();
@@ -318,12 +318,12 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
         }
         let start = Instant::now();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test])
+            .args(["--exact", test, "--nocapture"])
             .env("RCLONE_CONFIG", &path)
             .env("LUDUSAVI_SETUP_CASE", case)
             .output()
             .unwrap();
-        let actual = if matches!(case, "vanished" | "replaced") {
+        let actual = if case.starts_with("vanished") || case == "replaced" {
             // Ludusavi must leave Rclone's config as it found it, because the remotes are only in the renamed copy.
             let left = fs::read_to_string(&path).ok();
             assert_eq!((case == "replaced").then_some(NEW), left.as_deref(), "{case}");
@@ -342,7 +342,10 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
         if saved == "ludusavi-1" {
             assert_eq!(original, Config::path().try_read().unwrap(), "{case}");
         }
-        if case.ends_with("interrupt") || matches!(case, "exit" | "concurrent" | "vanished" | "replaced") {
+        if case.ends_with("interrupt")
+            || case.starts_with("vanished")
+            || matches!(case, "exit" | "concurrent" | "replaced")
+        {
             // The fake command waits 30 seconds unless it is stopped.
             assert!(
                 start.elapsed() < Duration::from_secs(20),
@@ -353,8 +356,21 @@ pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: 
         if case.starts_with("cleanup") || case == "rollback-unsaved" {
             assert!(String::from_utf8_lossy(&output.stderr).contains("Unable to remove Rclone remote"));
         }
-        if matches!(case, "vanished" | "replaced" | "verify-failure") {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("Not removing Rclone remote"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if test.starts_with("cli::") {
+            if matches!(case, "vanished" | "replaced" | "verify-failure") {
+                assert!(stderr.contains("Not removing Rclone remote"), "{case}: {stderr}");
+            }
+            // Only a skipped rollback is reported; an ordinary cancellation stays silent.
+            let reported = stderr.contains("Ludusavi did not attempt to roll back the new remote");
+            assert_eq!(matches!(case, "vanished" | "replaced"), reported, "{case}: {stderr}");
+        }
+        // The child must reach the end of the test, unless it exits on purpose.
+        if code == 0 && case != "exit" {
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{case}: {output:?}"
+            );
         }
         if case == "after-interrupt" {
             assert!(path.with_extension("interrupted").exists());

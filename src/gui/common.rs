@@ -311,6 +311,7 @@ pub enum Message {
     },
     ConfigureCloudFinished {
         id: u64,
+        rollback: Option<Box<Error>>,
     },
     ConfirmSynchronizeCloud {
         direction: SyncDirection,

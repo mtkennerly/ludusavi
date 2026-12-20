@@ -786,42 +786,44 @@ impl RemoteSetup {
     }
 
     /// Clean up the old remote after commit, or roll back only this attempt before commit.
-    pub fn finish(self, created: RemoteCreation, committed: bool) {
+    /// Return an error to report when the rollback was skipped because remotes went missing.
+    pub fn finish(self, created: RemoteCreation, committed: bool) -> Option<Error> {
         // A Custom remote can reuse the old remote's name.
         if self.old.as_ref().is_some_and(|old| old.id() == created.remote.id()) {
-            return;
+            return None;
         }
         if committed {
             if let Some(old) = self.old.filter(Remote::needs_configuration) {
                 Rclone::new(self.app, old).delete_remote();
             }
-            return;
+            return None;
         }
 
         // Roll back only a remote that this attempt added, and only while Rclone's config looks intact.
-        let Some(before) = created.listed else {
-            return;
-        };
+        let before = created.listed?;
         let id = created.remote.id().to_string();
         if matches!(created.result, Err(CommandError::Unstopped { .. })) {
             log::warn!("Not removing Rclone remote {id} while Rclone may still be running");
-            return;
+            return None;
         }
         let rclone = Rclone::new(self.app, created.remote);
         match rclone.list_remotes(None) {
             Ok(now) if !before.is_subset(&now) => {
                 // Rclone may have been stopped while saving its config, which it does by renaming it away
                 // first. Changing it now could replace the user's remotes, so leave it as it is.
-                let missing: Vec<_> = before.difference(&now).collect();
+                let mut missing: Vec<_> = before.difference(&now).cloned().collect();
+                missing.sort();
                 log::warn!(
                     "Not removing Rclone remote {id}, because Rclone no longer lists {missing:?}. \
                      Its config may be missing or incomplete; a backup may be next to it as rclone.conf.old*"
                 );
+                return Some(Error::CloudRollbackSkipped { missing });
             }
             Ok(now) if now.contains(&id) => rclone.delete_remote(),
             Ok(_) => {}
             Err(e) => log::warn!("Not removing Rclone remote {id}, because Rclone couldn't list remotes: {e:?}"),
         }
+        None
     }
 }
 

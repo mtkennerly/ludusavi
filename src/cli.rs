@@ -1648,10 +1648,13 @@ fn configure_cloud(config: &mut Config, remote: Remote) -> Result<(), Error> {
     let interrupted = register_sigint();
     let created = setup.create(&interrupted);
     let outcome = setup.commit(config, &created, &interrupted);
-    setup.finish(created, matches!(outcome, Ok(true)));
+    let rollback = setup.finish(created, matches!(outcome, Ok(true)));
     unregister_sigint();
     // `process::exit` below would otherwise drop warnings from `finish` that are still buffered.
     log::logger().flush();
+    if let Some(e) = &rollback {
+        eprintln!("{}", TRANSLATOR.handle_error(e));
+    }
 
     match outcome {
         Ok(true) => Ok(()),

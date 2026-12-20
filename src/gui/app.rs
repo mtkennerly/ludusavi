@@ -3728,20 +3728,31 @@ impl App {
                     }
                 }
                 tasks.push(Task::future(async move {
-                    tokio::task::spawn_blocking(move || setup.finish(*created, committed))
+                    let rollback = tokio::task::spawn_blocking(move || setup.finish(*created, committed))
                         .await
                         .unwrap();
-                    Message::ConfigureCloudFinished { id }
+                    Message::ConfigureCloudFinished {
+                        id,
+                        rollback: rollback.map(Box::new),
+                    }
                 }));
                 Task::batch(tasks)
             }
-            Message::ConfigureCloudFinished { id } => {
-                if matches!(self.operation, Operation::ConfigureCloud { id: active, .. } if active == id) {
-                    self.go_idle();
-                } else {
+            Message::ConfigureCloudFinished { id, rollback } => {
+                if !matches!(self.operation, Operation::ConfigureCloud { id: active, .. } if active == id) {
                     log::debug!("Ignoring stale Rclone setup completion {id}");
+                    return Task::none();
                 }
-                Task::none()
+                let mut tasks = vec![];
+                if let Some(e) = rollback {
+                    // Stay open while exiting, so that this isn't missed.
+                    if self.exiting {
+                        tasks.push(self.abort_exit());
+                    }
+                    tasks.push(self.show_error(*e));
+                }
+                self.go_idle();
+                Task::batch(tasks)
             }
             Message::ConfirmSynchronizeCloud { direction } => {
                 let local = self.config.backup.path.clone();
@@ -5752,6 +5763,10 @@ mod tests {
                 "ludusavi-1@ludusavi-2-2",
                 0,
             );
+            // Rclone's config vanished mid-save: report it on cancel and on quit, and don't exit.
+            for case in ["vanished", "vanished-exit"] {
+                cloud_case(test, case, "ludusavi-1", OLD, "", 0);
+            }
             return;
         };
         let mut app = App {
@@ -5780,7 +5795,7 @@ mod tests {
                 id: 0,
                 created: Box::new(stale.create(&app.operation_should_cancel)),
             });
-            let _ = app.update(Message::ConfigureCloudFinished { id: 0 });
+            let _ = app.update(Message::ConfigureCloudFinished { id: 0, rollback: None });
             assert_eq!(active, app.operation);
             assert_eq!(id, app.rclone_monitor_generation);
 
@@ -5808,13 +5823,17 @@ mod tests {
         // Drive the two background steps independently of Iced's event loop.
         let path = Config::path().as_std_path_buf().unwrap();
         let backup = path.with_extension("saved");
-        let created = if case == "exit" {
+        let created = if matches!(case.as_str(), "exit" | "vanished" | "vanished-exit") {
             let flag = app.operation_should_cancel.clone();
             let worker = setup.clone();
             let handle = std::thread::spawn(move || worker.create(&flag));
             wait_for_fake_file("ready");
-            let _ = app.exit(true);
-            assert!(app.exiting);
+            if case == "vanished" {
+                let _ = app.update(Message::CancelOperation);
+            } else {
+                let _ = app.exit(true);
+                assert!(app.exiting);
+            }
             let created = handle.join().unwrap();
             assert!(matches!(created.result, Err(CommandError::Terminated { .. })));
             created
@@ -5894,17 +5913,39 @@ mod tests {
                     }]
                 ));
             }
-            "exit" => assert!(matches!(app.modals.as_slice(), [Modal::Exiting])),
+            "exit" | "vanished-exit" => assert!(matches!(app.modals.as_slice(), [Modal::Exiting])),
             _ => assert!(app.modals.is_empty()),
         }
-        setup.finish(created, committed);
+        let rollback = setup.finish(created, committed);
+        let vanished = case.starts_with("vanished");
+        assert_eq!(
+            vanished,
+            matches!(&rollback, Some(Error::CloudRollbackSkipped { missing }) if missing == &["ludusavi-1", "personal"]),
+            "{rollback:?}"
+        );
         if case == "save" {
             fs::remove_dir(&path).unwrap();
             fs::rename(backup, path).unwrap();
         }
-        let _ = app.update(Message::ConfigureCloudFinished { id });
+        let _ = app.update(Message::ConfigureCloudFinished {
+            id,
+            rollback: rollback.map(Box::new),
+        });
         assert_ne!("exit", case);
         assert!(app.operation.idle());
+        if vanished {
+            // The quit was cancelled, so the error stays visible.
+            assert!(!app.exiting);
+            let [Modal::Error { variant }] = app.modals.as_slice() else {
+                panic!("{:?}", app.modals)
+            };
+            let message = TRANSLATOR.handle_error(variant);
+            assert!(
+                message.contains("previously configured remotes: ludusavi-1, personal"),
+                "{message}"
+            );
+            assert!(message.contains("did not attempt to roll back") && message.contains("rclone.conf.old"));
+        }
     }
 
     #[test]

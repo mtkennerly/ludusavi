@@ -151,6 +151,10 @@ pub enum Error {
         path: StrictPath,
         why: String,
     },
+    /// Remotes that Rclone listed before setup were gone afterwards, so the setup wasn't rolled back.
+    CloudRollbackSkipped {
+        missing: Vec<String>,
+    },
     UnableToSynchronizeCloud(CommandError),
     CloudConflict,
     GameDidNotLaunch {
