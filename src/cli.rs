@@ -871,15 +871,19 @@ fn run_inner(
                 };
 
                 let layout = BackupLayout::new(restore_dir.clone());
-                let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-                let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-
-                let games = match evaluate_games(|| layout.restorable_game_set(), games, &title_finder) {
-                    Ok(games) => games,
-                    Err(games) => {
-                        reporter.trip_unknown_games(games.clone());
-                        reporter.print_failure();
-                        return Err(Error::CliUnrecognizedGames { games });
+                // Listing every backup needs no name lookup, so skip loading the manifest.
+                let games = if games.is_empty() {
+                    layout.restorable_game_set().into_iter().collect()
+                } else {
+                    let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
+                    let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                    match evaluate_games(|| layout.restorable_game_set(), games, &title_finder) {
+                        Ok(games) => games,
+                        Err(games) => {
+                            reporter.trip_unknown_games(games.clone());
+                            reporter.print_failure();
+                            return Err(Error::CliUnrecognizedGames { games });
+                        }
                     }
                 };
 
