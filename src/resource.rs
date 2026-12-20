@@ -81,7 +81,13 @@ where
             // With no previous file to protect, write it like `save()`, which also follows a dangling symlink.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 path.create_parent_dir()?;
-                path.write_with_content(&content)?;
+                if let Err(e) = path.write_with_content(&content) {
+                    // Don't leave a partial file where there was none. Resolve the path, so that a symlink stays.
+                    if let Ok(created) = std::fs::canonicalize(path.as_std_path_buf()?) {
+                        let _ = std::fs::remove_file(created);
+                    }
+                    return Err(e.into());
+                }
                 return Ok(());
             }
             Err(e) => return Err(e.into()),
@@ -168,6 +174,44 @@ mod tests {
             assert!(Config::path().is_symlink());
             assert_eq!(serde_yaml::to_string(&config).unwrap(), target.try_read().unwrap());
         });
+    }
+
+    /// A write that fails part-way, here at a file-size limit, leaves no new file behind.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_leaves_no_partial_new_config() {
+        const TEST: &str = "resource::tests::atomic_save_leaves_no_partial_new_config";
+        if std::env::var_os("LUDUSAVI_PARTIAL_SAVE").is_some() {
+            with_temp_config_dir(|dir| {
+                let mut config = Config::default();
+                config.apps.rclone.arguments = "x".repeat(8192);
+                assert!(config.save_atomically().is_err());
+                assert!(!Config::path().exists());
+
+                let target = dir.joined("target.yaml");
+                std::os::unix::fs::symlink(
+                    target.as_std_path_buf().unwrap(),
+                    Config::path().as_std_path_buf().unwrap(),
+                )
+                .unwrap();
+                assert!(config.save_atomically().is_err());
+                assert!(Config::path().is_symlink());
+                assert!(!target.exists());
+            });
+            return;
+        }
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"ulimit -f 2 && trap "" XFSZ && exec "$0" --exact "$1""#])
+            .arg(std::env::current_exe().unwrap())
+            .arg(TEST)
+            .env("LUDUSAVI_PARTIAL_SAVE", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
