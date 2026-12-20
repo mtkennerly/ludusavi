@@ -366,6 +366,14 @@ pub fn nav<'a>(screen: Screen, current_screen: Screen) -> Button<'a> {
         })
 }
 
+pub fn cancel_cloud_setup<'a>(cancelling: bool) -> Element<'a> {
+    if cancelling {
+        negative(TRANSLATOR.cancelling_button(), None)
+    } else {
+        negative(TRANSLATOR.cancel_button(), Some(Message::CancelOperation))
+    }
+}
+
 pub fn upload<'a>(operation: &Operation) -> Element<'a> {
     template(
         Icon::Upload.text(),

@@ -444,6 +444,12 @@ impl Translator {
                     self.handle_command_error(error)
                 )
             }
+            Error::UnableToSaveCloudConfig { path, why } => format!(
+                "{}\n\n{}: {}",
+                self.prefix_error(&self.unable_to_configure_cloud()),
+                path.render(),
+                why,
+            ),
             Error::UnableToSynchronizeCloud(error) => {
                 format!(
                     "{}\n\n{}",

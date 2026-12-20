@@ -243,7 +243,7 @@ impl Progress {
 
     pub fn view(&self, operation: &Operation) -> Element {
         let label = match operation {
-            Operation::Idle => None,
+            Operation::Idle | Operation::ConfigureCloud { .. } => None,
             Operation::Backup {
                 checking_cloud,
                 syncing_cloud,
@@ -271,7 +271,7 @@ impl Progress {
             None
         } else {
             match operation {
-                Operation::Idle => None,
+                Operation::Idle | Operation::ConfigureCloud { .. } => None,
                 Operation::Backup {
                     checking_cloud,
                     syncing_cloud,
@@ -306,7 +306,7 @@ impl Progress {
                     .push(count.map(|x| text(x).size(text_size))),
             )
             .on_press_maybe(match operation {
-                Operation::Idle | Operation::Cloud { .. } => None,
+                Operation::Idle | Operation::ConfigureCloud { .. } | Operation::Cloud { .. } => None,
                 Operation::Backup { .. } | Operation::Restore { .. } | Operation::ValidateBackups { .. } => {
                     Some(Message::ShowScanActiveGames)
                 }

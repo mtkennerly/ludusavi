@@ -1,11 +1,19 @@
 // This module is included in both the lib and bin, but not all code is used in both.
 #![allow(unused)]
 
-use std::collections::BTreeMap;
-
 use velcro::btree_map;
 
-use crate::path::StrictPath;
+use crate::{
+    cloud::Remote,
+    path::StrictPath,
+    resource::{ResourceFile, SaveableResourceFile, config::Config},
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 pub const EMPTY_HASH: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
 
@@ -79,4 +87,227 @@ pub fn make_original_path(file: &str) -> StrictPath {
 
 pub fn s(text: &str) -> String {
     text.to_string()
+}
+
+pub(crate) fn with_temp_config_dir<T>(f: impl FnOnce(&StrictPath) -> T) -> T {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = StrictPath::from(tmp.path());
+
+    struct Reset(Option<std::path::PathBuf>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *crate::prelude::CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner()) = self.0.take();
+        }
+    }
+
+    let prev = crate::prelude::CONFIG_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(tmp.path().to_path_buf());
+    let _reset = Reset(prev);
+    f(&dir)
+}
+
+/// Stand-in for Rclone in tests that need a real child process.
+/// Only runs when given a fake-rclone mode.
+#[test]
+fn fake_rclone() {
+    use std::io::Write;
+
+    let Some(mode) = std::env::args().find_map(|x| x.strip_prefix("fake-rclone=").map(str::to_string)) else {
+        return;
+    };
+
+    // The test harness only captures the print macros, so this goes straight to stderr.
+    let mut stderr = std::io::stderr();
+    match mode.as_str() {
+        "setup" => return fake_setup(),
+        "silent" => {
+            if std::env::var("LUDUSAVI_SETUP_CASE").as_deref() == Ok("command") {
+                fs::write(fake_config().with_extension("ready"), "").unwrap();
+            }
+        }
+        "partial" => {
+            let _ = write!(stderr, r#"{{"msg":"Copied (new)","#);
+        }
+        "success" => {
+            // Write everything at once and exit before it can all be read.
+            let output: String = (0..1000)
+                .map(|i| format!("{{\"msg\":\"Copied (new)\",\"object\":\"{i}.txt\"}}\n"))
+                .collect();
+            let _ = stderr.write_all(output.as_bytes());
+            std::process::exit(0);
+        }
+        "failure" => {
+            let _ = writeln!(
+                stderr,
+                r#"{{"level":"error","msg":"Failed to copy: permission denied","object":"a.txt"}}"#
+            );
+            std::process::exit(1);
+        }
+        _ => panic!("Unknown mode: {mode}"),
+    }
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+const PERSONAL: &str = "[personal]\r\ntype = local\r\n# keep this exactly\r\n";
+pub const OLD: &str = "[ludusavi-1]\ntype = box\n";
+pub const NEW: &str = "[ludusavi-2]\ntype = dropbox\n";
+
+pub fn replacement() -> Remote {
+    Remote::Dropbox {
+        id: "ludusavi-2".into(),
+    }
+}
+
+fn fake_config() -> PathBuf {
+    let path = PathBuf::from(std::env::var_os("RCLONE_CONFIG").unwrap());
+    assert_eq!(Some("fake-setup.conf"), path.file_name().and_then(|x| x.to_str()));
+    path
+}
+
+pub fn wait_for_fake_file(extension: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fake_config().with_extension(extension).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "fake Rclone timed out waiting for {extension}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn fake_setup() {
+    use std::io::Write;
+
+    let path = fake_config();
+    let case = std::env::var("LUDUSAVI_SETUP_CASE").unwrap();
+    let mut args = std::env::args().skip_while(|x| x != "fake-rclone=setup").skip(1);
+    assert_eq!("config", args.next().unwrap());
+    let action = args.next().unwrap();
+    let id = args.next().unwrap();
+    let mut contents = fs::read_to_string(&path).unwrap();
+    match action.as_str() {
+        "create" => {
+            // A file lock models Rclone's exclusive auth port and is released on process exit.
+            let port = fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.with_extension("port"))
+                .unwrap();
+            if port.try_lock().is_err() {
+                writeln!(std::io::stderr(), "address already in use").unwrap();
+                std::process::exit(2);
+            }
+            if id != "ludusavi-1" {
+                contents.push_str(&format!("[{id}]\ntype = {}\n", args.next().unwrap()));
+                fs::write(&path, contents).unwrap();
+            }
+            match case.as_str() {
+                "refused" | "equal" => {
+                    writeln!(std::io::stderr(), "Auth Error").unwrap();
+                    std::process::exit(2);
+                }
+                "interrupt" | "exit" | "concurrent" => {
+                    fs::write(path.with_extension("ready"), "").unwrap();
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+                _ => {}
+            }
+        }
+        "delete" => {
+            // Record the saved selection at deletion time, including failed deletions.
+            let saved = Config::load_from_existing(&StrictPath::from(path.with_file_name("config.yaml")))
+                .ok()
+                .and_then(|c| c.cloud.remote);
+            fs::write(
+                path.with_extension("deleted"),
+                format!("{}@{}", id, saved.as_ref().map_or("-", Remote::id)),
+            )
+            .unwrap();
+            if case == "after-interrupt" {
+                wait_for_fake_file("interrupted");
+            }
+            if case == "cleanup" {
+                std::process::exit(2);
+            }
+            let kept = contents
+                .split_inclusive('\n')
+                .scan(true, |keep, line| {
+                    if line.starts_with('[') {
+                        *keep = line.trim_end() != format!("[{id}]");
+                    }
+                    Some(if *keep { line } else { "" })
+                })
+                .collect::<String>();
+            fs::write(&path, kept).unwrap();
+        }
+        _ => panic!("Unexpected fake command"),
+    }
+}
+
+/// Run in a separate process to isolate SIGINT, process::exit and RCLONE_CONFIG.
+pub fn cloud_case(test: &str, case: &str, saved: &str, sections: &str, deleted: &str, code: i32) {
+    with_temp_config_dir(|dir| {
+        let path = dir.joined("fake-setup.conf").as_std_path_buf().unwrap();
+        fs::write(&path, format!("{PERSONAL}{OLD}")).unwrap();
+        let mut config = Config::default();
+        config.apps.rclone.path = StrictPath::from(std::env::current_exe().unwrap());
+        config.apps.rclone.arguments = "--exact testing::fake_rclone fake-rclone=setup".into();
+        config.cloud.remote = match case {
+            "initial" => None,
+            "from-custom" => Some(Remote::Custom { id: "personal".into() }),
+            _ => Some(Remote::Box {
+                id: "ludusavi-1".into(),
+            }),
+        };
+        config.try_save().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("RCLONE_CONFIG", &path)
+            .env("LUDUSAVI_SETUP_CASE", case)
+            .output()
+            .unwrap();
+        assert_eq!(Some(code), output.status.code(), "{case}: {output:?}");
+        if case == "cleanup" {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Unable to remove Rclone remote"));
+        }
+        if case == "after-interrupt" {
+            assert!(path.with_extension("interrupted").exists());
+        }
+        assert_eq!(
+            Some(saved),
+            Config::load().unwrap().cloud.remote.as_ref().map(Remote::id),
+            "{case}"
+        );
+        assert_eq!(
+            format!("{PERSONAL}{sections}"),
+            fs::read_to_string(&path).unwrap(),
+            "{case}"
+        );
+        assert_eq!(
+            deleted,
+            fs::read_to_string(path.with_extension("deleted")).unwrap_or_default(),
+            "{case}"
+        );
+        if path.with_extension("port").exists() {
+            fs::File::options()
+                .read(true)
+                .write(true)
+                .open(path.with_extension("port"))
+                .unwrap()
+                .try_lock()
+                .unwrap();
+        }
+    });
+}
+
+pub fn setup_child() -> Option<(String, Config)> {
+    let case = std::env::var("LUDUSAVI_SETUP_CASE").ok()?;
+    *crate::prelude::CONFIG_DIR.lock().unwrap() = Some(fake_config().parent().unwrap().to_owned());
+    Some((case, Config::load().unwrap()))
 }

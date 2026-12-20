@@ -758,8 +758,12 @@ pub fn other<'a>(
                                         .push(histories.input(UndoSubject::RcloneArguments)),
                                 );
 
-                                if is_rclone_valid {
-                                    let choice: RemoteChoice = config.cloud.remote.as_ref().into();
+                                if is_rclone_valid || matches!(operation, Operation::ConfigureCloud { .. }) {
+                                    let remote = match operation {
+                                        Operation::ConfigureCloud { setup, .. } => Some(&setup.new),
+                                        _ => config.cloud.remote.as_ref(),
+                                    };
+                                    let choice: RemoteChoice = remote.into();
                                     column = column
                                         .push({
                                             let mut row = Row::new()
@@ -779,15 +783,17 @@ pub fn other<'a>(
                                                     )
                                                 });
 
-                                            if let Some(Remote::Custom { .. }) = &config.cloud.remote {
+                                            if let Operation::ConfigureCloud { cancelling, .. } = operation {
+                                                row = row.push(button::cancel_cloud_setup(*cancelling));
+                                            }
+
+                                            if let Some(Remote::Custom { .. }) = remote {
                                                 row = row
                                                     .push(text(TRANSLATOR.remote_name_label()))
                                                     .push(histories.input(UndoSubject::CloudRemoteId));
                                             }
 
-                                            if let Some(description) =
-                                                config.cloud.remote.as_ref().and_then(|x| x.description())
-                                            {
+                                            if let Some(description) = remote.and_then(|x| x.description()) {
                                                 row = row.push(text(description));
                                             }
 

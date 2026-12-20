@@ -55,41 +55,29 @@ where
     Self: ResourceFile + serde::Serialize,
 {
     fn save(&self) {
-        let new_content = serde_yaml::to_string(&self).unwrap();
+        let _ = self.try_save();
+    }
 
-        if let Ok(old_content) = Self::load_raw(&Self::path())
+    fn try_save(&self) -> Result<(), AnyError> {
+        let path = Self::path();
+        let new_content = serde_yaml::to_string(self)?;
+
+        if let Ok(old_content) = Self::load_raw(&path)
             && old_content == new_content
         {
-            return;
+            return Ok(());
         }
 
-        if Self::path().create_parent_dir().is_ok() {
-            let _ = Self::path().write_with_content(&new_content);
-        }
+        // A failed write must leave the previously saved configuration intact.
+        let staged = path.stage()?;
+        staged.path().write_with_content(&new_content)?;
+        staged.commit()?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
-pub(crate) fn with_temp_config_dir<T>(f: impl FnOnce(&StrictPath) -> T) -> T {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = StrictPath::from(tmp.path());
-
-    struct Reset(Option<std::path::PathBuf>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            *crate::prelude::CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner()) = self.0.take();
-        }
-    }
-
-    let prev = crate::prelude::CONFIG_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .replace(tmp.path().to_path_buf());
-    let _reset = Reset(prev);
-    f(&dir)
-}
+pub(crate) use crate::testing::with_temp_config_dir;
 
 #[cfg(test)]
 mod tests {

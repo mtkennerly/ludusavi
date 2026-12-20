@@ -6,7 +6,7 @@ use std::{
 use iced::{Length, widget::text_input};
 
 use crate::{
-    cloud::{Remote, RemoteChoice, rclone_monitor},
+    cloud::{Remote, RemoteChoice, RemoteSetup, rclone_monitor},
     gui::{
         icon::Icon,
         modal::{ModalField, ModalInputKind},
@@ -305,8 +305,13 @@ pub enum Message {
     OpenUrl(String),
     OpenUrlAndCloseModal(String),
     EditedCloudRemote(RemoteChoice),
-    ConfigureCloudSuccess(Remote),
-    ConfigureCloudFailure(CommandError),
+    ConfigureCloudCreated {
+        id: u64,
+        result: Result<(), CommandError>,
+    },
+    ConfigureCloudFinished {
+        id: u64,
+    },
     ConfirmSynchronizeCloud {
         direction: SyncDirection,
     },
@@ -427,6 +432,11 @@ impl GameSelection {
 pub enum Operation {
     #[default]
     Idle,
+    ConfigureCloud {
+        id: u64,
+        setup: Box<RemoteSetup>,
+        cancelling: bool,
+    },
     Backup {
         finality: Finality,
         cancelling: bool,
@@ -504,6 +514,14 @@ impl Operation {
         }
     }
 
+    pub fn new_configure_cloud(id: u64, setup: RemoteSetup) -> Self {
+        Self::ConfigureCloud {
+            id,
+            setup: Box::new(setup),
+            cancelling: false,
+        }
+    }
+
     pub fn new_cloud(direction: SyncDirection, finality: Finality) -> Self {
         Self::Cloud {
             direction,
@@ -516,7 +534,7 @@ impl Operation {
 
     pub fn preview(&self) -> bool {
         match self {
-            Operation::Idle => true,
+            Operation::Idle | Operation::ConfigureCloud { .. } => true,
             Operation::Backup { finality, .. } => finality.preview(),
             Operation::Restore { finality, .. } => finality.preview(),
             Operation::ValidateBackups { .. } => true,
@@ -526,7 +544,7 @@ impl Operation {
 
     pub fn full(&self) -> bool {
         match self {
-            Operation::Idle => false,
+            Operation::Idle | Operation::ConfigureCloud { .. } => false,
             Operation::Backup { games, .. } => games.is_none(),
             Operation::Restore { games, .. } => games.is_none(),
             Operation::ValidateBackups { .. } => true,
@@ -536,7 +554,7 @@ impl Operation {
 
     pub fn games(&self) -> Option<&GameSelection> {
         match self {
-            Operation::Idle => None,
+            Operation::Idle | Operation::ConfigureCloud { .. } => None,
             Operation::Backup { games, .. } => games.as_ref(),
             Operation::Restore { games, .. } => games.as_ref(),
             Operation::ValidateBackups { .. } => None,
@@ -546,7 +564,7 @@ impl Operation {
 
     pub fn games_specified(&self) -> bool {
         match self {
-            Operation::Idle => false,
+            Operation::Idle | Operation::ConfigureCloud { .. } => false,
             Operation::Backup { games, .. } => games.as_ref().is_some_and(|xs| !xs.is_empty()),
             Operation::Restore { games, .. } => games.as_ref().is_some_and(|xs| !xs.is_empty()),
             Operation::ValidateBackups { .. } => false,
@@ -557,7 +575,7 @@ impl Operation {
     pub fn flag_cancel(&mut self) {
         match self {
             Operation::Idle => (),
-            Operation::Backup { cancelling, .. } => *cancelling = true,
+            Operation::ConfigureCloud { cancelling, .. } | Operation::Backup { cancelling, .. } => *cancelling = true,
             Operation::Restore { cancelling, .. } => *cancelling = true,
             Operation::ValidateBackups { cancelling, .. } => *cancelling = true,
             Operation::Cloud { cancelling, .. } => *cancelling = true,
@@ -566,7 +584,7 @@ impl Operation {
 
     pub fn errors(&self) -> Option<&Vec<Error>> {
         match self {
-            Operation::Idle => None,
+            Operation::Idle | Operation::ConfigureCloud { .. } => None,
             Operation::Backup { errors, .. } => Some(errors),
             Operation::Restore { errors, .. } => Some(errors),
             Operation::ValidateBackups { .. } => None,
@@ -576,7 +594,7 @@ impl Operation {
 
     pub fn push_error(&mut self, error: Error) {
         match self {
-            Operation::Idle => (),
+            Operation::Idle | Operation::ConfigureCloud { .. } => (),
             Operation::Backup { errors, .. } => errors.push(error),
             Operation::Restore { errors, .. } => errors.push(error),
             Operation::ValidateBackups { .. } => (),
@@ -586,7 +604,7 @@ impl Operation {
 
     pub fn update_integrated_cloud(&mut self, finality: Finality) {
         match self {
-            Operation::Idle => (),
+            Operation::Idle | Operation::ConfigureCloud { .. } => (),
             Operation::Backup {
                 checking_cloud,
                 syncing_cloud,
@@ -608,7 +626,7 @@ impl Operation {
         let preview = self.preview();
 
         match self {
-            Operation::Idle => (),
+            Operation::Idle | Operation::ConfigureCloud { .. } => (),
             Operation::Backup {
                 checking_cloud,
                 syncing_cloud,
@@ -637,7 +655,7 @@ impl Operation {
 
     pub fn is_cloud_active(&self) -> bool {
         match self {
-            Operation::Idle => false,
+            Operation::Idle | Operation::ConfigureCloud { .. } => false,
             Operation::Backup {
                 checking_cloud,
                 syncing_cloud,
@@ -651,7 +669,7 @@ impl Operation {
 
     pub fn integrated_checking_cloud(&self) -> bool {
         match self {
-            Operation::Idle => false,
+            Operation::Idle | Operation::ConfigureCloud { .. } => false,
             Operation::Backup { checking_cloud, .. } => *checking_cloud,
             Operation::Restore { checking_cloud, .. } => *checking_cloud,
             Operation::ValidateBackups { .. } => false,
@@ -661,7 +679,7 @@ impl Operation {
 
     pub fn integrated_syncing_cloud(&self) -> bool {
         match self {
-            Operation::Idle => false,
+            Operation::Idle | Operation::ConfigureCloud { .. } => false,
             Operation::Backup { syncing_cloud, .. } => *syncing_cloud,
             Operation::Restore { .. } => false,
             Operation::ValidateBackups { .. } => false,
@@ -671,7 +689,7 @@ impl Operation {
 
     pub fn should_sync_cloud_after(&self) -> bool {
         match self {
-            Operation::Idle => false,
+            Operation::Idle | Operation::ConfigureCloud { .. } => false,
             Operation::Backup {
                 should_sync_cloud_after,
                 ..
@@ -684,7 +702,7 @@ impl Operation {
 
     pub fn cloud_changes(&self) -> i64 {
         match self {
-            Operation::Idle => 0,
+            Operation::Idle | Operation::ConfigureCloud { .. } => 0,
             Operation::Backup { cloud_changes, .. } => *cloud_changes,
             Operation::Restore { cloud_changes, .. } => *cloud_changes,
             Operation::ValidateBackups { .. } => 0,
@@ -694,7 +712,7 @@ impl Operation {
 
     pub fn add_cloud_change(&mut self) {
         match self {
-            Operation::Idle => (),
+            Operation::Idle | Operation::ConfigureCloud { .. } => (),
             Operation::Backup { cloud_changes, .. } => *cloud_changes += 1,
             Operation::Restore { cloud_changes, .. } => *cloud_changes += 1,
             Operation::ValidateBackups { .. } => (),
@@ -704,7 +722,7 @@ impl Operation {
 
     pub fn should_force_new_full_backups(&mut self) -> bool {
         match self {
-            Operation::Idle => false,
+            Operation::Idle | Operation::ConfigureCloud { .. } => false,
             Operation::Backup {
                 force_new_full_backup, ..
             } => *force_new_full_backup,
@@ -716,7 +734,7 @@ impl Operation {
 
     pub fn set_force_new_full_backups(&mut self, value: bool) {
         match self {
-            Operation::Idle => (),
+            Operation::Idle | Operation::ConfigureCloud { .. } => (),
             Operation::Backup {
                 force_new_full_backup, ..
             } => *force_new_full_backup = value,
@@ -728,7 +746,7 @@ impl Operation {
 
     pub fn syncable_games(&self) -> Option<&HashSet<String>> {
         match self {
-            Operation::Idle => None,
+            Operation::Idle | Operation::ConfigureCloud { .. } => None,
             Operation::Backup { syncable_games, .. } => Some(syncable_games),
             Operation::Restore { .. } => None,
             Operation::ValidateBackups { .. } => None,
@@ -738,7 +756,7 @@ impl Operation {
 
     pub fn add_syncable_game(&mut self, title: String) {
         match self {
-            Operation::Idle => {}
+            Operation::Idle | Operation::ConfigureCloud { .. } => {}
             Operation::Backup { syncable_games, .. } => {
                 syncable_games.insert(title);
             }
@@ -750,7 +768,7 @@ impl Operation {
 
     pub fn active_games(&self) -> Option<&HashMap<String, chrono::DateTime<chrono::Utc>>> {
         match self {
-            Operation::Idle => None,
+            Operation::Idle | Operation::ConfigureCloud { .. } => None,
             Operation::Backup { active_games, .. } => Some(active_games),
             Operation::Restore { active_games, .. } => Some(active_games),
             Operation::ValidateBackups { active_games, .. } => Some(active_games),
@@ -760,7 +778,7 @@ impl Operation {
 
     pub fn add_active_game(&mut self, title: String) {
         match self {
-            Operation::Idle | Operation::Cloud { .. } => {}
+            Operation::Idle | Operation::ConfigureCloud { .. } | Operation::Cloud { .. } => {}
             Operation::Backup { active_games, .. }
             | Operation::Restore { active_games, .. }
             | Operation::ValidateBackups { active_games, .. } => {
@@ -771,7 +789,7 @@ impl Operation {
 
     pub fn remove_active_game(&mut self, title: &str) {
         match self {
-            Operation::Idle | Operation::Cloud { .. } => {}
+            Operation::Idle | Operation::ConfigureCloud { .. } | Operation::Cloud { .. } => {}
             Operation::Backup { active_games, .. }
             | Operation::Restore { active_games, .. }
             | Operation::ValidateBackups { active_games, .. } => {
