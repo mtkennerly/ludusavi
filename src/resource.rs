@@ -94,33 +94,50 @@ where
         }
 
         let staged = path.stage()?;
-        staged.path().write_with_content(&content)?;
+        // Check the empty staged file first, so that the content is never in a file with broader access.
         ensure_replaceable(&path.as_std_path_buf()?, &staged.path().as_std_path_buf()?)?;
+        staged.path().write_with_content(&content)?;
         staged.commit()?;
         Ok(())
     }
 }
 
 /// Replacing a file gives it the staged file's identity. Refuse, before anything changes,
-/// when that would lose something that writing to the file in place would keep.
-/// `StagedFile::commit` then carries over the Unix mode and group.
+/// when that would lose something that writing to the file in place would keep, or grant more access.
+/// On Unix, the staged file gets the owner, the group (where it matters) and the mode now;
+/// `StagedFile::commit` then finds them already in place.
 #[cfg(unix)]
 fn ensure_replaceable(target: &std::path::Path, staged: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let existing = std::fs::metadata(target)?;
     if existing.nlink() > 1 {
         return Err(unreplaceable("it has other hard links"));
     }
+    if has_acl(target)? {
+        return Err(unreplaceable("it has an access control list"));
+    }
+    // A new file can inherit an ACL from its folder, which may grant more access than the file has.
+    if has_acl(staged)? {
+        return Err(unreplaceable(
+            "a new file in its folder would get an access control list",
+        ));
+    }
+
+    // Changing the owner needs privileges, and the group needs membership, so check the result.
     let new = std::fs::metadata(staged)?;
     let uid = (new.uid() != existing.uid()).then_some(existing.uid());
     let gid = (new.gid() != existing.gid()).then_some(existing.gid());
-    // Changing the owner needs privileges. A group that can't be kept is left to `commit`.
-    if (uid.is_some() || gid.is_some()) && std::os::unix::fs::chown(staged, uid, gid).is_err() && uid.is_some() {
-        return Err(unreplaceable("its owner can't be kept"));
+    if uid.is_some() || gid.is_some() {
+        let _ = std::os::unix::fs::chown(staged, uid, gid);
     }
-    if has_acl(target)? {
-        return Err(unreplaceable("it has an access control list"));
+    let mode = existing.mode() & 0o777;
+    let _ = std::fs::set_permissions(staged, std::fs::Permissions::from_mode(mode));
+    let new = std::fs::metadata(staged)?;
+    // As in `commit`, the group matters only when it has different access from everyone else.
+    let group_matters = (mode >> 3) & 0o7 != mode & 0o7;
+    if new.uid() != existing.uid() || (group_matters && new.gid() != existing.gid()) || new.mode() & 0o777 != mode {
+        return Err(unreplaceable("its owner, group or permissions can't be kept"));
     }
     Ok(())
 }
@@ -338,6 +355,111 @@ mod tests {
             true
         });
         let _ = &run;
+    }
+
+    /// The staged file must not get broader access from its folder's inheritable ACL, even while it's written.
+    #[test]
+    fn atomic_save_refuses_inherited_access() {
+        let original = "# original config\n{}\n";
+        let run = |program: &str, args: &[&std::ffi::OsStr]| {
+            std::process::Command::new(program)
+                .args(args)
+                .output()
+                .is_ok_and(|x| x.status.success())
+        };
+        with_temp_config_dir(|dir| {
+            let path = Config::path();
+            path.write_with_content(original).unwrap();
+            let file = path.as_std_path_buf().unwrap();
+            let folder = dir.as_std_path_buf().unwrap();
+            let folder = folder.as_os_str();
+
+            // Each folder also denies writing to new files, so writing before the check fails differently.
+            #[cfg(target_os = "macos")]
+            for entry in [
+                "everyone allow read,file_inherit,only_inherit",
+                "everyone deny write,file_inherit,only_inherit",
+            ] {
+                assert!(run("/bin/chmod", &["+a".as_ref(), entry.as_ref(), folder]));
+            }
+            // Skipped where `setfacl` or ACL support is missing.
+            #[cfg(target_os = "linux")]
+            if !run(
+                "setfacl",
+                &["-d".as_ref(), "-m".as_ref(), "u::r,u:nobody:r".as_ref(), folder],
+            ) {
+                return;
+            }
+            #[cfg(windows)]
+            assert!(run(
+                "icacls",
+                &[folder, "/grant".as_ref(), "*S-1-5-32-546:(OI)(R)".as_ref()]
+            ));
+
+            #[cfg(unix)]
+            {
+                let error = Config::default().save_atomically().unwrap_err();
+                assert!(error.to_string().contains("Not replacing the file"), "{error}");
+                assert_eq!(original, path.try_read().unwrap());
+                assert!(!has_acl(&file).unwrap());
+            }
+            // Windows propagates the folder's new entry to the file, so a replacement may go ahead,
+            // but the file's access must stay the same.
+            #[cfg(windows)]
+            {
+                let before = security(&file).unwrap();
+                if Config::default().save_atomically().is_err() {
+                    assert_eq!(original, path.try_read().unwrap());
+                }
+                assert_eq!(before, security(&file).unwrap());
+            }
+            let left: Vec<_> = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|x| x.unwrap().file_name())
+                .collect();
+            assert_eq!(vec![std::ffi::OsString::from("config.yaml")], left);
+        });
+        let _ = &run;
+    }
+
+    /// A group that can't be kept, but has its own access, is refused rather than having its access removed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn atomic_save_refuses_to_lose_needed_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let original = "# original config\n{}\n";
+        for (mode, refused) in [(0o640, true), (0o644, false)] {
+            with_temp_config_dir(|dir| {
+                let path = Config::path();
+                let file = path.as_std_path_buf().unwrap();
+                // A file made under /private/tmp gets its group (wheel), which a normal user can't assign.
+                let foreign = tempfile::tempdir_in("/private/tmp").unwrap();
+                let made = foreign.path().join("config.yaml");
+                std::fs::write(&made, original).unwrap();
+                let gid = made.metadata().unwrap().gid();
+                let probe = dir.joined("probe").as_std_path_buf().unwrap();
+                std::fs::write(&probe, "").unwrap();
+                let assignable = std::os::unix::fs::chown(&probe, None, Some(gid)).is_ok();
+                std::fs::remove_file(&probe).unwrap();
+                if assignable || probe.parent().unwrap().metadata().unwrap().gid() == gid {
+                    return;
+                }
+                std::fs::rename(&made, &file).unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+
+                let result = Config::default().save_atomically();
+                if refused {
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains("Not replacing the file"), "{error}");
+                    assert_eq!(original, path.try_read().unwrap());
+                    assert_eq!(gid, file.metadata().unwrap().gid());
+                } else {
+                    result.unwrap();
+                }
+                assert_eq!(mode, file.metadata().unwrap().mode() & 0o777);
+            });
+        }
     }
 
     #[test]
