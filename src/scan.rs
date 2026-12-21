@@ -585,13 +585,21 @@ pub fn parse_paths(
         .collect()
 }
 
-/// Per-command index of the Steam `userdata` folders, so scans only add globs
-/// for Steam IDs that have a folder in a root. Anything unknown falls back to
-/// adding the patterns.
+/// Per-command index of the Steam `userdata` and `steamapps/compatdata`
+/// folders, so scans only add globs for Steam IDs that have a folder in a
+/// root. Anything unknown falls back to adding the patterns.
 #[derive(Debug, Default)]
 pub struct SteamUserdataIndex {
-    /// Keyed by `root.path().globbable()`. `None` means the root is unknown.
-    roots: HashMap<String, Option<UserdataIds>>,
+    /// Keyed by `root.path().globbable()`.
+    roots: HashMap<String, RootIds>,
+}
+
+#[derive(Debug, Default)]
+struct RootIds {
+    /// `None` means the root's userdata is unknown.
+    userdata: Option<UserdataIds>,
+    /// `None` means the root's compatdata is unknown.
+    compatdata: Option<HashSet<u32>>,
 }
 
 #[derive(Debug, Default)]
@@ -609,13 +617,16 @@ impl SteamUserdataIndex {
                 continue;
             }
             let root_globbable = root.path().globbable();
-            let ids = Self::scan_root(&root_globbable, &manifest_dir_globbable);
+            let ids = RootIds {
+                userdata: Self::scan_userdata(&root_globbable, &manifest_dir_globbable),
+                compatdata: Self::scan_compatdata(&root_globbable, &manifest_dir_globbable),
+            };
             index.roots.insert(root_globbable, ids);
         }
         index
     }
 
-    fn scan_root(root_globbable: &str, manifest_dir_globbable: &str) -> Option<UserdataIds> {
+    fn scan_userdata(root_globbable: &str, manifest_dir_globbable: &str) -> Option<UserdataIds> {
         let userdata = StrictPath::relative(
             format!("{root_globbable}/userdata"),
             Some(manifest_dir_globbable.to_string()),
@@ -666,8 +677,62 @@ impl SteamUserdataIndex {
         Some(ids)
     }
 
+    fn scan_compatdata(root_globbable: &str, manifest_dir_globbable: &str) -> Option<HashSet<u32>> {
+        let root = StrictPath::relative(root_globbable.to_string(), Some(manifest_dir_globbable.to_string())).render();
+        // A glob in the root path cannot be listed literally, so treat it as unknown.
+        if root.contains(['*', '?', '[', ']', '{', '}']) {
+            return None;
+        }
+        let root_entries = match std::fs::read_dir(&root) {
+            Ok(x) => x,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+            Err(_) => return None,
+        };
+        let (steamapps_name, compatdata_name) = compatdata_dir()
+            .split_once('/')
+            .expect("compatdata dir has steamapps/compatdata");
+        let mut ids = HashSet::new();
+        for entry in root_entries {
+            let entry = entry.ok()?;
+            if !name_lowercases_to(&entry.file_name(), steamapps_name) {
+                continue;
+            }
+            let steamapps_entries = match std::fs::read_dir(entry.path()) {
+                Ok(x) => x,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            for entry in steamapps_entries {
+                let entry = entry.ok()?;
+                if !name_lowercases_to(&entry.file_name(), compatdata_name) {
+                    continue;
+                }
+                let compatdata_entries = match std::fs::read_dir(entry.path()) {
+                    Ok(x) => x,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                };
+                for entry in compatdata_entries {
+                    let entry = entry.ok()?;
+                    let Some(id) = userdata_child_id(entry.file_name()) else {
+                        continue;
+                    };
+                    match std::fs::metadata(entry.path()) {
+                        Ok(metadata) if metadata.is_dir() => {
+                            ids.insert(id);
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return None,
+                    }
+                }
+            }
+        }
+        Some(ids)
+    }
+
     fn may_have(&self, root_globbable: &str, id: u32, screenshots: bool) -> bool {
-        let Some(Some(ids)) = self.roots.get(root_globbable) else {
+        let Some(ids) = self.roots.get(root_globbable).and_then(|x| x.userdata.as_ref()) else {
             return true;
         };
         if screenshots {
@@ -676,6 +741,46 @@ impl SteamUserdataIndex {
             ids.cloud.contains(&id)
         }
     }
+
+    fn may_have_compatdata(&self, root_globbable: &str, id: u32) -> bool {
+        let Some(ids) = self.roots.get(root_globbable).and_then(|x| x.compatdata.as_ref()) else {
+            return true;
+        };
+        ids.contains(&id)
+    }
+
+    fn may_have_compatdata_path(&self, root_globbable: &str, candidate_raw: &str) -> bool {
+        let Some(ids) = self.roots.get(root_globbable).and_then(|x| x.compatdata.as_ref()) else {
+            return true;
+        };
+        let Some(rest) = candidate_raw
+            .strip_prefix(root_globbable)
+            .and_then(|x| x.strip_prefix('/'))
+            .and_then(|x| x.strip_prefix(compatdata_dir()))
+            .and_then(|x| x.strip_prefix('/'))
+        else {
+            return true;
+        };
+        let Some(id) = rest.split('/').next().and_then(|x| x.parse::<u32>().ok()) else {
+            return true;
+        };
+        ids.contains(&id)
+    }
+}
+
+fn compatdata_dir() -> &'static str {
+    static COMPATDATA_DIR: LazyLock<String> = LazyLock::new(|| {
+        let sample = steam::compatdata_subpath(0);
+        sample
+            .strip_suffix("/0/pfx")
+            .expect("unexpected Steam compatdata_subpath format")
+            .to_string()
+    });
+    COMPATDATA_DIR.as_str()
+}
+
+fn name_lowercases_to(name: &std::ffi::OsStr, expected: &str) -> bool {
+    name.to_str().is_some_and(|name| name.to_lowercase() == expected)
 }
 
 fn userdata_child_id(name: std::ffi::OsString) -> Option<u32> {
@@ -847,6 +952,12 @@ pub fn scan_game_for_backup_with_steam_index(
 
             for (candidate, case_sensitive) in candidates {
                 log::trace!("[{name}] parsed candidate: {candidate:?}");
+                if root.store() == Store::Steam
+                    && let Some(index) = steam_index
+                    && !index.may_have_compatdata_path(&root_globbable, candidate.raw())
+                {
+                    continue;
+                }
                 if !path_data.tags.is_empty() {
                     path_tags
                         .entry(candidate.clone())
@@ -883,7 +994,7 @@ pub fn scan_game_for_backup_with_steam_index(
                 }
 
                 // Registry:
-                if !game.registry.is_empty() {
+                if !game.registry.is_empty() && steam_index.is_none_or(|x| x.may_have_compatdata(&root_globbable, id)) {
                     let prefix = format!("{}/{}", root_globbable, steam::compatdata_subpath(id));
                     paths_to_check.insert((
                         StrictPath::relative(format!("{prefix}/*.reg"), Some(manifest_dir_globbable.clone())),
@@ -4212,6 +4323,157 @@ mod tests {
         );
         let cloud_key = StrictPath::from(cloud).interpreted().unwrap().rendered();
         assert!(scan.found_files.contains_key(&cloud_key));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn steam_compatdata_index_matches_unindexed_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path().join("steam");
+        let save =
+            steam_root.join("steamapps/compatdata/4200/pfx/drive_c/users/steamuser/AppData/Roaming/MyGame/save.dat");
+        std::fs::create_dir_all(save.parent().unwrap()).unwrap();
+        std::fs::write(&save, "save").unwrap();
+
+        let case_root = tmp.path().join("steam-case");
+        let case_variant_save =
+            case_root.join("SteamApps/compatdata/4300/pfx/drive_c/users/steamuser/AppData/Roaming/MyGame/save.dat");
+        let case_sensitive = !steam_root.join("SteamApps").exists();
+        if case_sensitive {
+            std::fs::create_dir_all(case_variant_save.parent().unwrap()).unwrap();
+            std::fs::write(&case_variant_save, "save").unwrap();
+        }
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            indexed-game:
+              steam:
+                id: 4200
+              files:
+                <winAppData>/MyGame/save.dat: {}
+            case-game:
+              steam:
+                id: 4300
+              files:
+                <winAppData>/MyGame/save.dat: {}
+            missing-game:
+              steam:
+                id: 4400
+              files:
+                <winAppData>/MyGame/save.dat: {}
+            "#,
+        )
+        .unwrap();
+
+        let roots = &[
+            Root::new(StrictPath::from(steam_root), Store::Steam),
+            Root::new(StrictPath::from(case_root), Store::Steam),
+        ];
+        let manifest_dir = StrictPath::from(tmp.path());
+        let index = SteamUserdataIndex::new(roots, &manifest_dir);
+        let run = |name: &str, index: Option<&SteamUserdataIndex>| {
+            scan_game_for_backup_with_steam_index(
+                &manifest.0[name],
+                name,
+                roots,
+                &manifest_dir,
+                &Launchers::default(),
+                &BackupFilter::default(),
+                None,
+                &ToggledPaths::default(),
+                &ToggledRegistry::default(),
+                None,
+                &[],
+                false,
+                &Default::default(),
+                ONLY_CONSTRUCTIVE,
+                index,
+            )
+        };
+
+        for name in ["indexed-game", "case-game", "missing-game"] {
+            assert_eq!(
+                run(name, None).found_files,
+                run(name, Some(&index)).found_files,
+                "{name}"
+            );
+        }
+
+        let save_key = StrictPath::from(save.as_path()).interpreted().unwrap().rendered();
+        assert!(run("indexed-game", Some(&index)).found_files.contains_key(&save_key));
+        if case_sensitive {
+            let found = run("case-game", Some(&index)).found_files;
+            assert_eq!(1, found.len());
+            assert!(
+                found.keys().next().unwrap().raw().to_lowercase().ends_with(
+                    "/steamapps/compatdata/4300/pfx/drive_c/users/steamuser/appdata/roaming/mygame/save.dat"
+                )
+            );
+        }
+        assert!(run("missing-game", Some(&index)).found_files.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn steam_compatdata_index_falls_back_when_compatdata_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path().join("steam");
+        let save =
+            steam_root.join("steamapps/compatdata/4200/pfx/drive_c/users/steamuser/AppData/Roaming/MyGame/save.dat");
+        std::fs::create_dir_all(save.parent().unwrap()).unwrap();
+        std::fs::write(&save, "save").unwrap();
+        let compatdata = steam_root.join("steamapps/compatdata");
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            steam-game:
+              steam:
+                id: 4200
+              files:
+                <winAppData>/MyGame/save.dat: {}
+            "#,
+        )
+        .unwrap();
+        let roots = &[Root::new(StrictPath::from(steam_root.clone()), Store::Steam)];
+        let manifest_dir = StrictPath::from(steam_root);
+
+        let original = std::fs::metadata(&compatdata).unwrap().permissions();
+        std::fs::set_permissions(&compatdata, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&compatdata).is_ok();
+        let index = SteamUserdataIndex::new(roots, &manifest_dir);
+        std::fs::set_permissions(&compatdata, original).unwrap();
+        if readable {
+            // Running as root or with elevated privileges.
+            return;
+        }
+
+        let scan = |index: Option<&SteamUserdataIndex>| {
+            scan_game_for_backup_with_steam_index(
+                &manifest.0["steam-game"],
+                "steam-game",
+                roots,
+                &manifest_dir,
+                &Launchers::default(),
+                &BackupFilter::default(),
+                None,
+                &ToggledPaths::default(),
+                &ToggledRegistry::default(),
+                None,
+                &[],
+                false,
+                &Default::default(),
+                ONLY_CONSTRUCTIVE,
+                index,
+            )
+        };
+
+        let indexed = scan(Some(&index));
+        let unindexed = scan(None);
+        assert_eq!(indexed.found_files, unindexed.found_files);
+        let save_key = StrictPath::from(save.as_path()).interpreted().unwrap().rendered();
+        assert!(indexed.found_files.contains_key(&save_key));
     }
 
     #[test]
