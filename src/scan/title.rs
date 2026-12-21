@@ -22,7 +22,6 @@ static RE_YEAR_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" \(\d+\)$
 static RE_SYMBOLS_GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[™®©:-]"#).unwrap());
 static RE_SYMBOLS_NO_GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"['"‘’“”]"#).unwrap());
 static RE_SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#" {2,}"#).unwrap());
-static RE_AMPERSAND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#" & "#).unwrap());
 
 pub fn normalize_title(title: &str) -> String {
     let normalized = title.to_lowercase();
@@ -33,8 +32,7 @@ pub fn normalize_title(title: &str) -> String {
     let normalized = RE_SYMBOLS_GAP.replace_all(&normalized, " ");
     let normalized = RE_SYMBOLS_NO_GAP.replace_all(&normalized, "");
     let normalized = RE_SPACES.replace_all(&normalized, " ");
-    let normalized = RE_AMPERSAND.replace_all(&normalized, " and ");
-    normalized.trim().to_string()
+    normalized.trim().replace(" & ", " and ")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -442,6 +440,13 @@ mod tests {
 
         // ampersand
         assert_eq!("foo and bar", normalize_title("Foo & Bar"));
+        assert_eq!("foo and bar and baz", normalize_title("Foo & Bar & Baz"));
+        assert_eq!("foo and bar", normalize_title("Foo  &  Bar"));
+        assert_eq!("foo&bar", normalize_title("Foo&Bar"));
+        assert_eq!("& foo", normalize_title("& Foo"));
+        assert_eq!("& foo", normalize_title(" & Foo"));
+        assert_eq!("foo &", normalize_title("Foo &"));
+        assert_eq!("foo &", normalize_title("Foo & "));
     }
 
     #[test]
