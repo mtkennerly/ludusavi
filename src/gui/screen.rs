@@ -22,7 +22,7 @@ use crate::{
         },
     },
     lang::{Language, TRANSLATOR},
-    prelude::{AVAILABLE_PARALELLISM, STEAM_DECK},
+    prelude::{AVAILABLE_PARALELLISM, STEAM_DECK, SyncDirection},
     resource::{
         cache::Cache,
         config::{self, BackupFormat, CloudFilter, Config, SortKey, Theme, ZipCompression},
@@ -354,8 +354,7 @@ pub fn other<'a>(
     let is_rclone_valid = config.apps.rclone.is_valid();
     let is_cloud_configured = config.cloud.remote.is_some();
     let is_cloud_path_valid = crate::cloud::validate_cloud_path(&config.cloud.path).is_ok();
-    let cloud_paused = is_cloud_configured && !config.backup.game_settings.together();
-    let can_sync = is_cloud_configured && is_cloud_path_valid && !cloud_paused;
+    let can_sync = is_cloud_configured && is_cloud_path_valid;
 
     let content = Column::new()
         .push_if(*STEAM_DECK, || {
@@ -659,7 +658,6 @@ pub fn other<'a>(
                                             machine_badge().view()
                                         }),
                                 )
-                                .push_if(cloud_paused, || text(TRANSLATOR.split_cloud_warning()))
                                 .push(Row::new().spacing(5).align_y(Alignment::Center).push(checkbox(
                                     TRANSLATOR.automatic_backup_enabled(),
                                     config.backup.automatic.enabled,
@@ -846,10 +844,12 @@ pub fn other<'a>(
                                                     Icon::Error.text().width(Length::Shrink).class(style::Text::Failure)
                                                 })
                                         })
-                                        .push_if(cloud_paused, || text(TRANSLATOR.split_cloud_warning()))
                                         .push_if(can_sync, || {
                                             Row::new()
                                                 .spacing(20)
+                                                .push_if(!config.backup.game_settings.together(), || {
+                                                    Badge::new(&TRANSLATOR.shared_saves()).view()
+                                                })
                                                 .align_y(Alignment::Center)
                                                 .push(button::upload(operation))
                                                 .push(button::download(operation))
@@ -859,6 +859,18 @@ pub fn other<'a>(
                                                     Message::config(|_| config::Event::ToggleCloudSynchronize),
                                                 ))
                                         })
+                                        .push_if(
+                                            can_sync && config.backup.game_settings == config::GameSettings::Separate,
+                                            || {
+                                                Row::new()
+                                                    .spacing(20)
+                                                    .align_y(Alignment::Center)
+                                                    .push(machine_badge().view())
+                                                    .push(button::settings_cloud(operation, SyncDirection::Upload))
+                                                    .push(button::settings_cloud(operation, SyncDirection::Download))
+                                                    .push(text(TRANSLATOR.manual_cloud_only()))
+                                            },
+                                        )
                                         .push_if(!is_cloud_configured, || text(TRANSLATOR.cloud_not_configured()))
                                         .push_if(!is_cloud_path_valid, || {
                                             text(TRANSLATOR.prefix_warning(&TRANSLATOR.cloud_path_invalid()))

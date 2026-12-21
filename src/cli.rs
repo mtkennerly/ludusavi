@@ -248,14 +248,13 @@ fn run_inner(
         split_config: Some(machine),
         path: Some(root),
         games,
-        no_cloud_sync,
         ..
     } = &mut sub
     {
         let settings = Partition::settings_path(root, machine);
         *root = root.joined("saves");
         *games = parse_games(std::mem::take(games));
-        *no_cloud_sync = true;
+
         let summary = watch_summary.as_deref_mut();
         run_partition(
             sub.clone(),
@@ -365,13 +364,18 @@ fn run_partition(
             let prefix_candidates =
                 semantic::PrefixCandidates::new(&config, &manifest, &roots, &launchers, &steam_shortcuts, &games);
 
-            let cloud_sync = negatable_flag(
-                cloud_sync && !preview,
-                no_cloud_sync,
-                config.cloud.synchronize
-                    && !preview
-                    && crate::cloud::validate_cloud_config(&config, &config.cloud.path).is_ok(),
-            );
+            // The settings pass is local even with an explicit --cloud-sync.
+            let cloud_sync = partition != Partition::Settings
+                && !preview
+                && negatable_flag(
+                    cloud_sync,
+                    no_cloud_sync,
+                    config.cloud.synchronize
+                        && crate::cloud::validate_cloud_config(&config, &config.cloud.path).is_ok(),
+                );
+            if cloud_sync && partition == Partition::Saves {
+                config.cloud.path = crate::cloud::split_remote(&config.cloud.path, None)?;
+            }
             let mut should_sync_cloud_after = cloud_sync && !preview;
             let mut should_sync_cloud_after_even_if_unchanged = false;
             if cloud_sync {
@@ -672,13 +676,18 @@ fn run_partition(
             };
             let prefix_candidates = semantic::PrefixCandidates::scan(&config, &manifest, &title_finder, &games);
 
-            let cloud_sync = negatable_flag(
-                cloud_sync && !preview,
-                no_cloud_sync,
-                config.cloud.synchronize
-                    && !preview
-                    && crate::cloud::validate_cloud_config(&config, &config.cloud.path).is_ok(),
-            );
+            let remote = crate::cloud::restore_remote(&config, &restore_dir);
+            if let Some(path) = &remote {
+                config.cloud.path.clone_from(path);
+            }
+            let cloud_sync = remote.is_some()
+                && negatable_flag(
+                    cloud_sync && !preview,
+                    no_cloud_sync,
+                    config.cloud.synchronize
+                        && !preview
+                        && crate::cloud::validate_cloud_config(&config, &config.cloud.path).is_ok(),
+                );
             if cloud_sync {
                 let changes = sync_cloud(
                     &config,
@@ -1185,13 +1194,12 @@ fn run_partition(
             } => {
                 let games = parse_games(games);
 
-                let local = local.unwrap_or(config.backup.path.clone());
-                let cloud = cloud.unwrap_or(config.cloud.path.clone());
+                let (local, cloud) = cloud_paths(&config, local, cloud)?;
 
                 let finality = if preview { Finality::Preview } else { Finality::Final };
                 let direction = SyncDirection::Upload;
 
-                let layout = BackupLayout::new(config.restore.path.clone());
+                let layout = BackupLayout::new(local.clone());
                 let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
                 let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
@@ -1229,13 +1237,12 @@ fn run_partition(
             } => {
                 let games = parse_games(games);
 
-                let local = local.unwrap_or(config.backup.path.clone());
-                let cloud = cloud.unwrap_or(config.cloud.path.clone());
+                let (local, cloud) = cloud_paths(&config, local, cloud)?;
 
                 let finality = if preview { Finality::Preview } else { Finality::Final };
                 let direction = SyncDirection::Download;
 
-                let layout = BackupLayout::new(config.restore.path.clone());
+                let layout = BackupLayout::new(local.clone());
                 let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
                 let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
@@ -1739,6 +1746,23 @@ fn cloud_progress_bar() -> ProgressBar {
     let bar = ProgressBar::new(100).with_style(style);
     bar.enable_steady_tick(PROGRESS_BAR_REFRESH_INTERVAL);
     bar
+}
+
+fn cloud_paths(
+    config: &Config,
+    local: Option<StrictPath>,
+    cloud: Option<String>,
+) -> Result<(StrictPath, String), Error> {
+    match (local, cloud) {
+        (Some(local), Some(cloud)) => Ok((local, cloud)),
+        (None, None) => crate::cloud::target(config, false),
+        (local, cloud) if config.backup.game_settings.together() => Ok((
+            local.unwrap_or_else(|| config.backup.path.clone()),
+            cloud.unwrap_or_else(|| config.cloud.path.clone()),
+        )),
+        // Never pair a custom folder with an implicit split mirror.
+        _ => Err(Error::CloudPathInvalid),
+    }
 }
 
 fn sync_cloud(

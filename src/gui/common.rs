@@ -90,6 +90,7 @@ pub enum BackupPhase {
         launchers: Launchers,
     },
     GameScanned {
+        syncable: bool,
         scan_info: Option<ScanInfo>,
         backup_info: Option<BackupInfo>,
     },
@@ -308,6 +309,7 @@ pub enum Message {
     EditedCloudRemote(RemoteChoice),
     ConfigureCloudSuccess(Remote),
     ConfigureCloudFailure(CommandError),
+    ConfirmSettingsCloud(SyncDirection),
     ConfirmSynchronizeCloud {
         direction: SyncDirection,
     },

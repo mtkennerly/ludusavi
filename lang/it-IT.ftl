@@ -267,4 +267,4 @@ game-settings-exclude = Escludi dal backup
 shared-saves = Salvataggi condivisi
 machine-settings = Impostazioni di { $machine }
 machine-unavailable = Impossibile determinare il nome del computer, necessario per i backup separati.
-split-cloud-warning = La sincronizzazione cloud integrata è sospesa se le impostazioni di gioco non sono incluse nei salvataggi.
+manual-cloud-only = Solo sincronizzazione manuale

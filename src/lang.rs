@@ -1623,8 +1623,8 @@ impl Translator {
         translate("machine-unavailable")
     }
 
-    pub fn split_cloud_warning(&self) -> String {
-        translate("split-cloud-warning")
+    pub fn manual_cloud_only(&self) -> String {
+        translate("manual-cloud-only")
     }
 
     pub fn automatic_backup_enabled(&self) -> String {

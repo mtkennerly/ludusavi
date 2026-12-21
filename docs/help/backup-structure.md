@@ -28,7 +28,7 @@ Choose **Other → Backup → Game settings**. The choice applies to GUI preview
 * **Don’t back up** continues using `saves` and skips settings. Existing settings backups remain available.
 
 Only files tagged exclusively as `config` count as settings. Mixed files, untagged files and registry data stay with saves.
-Choose a dedicated destination and check previews before sharing anything. Built-in cloud sync pauses in the last two modes.
+Choose a dedicated destination and check previews before sharing anything. In the last two modes, automatic cloud sync covers shared saves only.
 Changing modes does not move earlier backups. Normal retention applies within each active folder.
 
 In **Restore Mode**, select **Shared saves** or the machine badge when available.
@@ -51,8 +51,25 @@ varies, so check both previews before sharing any files. Existing backups
 remain in their original location. Each folder uses normal backup retention.
 The two backups run separately and can succeed or fail independently.
 
-Share only the saves directory if you want to keep settings local. Automatic
-cloud sync is disabled for these split backups. Restore from the desired
+For Syncthing, share only the saves directory if you want settings to stay local.
+For built-in cloud sync, use a dedicated remote folder with permission to create sibling folders.
+For example, with the cloud path `games/ludusavi`, combined backups use that original path,
+shared saves use `games/ludusavi-saves`, and this computer’s settings use
+`games/ludusavi-settings/machine-desktop` for the label `desktop`.
+Existing backups are not migrated. Check that the sibling paths are unused before switching.
+
+In **Other → Cloud**, use the shared saves row for normal transfers. When settings are separate,
+the second row uploads or downloads only this computer’s settings, on request.
+Each transfer mirrors its source and can delete destination-only files. Preview changes first.
+A settings download updates backup files. Restoring those files to the game is a separate step.
+Use distinct computer names. If two computers use the same label, they share the same settings mirror.
+
+CLI `backup` and `watch` with `--split-config` use the automatic cloud preference for saves.
+Use `--no-cloud-sync` to stay local. For a manual CLI transfer in split mode, supply both
+`--local` and `--cloud` to select an explicit pair. For example, preview a settings upload with
+`ludusavi cloud upload --preview --local ./library/config/machine-desktop --cloud games/ludusavi-settings/machine-desktop`.
+
+Restore from the desired
 folder explicitly, previewing the paths first.
 
 ```sh

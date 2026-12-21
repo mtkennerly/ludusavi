@@ -153,8 +153,8 @@ pub enum Subcommand {
         #[clap(long, value_parser = parse_strict_path)]
         path: Option<StrictPath>,
         /// Back up config-only files to config/machine-NAME and other data to saves
-        /// under a dedicated --path. Disables automatic cloud sync.
-        #[clap(long, value_name="NAME", requires="path", value_parser=parse_machine, conflicts_with_all=["api", "cloud_sync"])]
+        /// under a dedicated --path. Cloud sync applies to saves only.
+        #[clap(long, value_name="NAME", requires="path", value_parser=parse_machine, conflicts_with="api")]
         split_config: Option<String>,
 
         /// Don't ask for confirmation.
@@ -569,8 +569,8 @@ pub enum Subcommand {
         #[clap(long, value_parser = parse_strict_path)]
         path: Option<StrictPath>,
         /// Back up config-only files to config/machine-NAME and other data to saves
-        /// under a dedicated --path. Disables automatic cloud sync.
-        #[clap(long, value_name="NAME", requires="path", value_parser=parse_machine, conflicts_with_all=["cloud_sync"])]
+        /// under a dedicated --path. Cloud sync applies to saves only.
+        #[clap(long, value_name="NAME", requires="path", value_parser=parse_machine)]
         split_config: Option<String>,
 
         /// Format in which to store new backups.
@@ -1063,7 +1063,7 @@ mod tests {
                 assert!(parse(&[label]).is_err());
             }
             assert!(Cli::try_parse_from(["ludusavi", command, "--split-config", "deck"]).is_err());
-            assert!(parse(&["deck", "--cloud-sync"]).is_err());
+            assert!(parse(&["deck", "--cloud-sync"]).is_ok());
             assert!(parse(&["My_Deck-1"]).is_ok());
         }
     }
