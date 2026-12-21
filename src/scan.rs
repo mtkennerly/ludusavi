@@ -585,6 +585,103 @@ pub fn parse_paths(
         .collect()
 }
 
+/// Per-command index of the Steam `userdata` folders, so scans only add globs
+/// for Steam IDs that have a folder in a root. Anything unknown falls back to
+/// adding the patterns.
+#[derive(Debug, Default)]
+pub struct SteamUserdataIndex {
+    /// Keyed by `root.path().globbable()`. `None` means the root is unknown.
+    roots: HashMap<String, Option<UserdataIds>>,
+}
+
+#[derive(Debug, Default)]
+struct UserdataIds {
+    cloud: HashSet<u32>,
+    screenshots: HashSet<u32>,
+}
+
+impl SteamUserdataIndex {
+    pub fn new(roots: &[Root], manifest_dir: &StrictPath) -> Self {
+        let manifest_dir_globbable = manifest_dir.globbable();
+        let mut index = Self::default();
+        for root in roots {
+            if root.store() != Store::Steam || root.path().raw().trim().is_empty() {
+                continue;
+            }
+            let root_globbable = root.path().globbable();
+            let ids = Self::scan_root(&root_globbable, &manifest_dir_globbable);
+            index.roots.insert(root_globbable, ids);
+        }
+        index
+    }
+
+    fn scan_root(root_globbable: &str, manifest_dir_globbable: &str) -> Option<UserdataIds> {
+        let userdata = StrictPath::relative(
+            format!("{root_globbable}/userdata"),
+            Some(manifest_dir_globbable.to_string()),
+        )
+        .render();
+        // A glob in the root path cannot be listed literally, so treat it as unknown.
+        if userdata.contains(['*', '?', '[', ']', '{', '}']) {
+            return None;
+        }
+        let entries = match std::fs::read_dir(&userdata) {
+            Ok(x) => x,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(UserdataIds::default()),
+            Err(_) => return None,
+        };
+        let mut ids = UserdataIds::default();
+        for entry in entries {
+            let entry = entry.ok()?;
+            let user_dir = entry.path();
+            if !user_dir.is_dir() {
+                continue;
+            }
+            for child in std::fs::read_dir(&user_dir).ok()? {
+                let child = child.ok()?;
+                if let Some(id) = userdata_child_id(child.file_name()) {
+                    ids.cloud.insert(id);
+                }
+            }
+            let app760 = user_dir.join("760");
+            if app760.is_dir() {
+                for entry in std::fs::read_dir(&app760).ok()? {
+                    let entry = entry.ok()?;
+                    if !name_lowercases_to(&entry.file_name(), "remote") {
+                        continue;
+                    }
+                    let remote = entry.path();
+                    if !remote.is_dir() {
+                        continue;
+                    }
+                    for child in std::fs::read_dir(&remote).ok()? {
+                        let child = child.ok()?;
+                        if let Some(id) = userdata_child_id(child.file_name()) {
+                            ids.screenshots.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        Some(ids)
+    }
+
+    fn may_have(&self, root_globbable: &str, id: u32, screenshots: bool) -> bool {
+        let Some(Some(ids)) = self.roots.get(root_globbable) else {
+            return true;
+        };
+        if screenshots {
+            ids.screenshots.contains(&id)
+        } else {
+            ids.cloud.contains(&id)
+        }
+    }
+}
+
+fn userdata_child_id(name: std::ffi::OsString) -> Option<u32> {
+    name.to_str()?.parse::<u32>().ok()
+}
+
 pub fn scan_game_for_backup(
     game: &Game,
     name: &str,
@@ -600,6 +697,42 @@ pub fn scan_game_for_backup(
     reverse_redirects_on_restore: bool,
     steam_shortcuts: &SteamShortcuts,
     only_constructive_backups: bool,
+) -> ScanInfo {
+    scan_game_for_backup_with_steam_index(
+        game,
+        name,
+        roots,
+        manifest_dir,
+        launchers,
+        filter,
+        wine_prefix,
+        ignored_paths,
+        ignored_registry,
+        previous,
+        redirects,
+        reverse_redirects_on_restore,
+        steam_shortcuts,
+        only_constructive_backups,
+        None,
+    )
+}
+
+pub fn scan_game_for_backup_with_steam_index(
+    game: &Game,
+    name: &str,
+    roots: &[Root],
+    manifest_dir: &StrictPath,
+    launchers: &Launchers,
+    filter: &BackupFilter,
+    wine_prefix: Option<&StrictPath>,
+    ignored_paths: &ToggledPaths,
+    #[cfg_attr(not(target_os = "windows"), allow(unused))] ignored_registry: &ToggledRegistry,
+    previous: Option<&LatestBackup>,
+    redirects: &[RedirectConfig],
+    reverse_redirects_on_restore: bool,
+    steam_shortcuts: &SteamShortcuts,
+    only_constructive_backups: bool,
+    steam_index: Option<&SteamUserdataIndex>,
 ) -> ScanInfo {
     log::trace!("[{name}] beginning scan for backup");
 
@@ -726,16 +859,20 @@ pub fn scan_game_for_backup(
         if root.store() == Store::Steam {
             for id in all_ids.steam(steam_shortcut.map(|x| x.id)) {
                 // Cloud saves:
-                paths_to_check.insert((
-                    StrictPath::relative(
-                        format!("{}/userdata/*/{}/remote/", root_globbable, id),
-                        Some(manifest_dir_globbable.clone()),
-                    ),
-                    None,
-                ));
+                if steam_index.is_none_or(|x| x.may_have(&root_globbable, id, false)) {
+                    paths_to_check.insert((
+                        StrictPath::relative(
+                            format!("{}/userdata/*/{}/remote/", root_globbable, id),
+                            Some(manifest_dir_globbable.clone()),
+                        ),
+                        None,
+                    ));
+                }
 
                 // Screenshots:
-                if !filter.exclude_store_screenshots {
+                if !filter.exclude_store_screenshots
+                    && steam_index.is_none_or(|x| x.may_have(&root_globbable, id, true))
+                {
                     paths_to_check.insert((
                         StrictPath::relative(
                             format!("{}/userdata/*/760/remote/{}/screenshots/*.*", root_globbable, id),
@@ -3885,6 +4022,196 @@ mod tests {
             velcro::hash_set![cloud_key, shot_key],
             scan_no_reg.found_files.keys().cloned().collect()
         );
+    }
+
+    #[test]
+    fn steam_userdata_index_matches_unindexed_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path().join("steam");
+        let userdata = steam_root.join("userdata");
+
+        let cloud = userdata.join("123/4200/remote/cloud.sav");
+        let shot = userdata.join("456/760/remote/7777/screenshots/shot.jpg");
+        let mixed_case_shot = userdata.join("456/760/Remote/8888/screenshots/shot.jpg");
+        let shortcut_save = userdata.join("456/4444/remote/shortcut.sav");
+        for path in [&cloud, &shot, &mixed_case_shot, &shortcut_save] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "data").unwrap();
+        }
+
+        #[cfg(unix)]
+        let symlink_save = {
+            let real_user = tmp.path().join("real-user");
+            let path = real_user.join("9999/remote/symlink.sav");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "data").unwrap();
+            std::os::unix::fs::symlink(&real_user, userdata.join("789")).unwrap();
+            Some(path)
+        };
+        #[cfg(not(unix))]
+        let symlink_save: Option<std::path::PathBuf> = None;
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            cloud-game:
+              steam:
+                id: 4200
+            shot-game:
+              steam:
+                id: 7777
+            mixed-case-shot-game:
+              steam:
+                id: 8888
+            empty-game:
+              steam:
+                id: 5555
+            symlink-game:
+              steam:
+                id: 9999
+            shortcut-game: {}
+            "#,
+        )
+        .unwrap();
+        let shortcuts = SteamShortcuts::with(
+            "shortcut-game",
+            SteamShortcut {
+                id: 4444,
+                start_dir: None,
+                exe: None,
+            },
+        );
+        let roots = &[Root::new(StrictPath::from(steam_root.clone()), Store::Steam)];
+        let manifest_dir = StrictPath::from(steam_root);
+        let index = SteamUserdataIndex::new(roots, &manifest_dir);
+        let run = |name: &str, exclude_store_screenshots: bool, index: Option<&SteamUserdataIndex>| {
+            scan_game_for_backup_with_steam_index(
+                &manifest.0[name],
+                name,
+                roots,
+                &manifest_dir,
+                &Launchers::default(),
+                &BackupFilter {
+                    exclude_store_screenshots,
+                    ..Default::default()
+                },
+                None,
+                &ToggledPaths::default(),
+                &ToggledRegistry::default(),
+                None,
+                &[],
+                false,
+                &shortcuts,
+                ONLY_CONSTRUCTIVE,
+                index,
+            )
+        };
+
+        let games = [
+            "cloud-game",
+            "shot-game",
+            "mixed-case-shot-game",
+            "empty-game",
+            "symlink-game",
+            "shortcut-game",
+        ];
+        for exclude_store_screenshots in [false, true] {
+            for name in games {
+                assert_eq!(
+                    run(name, exclude_store_screenshots, None).found_files,
+                    run(name, exclude_store_screenshots, Some(&index)).found_files,
+                    "{name} screenshots={exclude_store_screenshots}"
+                );
+            }
+        }
+
+        let cloud_key = StrictPath::from(cloud).interpreted().unwrap().rendered();
+        let shot_key = StrictPath::from(shot).interpreted().unwrap().rendered();
+        let mixed_case_shot_key = StrictPath::from(mixed_case_shot).interpreted().unwrap().rendered();
+        let shortcut_key = StrictPath::from(shortcut_save).interpreted().unwrap().rendered();
+        let root_globbable = roots[0].path().globbable();
+        assert!(index.may_have(&root_globbable, 8888, true));
+        assert!(
+            run("cloud-game", false, Some(&index))
+                .found_files
+                .contains_key(&cloud_key)
+        );
+        assert!(
+            run("shot-game", false, Some(&index))
+                .found_files
+                .contains_key(&shot_key)
+        );
+        if !Os::HOST.is_case_sensitive() {
+            assert!(
+                run("mixed-case-shot-game", false, Some(&index))
+                    .found_files
+                    .contains_key(&mixed_case_shot_key)
+            );
+        }
+        assert!(!run("shot-game", true, Some(&index)).found_files.contains_key(&shot_key));
+        assert!(run("empty-game", false, Some(&index)).found_files.is_empty());
+        assert!(
+            run("shortcut-game", false, Some(&index))
+                .found_files
+                .contains_key(&shortcut_key)
+        );
+        if let Some(path) = symlink_save {
+            let key = StrictPath::from(path).interpreted().unwrap().rendered();
+            assert!(run("symlink-game", false, Some(&index)).found_files.contains_key(&key));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn steam_userdata_index_falls_back_when_userdata_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path().join("steam");
+        let userdata = steam_root.join("userdata");
+        let cloud = userdata.join("123/4200/remote/cloud.sav");
+        std::fs::create_dir_all(cloud.parent().unwrap()).unwrap();
+        std::fs::write(&cloud, "cloud").unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            steam-game:
+              steam:
+                id: 4200
+            "#,
+        )
+        .unwrap();
+        let roots = &[Root::new(StrictPath::from(steam_root.clone()), Store::Steam)];
+        let manifest_dir = StrictPath::from(steam_root);
+
+        let original = std::fs::metadata(&userdata).unwrap().permissions();
+        std::fs::set_permissions(&userdata, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&userdata).is_ok();
+        let index = SteamUserdataIndex::new(roots, &manifest_dir);
+        std::fs::set_permissions(&userdata, original).unwrap();
+        if readable {
+            // Running as root or with elevated privileges.
+            return;
+        }
+
+        let scan = scan_game_for_backup_with_steam_index(
+            &manifest.0["steam-game"],
+            "steam-game",
+            roots,
+            &manifest_dir,
+            &Launchers::default(),
+            &BackupFilter::default(),
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            None,
+            &[],
+            false,
+            &Default::default(),
+            ONLY_CONSTRUCTIVE,
+            Some(&index),
+        );
+        let cloud_key = StrictPath::from(cloud).interpreted().unwrap().rendered();
+        assert!(scan.found_files.contains_key(&cloud_key));
     }
 
     #[test]
