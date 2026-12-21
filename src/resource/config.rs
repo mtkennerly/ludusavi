@@ -15,7 +15,7 @@ use crate::{
         ResourceFile, SaveableResourceFile,
         manifest::{self, CloudMetadata, Manifest, Store},
     },
-    scan::{ScanKind, registry::RegistryItem},
+    scan::{Partition, ScanKind, layout::BackupLayout, registry::RegistryItem},
 };
 
 pub const MANIFEST_URL: &str =
@@ -109,6 +109,7 @@ pub enum Event {
     CloudPath(String),
     SortCustomGames,
     OnlyConstructiveBackups(bool),
+    GameSettings(GameSettings),
     AutomaticBackupEnabled(bool),
     AutomaticBackupPollInterval(u64),
     AutomaticBackupExitDelay(u64),
@@ -122,7 +123,8 @@ impl Event {
                 ScanKind::Backup => true,
                 ScanKind::Restore => false,
             },
-            Self::Root(_)
+            Self::GameSettings(_)
+            | Self::Root(_)
             | Self::RootStore(_, _)
             | Self::RootLutrisDatabase(_, _)
             | Self::SecondaryManifest(_)
@@ -1265,6 +1267,13 @@ pub struct BackupConfig {
     pub format: BackupFormats,
     /// Don't create a new backup if there are only removed saves and no new/edited ones.
     pub only_constructive: bool,
+    /// GUI policy for files tagged exclusively as game configuration.
+    #[serde(
+        alias = "splitConfig",
+        deserialize_with = "GameSettings::read",
+        skip_serializing_if = "GameSettings::together"
+    )]
+    pub game_settings: GameSettings,
     /// Settings for automatic backups when games exit.
     pub automatic: AutomaticBackup,
 }
@@ -1560,6 +1569,91 @@ impl Default for ManifestConfig {
     }
 }
 
+/// Derived locally so a copied preferences file cannot select another computer’s settings.
+pub static MACHINE: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+    let host = whoami::fallible::hostname().ok()?;
+    Some(machine_label(&host)).filter(|x| !x.is_empty())
+});
+
+pub fn valid_machine_label(label: &str) -> bool {
+    (1..=64).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn machine_label(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() || valid_machine_label(&host) {
+        return host;
+    }
+    let prefix: String = host
+        .chars()
+        .take(51)
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("{prefix}-{}", &crate::prelude::sha1(host)[..12])
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum GameSettings {
+    #[default]
+    Together,
+    Separate,
+    Exclude,
+}
+
+impl GameSettings {
+    pub const ALL: &'static [Self] = &[Self::Together, Self::Separate, Self::Exclude];
+
+    pub fn together(&self) -> bool {
+        *self == Self::Together
+    }
+
+    fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Choice {
+            Current(GameSettings),
+            Checkbox(bool),
+        }
+        Ok(match <Choice as serde::Deserialize>::deserialize(d)? {
+            Choice::Current(mode) => mode,
+            Choice::Checkbox(true) => Self::Separate,
+            Choice::Checkbox(false) => Self::Together,
+        })
+    }
+}
+
+impl std::fmt::Display for GameSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&TRANSLATOR.game_settings_mode(*self))
+    }
+}
+
+impl BackupConfig {
+    pub fn targets(&self) -> Vec<(Partition, StrictPath)> {
+        if self.game_settings.together() || self.path.raw().trim().is_empty() {
+            return vec![(Partition::All, self.path.clone())];
+        }
+        let mut targets = vec![(Partition::Saves, self.path.joined("saves"))];
+        if self.game_settings == GameSettings::Separate
+            && let Some(name) = MACHINE.as_deref()
+        {
+            targets.push((Partition::Settings, Partition::settings_path(&self.path, name)));
+        }
+        targets
+    }
+
+    pub fn layouts(&self) -> Vec<(Partition, BackupLayout)> {
+        self.targets()
+            .into_iter()
+            .map(|(part, path)| (part, BackupLayout::new(path)))
+            .collect()
+    }
+}
+
 impl Default for BackupConfig {
     fn default() -> Self {
         Self {
@@ -1572,6 +1666,7 @@ impl Default for BackupConfig {
             retention: Retention::default(),
             format: Default::default(),
             only_constructive: Default::default(),
+            game_settings: GameSettings::Together,
             automatic: Default::default(),
         }
     }
@@ -2349,6 +2444,36 @@ mod tests {
     use crate::testing::s;
 
     #[test]
+    fn game_settings_migrate_and_round_trip() {
+        for (yaml, expected) in [
+            ("{}", GameSettings::Together),
+            ("splitConfig: false", GameSettings::Together),
+            ("splitConfig: true", GameSettings::Separate),
+            ("gameSettings: exclude", GameSettings::Exclude),
+        ] {
+            let backup: BackupConfig = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(expected, backup.game_settings);
+            let saved = serde_yaml::to_string(&backup).unwrap();
+            assert!(!saved.contains("splitConfig"));
+            assert_eq!(
+                expected,
+                serde_yaml::from_str::<BackupConfig>(&saved).unwrap().game_settings
+            );
+        }
+    }
+
+    #[test]
+    fn machine_labels_are_bounded_and_do_not_create_subfolders() {
+        assert_eq!("desktop-1", machine_label("DESKTOP-1"));
+        for name in ["../other", "pc.local", "déjà", &"x".repeat(90)] {
+            let label = machine_label(name);
+            assert!((1..=64).contains(&label.len()));
+            assert!(label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        }
+        assert_ne!(machine_label("pc.local"), machine_label("pc/local"));
+    }
+
+    #[test]
     fn full_retention_must_be_nonzero_but_differential_can_be_zero() {
         for full in ["0", "-1", "256"] {
             let yaml = format!("backup:\n  retention:\n    full: {full}");
@@ -2409,6 +2534,7 @@ mod tests {
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: false,
+                    game_settings: GameSettings::Together,
                     automatic: Default::default(),
                 },
                 restore: RestoreConfig {
@@ -2550,6 +2676,7 @@ mod tests {
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: true,
+                    game_settings: GameSettings::Together,
                     automatic: AutomaticBackup {
                         enabled: true,
                         poll_interval: 5,
@@ -2790,6 +2917,7 @@ customGames:
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: false,
+                    game_settings: GameSettings::Together,
                     automatic: Default::default(),
                 },
                 restore: RestoreConfig {
@@ -4111,6 +4239,7 @@ customGames:
                 enabled: false,
                 scan_kind: ScanKind::Backup,
             },
+            Event::GameSettings(GameSettings::Separate),
             Event::Root(EditAction::Add),
             Event::RootStore(0, Store::Steam),
             Event::RootLutrisDatabase(0, s("/pga.db")),

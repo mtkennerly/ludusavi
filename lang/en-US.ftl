@@ -327,3 +327,12 @@ automatic-backup-failed = Automatic backup failed
 backup-at-time = Backup at {$time}
 
 close-to-tray = Keep running in the system tray when closed
+
+game-settings = Game settings
+game-settings-together = Back up with saves
+game-settings-separate = Back up separately per computer
+game-settings-exclude = Don’t back up
+shared-saves = Shared saves
+machine-settings = Settings for { $machine }
+machine-unavailable = Cannot determine this computer’s name. Separate backups require a computer name.
+split-cloud-warning = Built-in cloud sync is paused unless game settings are backed up with saves.

@@ -34,6 +34,10 @@ use crate::{
 const RCLONE_URL: &str = "https://rclone.org/downloads";
 const RELEASE_URL: &str = "https://github.com/mtkennerly/ludusavi/releases";
 
+fn machine_badge() -> Badge {
+    Badge::new(&TRANSLATOR.machine_settings(config::MACHINE.as_deref().unwrap_or("?")))
+}
+
 fn template(content: Column) -> Element {
     Container::new(content.spacing(15).align_x(Alignment::Center))
         .height(Length::Fill)
@@ -119,7 +123,10 @@ impl Backup {
                         ),
                         self.log.is_filtered(),
                     ))
-                    .push(button::filter(self.log.search.show)),
+                    .push(button::filter(self.log.search.show))
+                    .push_if(config.backup.game_settings == config::GameSettings::Separate, || {
+                        machine_badge().view()
+                    }),
             )
             .push(make_status_row(
                 &self.log.compute_operation_status(
@@ -241,6 +248,22 @@ impl Restore {
                     )
                     .push(button::sort_order(sort.reversed)),
             )
+            .push_if(!config.backup.game_settings.together(), || {
+                let mut row = Row::new().spacing(10).align_y(Alignment::Center);
+                for (part, path) in config.backup.targets() {
+                    let mut badge = match part {
+                        crate::scan::Partition::All => continue,
+                        crate::scan::Partition::Saves => Badge::new(&TRANSLATOR.shared_saves()),
+                        crate::scan::Partition::Settings => machine_badge(),
+                    }
+                    .tooltip(path.render());
+                    if path != config.restore.path && operation.idle() {
+                        badge = badge.faded(true).on_press(Message::SelectRestoreSource(path));
+                    }
+                    row = row.push(badge.view());
+                }
+                row
+            })
             .push(self.log.view(
                 Self::SCAN_KIND,
                 config,
@@ -331,6 +354,8 @@ pub fn other<'a>(
     let is_rclone_valid = config.apps.rclone.is_valid();
     let is_cloud_configured = config.cloud.remote.is_some();
     let is_cloud_path_valid = crate::cloud::validate_cloud_path(&config.cloud.path).is_ok();
+    let cloud_paused = is_cloud_configured && !config.backup.game_settings.together();
+    let can_sync = is_cloud_configured && is_cloud_path_valid && !cloud_paused;
 
     let content = Column::new()
         .push_if(*STEAM_DECK, || {
@@ -617,6 +642,24 @@ pub fn other<'a>(
                                     config.backup.only_constructive,
                                     Message::config(config::Event::OnlyConstructiveBackups),
                                 )))
+                                .push(
+                                    Row::new()
+                                        .spacing(5)
+                                        .align_y(Alignment::Center)
+                                        .push(text(TRANSLATOR.game_settings_field()))
+                                        .push(
+                                            pick_list(
+                                                config::GameSettings::ALL,
+                                                Some(config.backup.game_settings),
+                                                Message::config(config::Event::GameSettings),
+                                            )
+                                            .class(style::PickList::Primary),
+                                        )
+                                        .push_if(config.backup.game_settings == config::GameSettings::Separate, || {
+                                            machine_badge().view()
+                                        }),
+                                )
+                                .push_if(cloud_paused, || text(TRANSLATOR.split_cloud_warning()))
                                 .push(Row::new().spacing(5).align_y(Alignment::Center).push(checkbox(
                                     TRANSLATOR.automatic_backup_enabled(),
                                     config.backup.automatic.enabled,
@@ -803,7 +846,8 @@ pub fn other<'a>(
                                                     Icon::Error.text().width(Length::Shrink).class(style::Text::Failure)
                                                 })
                                         })
-                                        .push_if(is_cloud_configured && is_cloud_path_valid, || {
+                                        .push_if(cloud_paused, || text(TRANSLATOR.split_cloud_warning()))
+                                        .push_if(can_sync, || {
                                             Row::new()
                                                 .spacing(20)
                                                 .align_y(Alignment::Center)

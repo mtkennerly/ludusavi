@@ -61,3 +61,66 @@ fn invalid_config_is_not_reset_without_confirmation() {
     assert_eq!(invalid, fs::read_to_string(path).unwrap());
     assert!(!config.path().join("cache.yaml").exists());
 }
+
+#[test]
+fn split_config_keeps_machine_settings_out_of_shared_backups() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let slot = dir.join("slot");
+    let prefs = dir.join("graphics.ini");
+    let mixed = dir.join("mixed");
+    let other = dir.join("untagged");
+    fs::write(dir.join("config.yaml"), "roots: []").unwrap();
+    let file = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+    fs::write(
+        dir.join("manifest.yaml"),
+        json!({"Test": {"files": {
+            (file(&slot)): {"tags":["save"]}, (file(&prefs)): {"tags":["config"]},
+            (file(&mixed)): {"tags":["save","config"]}, (file(&other)): {}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(&slot, "level1").unwrap();
+    fs::write(&prefs, "1080p").unwrap();
+    fs::write(&mixed, "both").unwrap();
+    fs::write(&other, "unknown").unwrap();
+    let root = dir.join("split");
+    let invoke = |action: &str, path: &std::path::Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ludusavi"))
+            .env("HOME", dir)
+            .arg("--config")
+            .arg(dir)
+            .args(["--no-manifest-update", action, "--force", "--path"])
+            .arg(path)
+            .args(args)
+            .arg("Test")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    invoke("backup", &root, &["--split-config", "Desktop", "--preview"]);
+    assert!(!root.exists());
+    invoke("backup", &root, &["--split-config", "Desktop"]);
+    let saves = root.join("saves");
+    let mapping = || fs::read_to_string(saves.join("Test/mapping.yaml")).unwrap();
+    let old = mapping();
+    for name in ["slot", "mixed", "untagged"] {
+        assert!(old.contains(name), "{old}");
+    }
+    assert!(!old.contains("graphics.ini"));
+    fs::write(&prefs, "800p").unwrap();
+    invoke("backup", &root, &["--split-config", "deck"]);
+    assert_eq!(old, mapping());
+    for (machine, resolution) in [("desktop", "1080p"), ("deck", "800p")] {
+        let path = root.join(format!("config/machine-{machine}"));
+        fs::write(&slot, "progress").unwrap();
+        invoke("restore", &path, &["--no-cloud-sync"]);
+        assert_eq!(fs::read_to_string(&slot).unwrap(), "progress");
+        assert_eq!(fs::read_to_string(&prefs).unwrap(), resolution);
+    }
+    invoke("restore", &saves, &["--no-cloud-sync"]);
+    assert_eq!(fs::read_to_string(&slot).unwrap(), "level1");
+    assert_eq!(fs::read_to_string(&prefs).unwrap(), "800p");
+}

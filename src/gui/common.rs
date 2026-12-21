@@ -85,7 +85,7 @@ pub enum BackupPhase {
     RegisterCommands {
         subjects: Vec<String>,
         manifest: Manifest,
-        layout: Box<BackupLayout>,
+        layouts: Vec<(crate::scan::Partition, BackupLayout)>,
         steam: SteamShortcuts,
         launchers: Launchers,
     },
@@ -217,6 +217,7 @@ pub enum Message {
     Config {
         event: config::Event,
     },
+    SelectRestoreSource(StrictPath),
     CheckAppRelease,
     AppReleaseChecked(Result<crate::metadata::Release, String>),
     UpdateManifest {

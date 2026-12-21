@@ -1,6 +1,7 @@
 ## Unreleased
 
 * Added:
+  * CLI: `backup` and `watch` can separate config-only files by machine with `--split-config` (#218).
   * _Experimental_:
     Ludusavi can now translate native Windows file paths into Wine prefixes and vice versa.
     During a scan, these will appear like any other redirected path.

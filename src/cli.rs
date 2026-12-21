@@ -33,8 +33,8 @@ use crate::{
         manifest::Manifest,
     },
     scan::{
-        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
-        TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
+        BackupId, DuplicateDetector, Launchers, OperationStepDecision, Partition, ScanKind, SteamShortcuts,
+        TitleFinder, TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
     },
     watch, wrap,
 };
@@ -236,11 +236,50 @@ pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool,
 }
 
 fn run_inner(
+    mut sub: Subcommand,
+    no_update: bool,
+    try_update: bool,
+    mut watch_summary: Option<&mut WatchBackupSummary>,
+    config: Config,
+) -> Result<(), Error> {
+    // Give each partition its own native layout, change detection and retention.
+    // Read stdin only once so a piped game selection applies to both passes.
+    if let Subcommand::Backup {
+        split_config: Some(machine),
+        path: Some(root),
+        games,
+        no_cloud_sync,
+        ..
+    } = &mut sub
+    {
+        let settings = Partition::settings_path(root, machine);
+        *root = root.joined("saves");
+        *games = parse_games(std::mem::take(games));
+        *no_cloud_sync = true;
+        let summary = watch_summary.as_deref_mut();
+        run_partition(
+            sub.clone(),
+            no_update,
+            try_update,
+            summary,
+            config.clone(),
+            Partition::Saves,
+        )?;
+        if let Subcommand::Backup { path, .. } = &mut sub {
+            *path = Some(settings);
+        }
+        return run_partition(sub, true, false, watch_summary, config, Partition::Settings);
+    }
+    run_partition(sub, no_update, try_update, watch_summary, config, Partition::All)
+}
+
+fn run_partition(
     sub: Subcommand,
     no_manifest_update: bool,
     try_manifest_update: bool,
     mut watch_summary: Option<&mut WatchBackupSummary>,
     mut config: Config,
+    partition: Partition,
 ) -> Result<(), Error> {
     if let Some(threads) = get_threads_from_env().or(config.runtime.threads) {
         initialize_rayon(threads);
@@ -254,6 +293,7 @@ fn run_inner(
 
     match sub {
         Subcommand::Backup {
+            split_config: _,
             preview,
             path,
             force,
@@ -274,7 +314,11 @@ fn run_inner(
             ask_downgrade,
             games,
         } => {
-            let games = parse_games(games);
+            let games = if partition == Partition::All {
+                parse_games(games)
+            } else {
+                games
+            };
 
             let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
 
@@ -405,7 +449,7 @@ fn run_inner(
                     return None;
                 }
 
-                let scan_info = scan_game_for_backup(
+                let mut scan_info = scan_game_for_backup(
                     game,
                     name,
                     &roots,
@@ -421,6 +465,7 @@ fn run_inner(
                     &steam_shortcuts,
                     config.backup.only_constructive,
                 );
+                partition.filter(&mut scan_info);
                 let ignored = !&config.is_game_enabled_for_backup(name) && !games_specified && !include_disabled;
                 let decision = if ignored {
                     OperationStepDecision::Ignored
@@ -1405,6 +1450,7 @@ fn run_inner(
 
                 if let Err(err) = run(
                     Subcommand::Backup {
+                        split_config: None,
                         games: vec![game_name.clone()],
                         force: true,
                         no_force_cloud_conflict: no_force_cloud_conflict || !force,
@@ -1442,6 +1488,7 @@ fn run_inner(
             }
         }
         Subcommand::Watch {
+            split_config,
             preview,
             path,
             format,
@@ -1469,7 +1516,10 @@ fn run_inner(
             let games_specified = !requested.is_empty();
             let manifest = load_manifest(&config, &mut cache, no_manifest_update, try_manifest_update)?;
 
-            let backup_dir = path.clone().unwrap_or_else(|| config.backup.path.clone());
+            let mut backup_dir = path.clone().unwrap_or_else(|| config.backup.path.clone());
+            if split_config.is_some() {
+                backup_dir = backup_dir.joined("saves");
+            }
             if !preview {
                 prepare_backup_target(&backup_dir)?;
             }
@@ -1565,6 +1615,7 @@ fn run_inner(
                         let mut summary = WatchBackupSummary::default();
                         let has_error = match run_inner(
                             Subcommand::Backup {
+                                split_config: split_config.clone(),
                                 preview,
                                 path: path.clone(),
                                 force: true,
