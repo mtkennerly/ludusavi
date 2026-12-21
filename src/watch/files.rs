@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -13,28 +13,73 @@ use crate::{prelude::app_dir, scan::backup_candidates};
 
 const QUIET: Duration = Duration::from_secs(10);
 
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct Burst {
+    first: Instant,
+    last: Instant,
+}
+
+impl Burst {
+    fn ready(&self, now: Instant) -> bool {
+        now.duration_since(self.last) >= QUIET || now.duration_since(self.first) >= MAX_WAIT
+    }
+}
+
+type Stamp = (SystemTime, u64);
+
+fn stamp(path: &std::path::Path) -> Option<Stamp> {
+    let meta = path.metadata().ok()?;
+    meta.is_file().then_some((meta.modified().ok()?, meta.len()))
+}
+
+#[derive(Debug, Default)]
+struct State {
+    pending: BTreeMap<String, Burst>,
+    files: HashMap<PathBuf, Stamp>,
+    checked: Option<Instant>,
+    rescan: bool,
+}
+
+impl State {
+    fn mark(&mut self, game: &str, now: Instant) {
+        self.pending
+            .entry(game.to_owned())
+            .and_modify(|burst| burst.last = now)
+            .or_insert(Burst { first: now, last: now });
+    }
+}
+
 #[derive(Clone, Debug, Default)]
-pub struct Changes(Arc<Mutex<BTreeMap<String, Instant>>>);
+pub struct Changes(Arc<Mutex<State>>);
 
 impl Changes {
+    // Limit rebuilds on persistently failing backends so ticks can still dispatch backups.
+    pub fn needs_rescan(&self, now: Instant) -> bool {
+        let state = self.0.lock().unwrap();
+        state.rescan && state.checked.is_none_or(|last| now.duration_since(last) >= MAX_WAIT)
+    }
+
     pub fn pending(&self) -> Vec<String> {
-        self.0.lock().unwrap().keys().cloned().collect()
+        self.0.lock().unwrap().pending.keys().cloned().collect()
     }
 
     pub fn ready(&self, now: Instant) -> Vec<String> {
         self.0
             .lock()
             .unwrap()
+            .pending
             .iter()
-            .filter(|(_, last)| now.duration_since(**last) >= QUIET)
+            .filter(|(_, burst)| burst.ready(now))
             .map(|(game, _)| game.clone())
             .collect()
     }
 
     // A write may have arrived between checking readiness and dispatch.
     pub fn consume(&self, game: &str, now: Instant) -> bool {
-        let mut pending = self.0.lock().unwrap();
-        if pending.get(game).is_none_or(|last| now.duration_since(*last) >= QUIET) {
+        let pending = &mut self.0.lock().unwrap().pending;
+        if pending.get(game).is_none_or(|burst| burst.ready(now)) {
             pending.remove(game);
             true
         } else {
@@ -52,6 +97,7 @@ impl Changes {
         recent: &BTreeSet<String>,
         backups: &BTreeSet<String>,
     ) -> Option<RecommendedWatcher> {
+        self.0.lock().unwrap().rescan = false;
         let mut targets = Targets::default();
         let base = app_dir();
         let destination = path_key(&config.backup.path, Os::HOST)?;
@@ -76,12 +122,16 @@ impl Changes {
         let ignored = config.backup.toggled_paths.clone();
         let changes = self.clone();
         let dirs = std::mem::take(&mut targets.dirs);
+        let paths = std::mem::take(&mut targets.paths);
         let mut watcher = RecommendedWatcher::new(
             move |result: notify::Result<Event>| match result {
                 Ok(event) => targets.record(event, &changes, |game, path| {
                     !filter.is_path_ignored(path) && !ignored.is_ignored(game, path)
                 }),
-                Err(error) => log::warn!("Unable to monitor game files: {error}"),
+                Err(error) => {
+                    log::warn!("Unable to monitor game files: {error}");
+                    changes.0.lock().unwrap().rescan = true;
+                }
             },
             notify::Config::default().with_follow_symlinks(false),
         )
@@ -92,13 +142,52 @@ impl Changes {
                 log::warn!("Unable to watch {}: {error}", dir.display());
             }
         }
+        self.reconcile(paths, config);
         Some(watcher)
+    }
+
+    // Already on the index worker. Compare metadata without holding the callback lock.
+    fn reconcile(&self, paths: BTreeMap<PathBuf, BTreeSet<String>>, config: &Config) {
+        let mut files = HashMap::new();
+        for (root, games) in paths {
+            for entry in walkdir::WalkDir::new(root)
+                .max_depth(100)
+                .follow_root_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.into_path();
+                let Some(current) = stamp(&path) else { continue };
+                files.insert(path.clone(), current);
+                let changed = {
+                    let state = self.0.lock().unwrap();
+                    state.checked.is_some() && state.files.get(&path) != Some(&current)
+                };
+                if changed {
+                    let file = StrictPath::from(path);
+                    for game in &games {
+                        if !config.backup.filter.is_path_ignored(&file)
+                            && !config.backup.toggled_paths.is_ignored(game, &file)
+                        {
+                            self.0.lock().unwrap().mark(game, Instant::now());
+                        }
+                    }
+                }
+            }
+        }
+        let mut state = self.0.lock().unwrap();
+        state.checked = Some(Instant::now());
+        state.files = files;
     }
 }
 
 #[derive(Default)]
 struct Targets {
     games: HashMap<String, BTreeSet<String>>,
+    paths: BTreeMap<PathBuf, BTreeSet<String>>,
     dirs: BTreeMap<PathBuf, RecursiveMode>,
 }
 
@@ -106,6 +195,7 @@ impl Targets {
     fn add(&mut self, game: &str, path: &StrictPath, destination: &str) {
         let Some(key) = path_key(path, Os::HOST) else { return };
         let Ok(mut dir) = path.as_std_path_buf() else { return };
+        let root = dir.clone();
         let recursive = path.is_dir();
         // Watch a file's parent so replacing it by rename keeps working.
         if !recursive && (!path.is_file() || !dir.pop()) {
@@ -120,12 +210,13 @@ impl Targets {
         if recursive {
             *mode = RecursiveMode::Recursive;
         }
+        self.paths.entry(root).or_default().insert(game.to_owned());
         self.games.entry(key).or_default().insert(game.to_owned());
     }
 
     fn record(&self, event: Event, changes: &Changes, included: impl Fn(&str, &StrictPath) -> bool) {
         if event.need_rescan() {
-            log::warn!("File watcher lost events. Run a backup to check for missed changes.");
+            changes.0.lock().unwrap().rescan = true;
         }
         if !matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
             return;
@@ -143,7 +234,12 @@ impl Targets {
                 if let Some(games) = self.games.get(ancestor) {
                     for game in games {
                         if included(game, &file) {
-                            changes.0.lock().unwrap().insert(game.clone(), Instant::now());
+                            let current = stamp(&path);
+                            let mut state = changes.0.lock().unwrap();
+                            state.mark(game, Instant::now());
+                            if let Some(current) = current {
+                                state.files.insert(path.clone(), current);
+                            }
                         }
                     }
                 }
@@ -164,16 +260,58 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn continuous_writes_have_a_deadline_per_burst() {
+        let changes = Changes::default();
+        let start = Instant::now();
+        for i in 0..3600 {
+            let now = start + Duration::from_secs(i);
+            if i % 5 == 0 {
+                changes.0.lock().unwrap().mark("A", now);
+            }
+            if i % 65 == 60 {
+                assert_eq!(changes.ready(now), ["A"]);
+                assert!(changes.consume("A", now));
+            } else {
+                assert!(changes.ready(now).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_recovers_missed_writes_even_without_an_overflow_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("slot");
+        fs::write(&file, "old").unwrap();
+        let changes = Changes::default();
+        let config = Config::default();
+        let refresh = || changes.reconcile([(tmp.path().to_owned(), ["A".into()].into())].into(), &config);
+        refresh();
+        assert!(changes.pending().is_empty());
+        fs::write(&file, "missed").unwrap();
+        refresh();
+        assert_eq!(changes.pending(), ["A"]);
+        assert!(changes.consume("A", Instant::now() + QUIET));
+        Targets::default().record(
+            Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan),
+            &changes,
+            |_, _| true,
+        );
+        assert!(changes.needs_rescan(Instant::now() + MAX_WAIT));
+        refresh();
+        assert!(changes.pending().is_empty());
+        fs::remove_file(file).unwrap();
+        refresh();
+        assert!(changes.pending().is_empty());
+    }
+
+    #[test]
     fn waits_for_quiet_per_game_and_rechecks_before_dispatch() {
         let changes = Changes::default();
         let now = Instant::now();
-        changes
-            .0
-            .lock()
-            .unwrap()
-            .extend([("A".into(), now), ("B".into(), now + QUIET)]);
+        changes.0.lock().unwrap().mark("A", now);
+        changes.0.lock().unwrap().mark("B", now + QUIET);
         assert_eq!(changes.ready(now + QUIET), ["A"]);
-        changes.0.lock().unwrap().insert("A".into(), now + QUIET);
+        changes.0.lock().unwrap().mark("A", now + QUIET);
         assert!(!changes.consume("A", now + QUIET));
         assert_eq!(changes.ready(now + QUIET * 2), ["A", "B"]);
         assert!(changes.consume("A", now + QUIET * 2));

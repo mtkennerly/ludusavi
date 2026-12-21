@@ -22,9 +22,10 @@ In the GUI, open `Other` → `Backup` and enable **Back up enabled games automat
 Run a backup preview to discover your games. You can also enable backups on game exit.
 
 Ludusavi watches existing files and folders for enabled games in your recent scan or backup history.
-After about ten seconds without another write to a game's files, Ludusavi checks that game for changes
-and uses your usual backup settings, including retention and cloud synchronization.
-By default, this works even while playing. A pause in writing cannot guarantee a complete save.
+Ludusavi queues a check after ten seconds without a write or one minute from the first write,
+whichever comes first. The check runs on an available polling tick and uses your usual backup
+settings, including retention and cloud synchronization.
+By default, this works even while playing. A backup can capture a save that is still being written.
 Enable **Wait until the game closes** to keep changes pending while Ludusavi detects the game running.
 This only backs up games with file changes unless you also enable the separate game exit trigger.
 If a process scan fails or a game has no detection target, the backup stays pending.
@@ -35,7 +36,9 @@ Consider keeping multiple backups.
 * Monitoring pauses during restores. Deletions alone and Windows registry edits do not trigger backups.
 * New files inside watched directories can trigger backups. Newly matching wildcard paths or
   recreated folders may need another preview or the next five-minute watch refresh.
-  Refreshing watches does not replay missed changes.
+  Each refresh checks for new files and changes in size or modification time since monitoring began.
+  If the watcher reports lost events, Ludusavi requests an earlier refresh, at most once per minute.
+  A missed edit that preserves both size and modification time can go undetected.
 * File notifications can be missed, especially on network drives. Keep scheduled backups for coverage.
   In Flatpak, only accessible paths can be watched.
 

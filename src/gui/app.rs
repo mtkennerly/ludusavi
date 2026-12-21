@@ -1539,7 +1539,7 @@ impl App {
 
                 let revision = self.watch.monitor.revision();
 
-                if self.watch.needs_index_build() {
+                if self.watch.needs_index_build() || (files && self.watch.files.needs_rescan(Instant::now())) {
                     if self.is_manifest_pending() {
                         return Task::none();
                     }
