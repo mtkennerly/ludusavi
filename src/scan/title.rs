@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
 };
 
 use itertools::Itertools;
@@ -54,7 +54,7 @@ pub struct TitleFinder {
     steam_ids: HashMap<u32, String>,
     gog_ids: HashMap<u64, String>,
     lutris_ids: HashMap<String, String>,
-    normalized: HashMap<String, String>,
+    normalized: OnceLock<HashMap<String, String>>,
     aliases: HashMap<String, String>,
 }
 
@@ -83,29 +83,34 @@ impl TitleFinder {
         let lutris_ids = manifest.map_lutris_ids_to_names();
         let aliases = manifest.aliases();
 
-        let mut normalized: HashMap<String, String> = HashMap::new();
-        for title in games.keys() {
-            match normalized.entry(normalize_title(title)) {
-                Entry::Vacant(entry) => {
-                    entry.insert(title.clone());
-                }
-                Entry::Occupied(mut entry) => {
-                    let key = entry.key();
-                    if strsim::jaro_winkler(title, key) > strsim::jaro_winkler(entry.get(), key) {
-                        entry.get_mut().clone_from(title);
-                    }
-                }
-            }
-        }
-
         Self {
             games,
             steam_ids,
             gog_ids,
             lutris_ids,
-            normalized,
+            normalized: OnceLock::new(),
             aliases,
         }
+    }
+
+    fn normalized_titles(&self) -> &HashMap<String, String> {
+        self.normalized.get_or_init(|| {
+            let mut normalized: HashMap<String, String> = HashMap::with_capacity(self.games.len());
+            for title in self.games.keys() {
+                match normalized.entry(normalize_title(title)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(title.clone());
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let key = entry.key();
+                        if strsim::jaro_winkler(title, key) > strsim::jaro_winkler(entry.get(), key) {
+                            entry.get_mut().clone_from(title);
+                        }
+                    }
+                }
+            }
+            normalized
+        })
     }
 
     fn eligible(&self, game: &str, backup: bool, restore: bool) -> bool {
@@ -226,10 +231,11 @@ impl TitleFinder {
                     }
                 }
 
-                if normalized {
+                if normalized && !names.is_empty() {
+                    let normalized_titles = self.normalized_titles();
                     for name in &names {
                         let key = normalize_title(name);
-                        if let Some(found) = self.normalized.get(&key)
+                        if let Some(found) = normalized_titles.get(&key)
                             && self.eligible(found, backup, restore)
                         {
                             let score = strsim::jaro_winkler(found, &key);
@@ -744,6 +750,46 @@ mod tests {
                 ..Default::default()
             })
         );
+    }
+
+    #[test]
+    fn normalized_index_is_built_lazily() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            "Foo Bar":
+                steam:
+                    id: 100
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        assert!(finder.normalized.get().is_none());
+
+        assert_eq!(Some("Foo Bar".to_string()), finder.find_one_by_name("Foo Bar"));
+        assert!(finder.normalized.get().is_none());
+
+        assert_eq!(
+            Some("Foo Bar".to_string()),
+            finder.find_one_by_normalized_name("Foo Bar")
+        );
+        assert!(finder.normalized.get().is_none());
+
+        assert_eq!(
+            btree_map! { "Foo Bar".to_string(): TitleMatch::perfect() },
+            finder.find(TitleQuery {
+                steam_id: Some(100),
+                normalized: true,
+                multiple: true,
+                ..Default::default()
+            })
+        );
+        assert!(finder.normalized.get().is_none());
+
+        assert_eq!(
+            Some("Foo Bar".to_string()),
+            finder.find_one_by_normalized_name("Foo Bar (2020)")
+        );
+        assert!(finder.normalized.get().is_some());
     }
 
     #[test]
