@@ -19,6 +19,35 @@ fn make_fuzzy_matcher() -> fuzzy_matcher::skim::SkimMatcherV2 {
         })
 }
 
+fn normalize_install_dir(candidate: &str) -> String {
+    // A space-consolidating regex would be better, but is too much of a performance hit.
+    // Also, this is used for files/folders, so we can always ignore illegal characters.
+    candidate
+        .replace(['_', '-'], " ")
+        .replace(INVALID_FILE_CHARS, " ")
+        .replace("    ", " ")
+        .replace("   ", " ")
+        .replace("  ", " ")
+}
+
+fn score_normalized(
+    matcher: &fuzzy_matcher::skim::SkimMatcherV2,
+    reference: &str,
+    normalized_candidate: &str,
+    ideal: Option<i64>,
+) -> Option<i64> {
+    let actual = matcher.fuzzy_match(reference, normalized_candidate);
+    if let (Some(ideal), Some(actual)) = (ideal, actual) {
+        if actual == ideal {
+            return Some(i64::MAX);
+        } else if actual > (ideal / 4 * 3) {
+            return Some(actual);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn fuzzy_match(
     matcher: &fuzzy_matcher::skim::SkimMatcherV2,
     reference: &str,
@@ -29,24 +58,21 @@ fn fuzzy_match(
         return Some(i64::MAX);
     }
 
-    // A space-consolidating regex would be better, but is too much of a performance hit.
-    // Also, this is used for files/folders, so we can always ignore illegal characters.
-    let candidate = candidate
-        .replace(['_', '-'], " ")
-        .replace(INVALID_FILE_CHARS, " ")
-        .replace("    ", " ")
-        .replace("   ", " ")
-        .replace("  ", " ");
+    score_normalized(matcher, reference, &normalize_install_dir(candidate), ideal)
+}
 
-    let actual = matcher.fuzzy_match(reference, &candidate);
-    if let (Some(ideal), Some(actual)) = (ideal, actual) {
-        if actual == ideal {
-            return Some(i64::MAX);
-        } else if actual > (ideal / 4 * 3) {
-            return Some(actual);
-        }
+fn fuzzy_match_precomputed(
+    matcher: &fuzzy_matcher::skim::SkimMatcherV2,
+    reference: &str,
+    candidate: &str,
+    normalized_candidate: &str,
+    ideal: Option<i64>,
+) -> Option<i64> {
+    if reference == candidate {
+        return Some(i64::MAX);
     }
-    None
+
+    score_normalized(matcher, reference, normalized_candidate, ideal)
 }
 
 pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<String, HashSet<LauncherGame>> {
@@ -71,6 +97,7 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
         })
         .unwrap_or_default();
     log::debug!("actual install folders: {}", actual_dirs.join(" | "));
+    let normalized_dirs: Vec<_> = actual_dirs.iter().map(|dir| normalize_install_dir(dir)).collect();
 
     let scores: Vec<_> = subjects
         .into_par_iter()
@@ -98,8 +125,8 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
                 }
 
                 let ideal = matcher.fuzzy_match(expected_dir, expected_dir);
-                for actual_dir in &actual_dirs {
-                    let score = fuzzy_match(&matcher, expected_dir, actual_dir, ideal);
+                for (actual_dir, normalized_dir) in actual_dirs.iter().zip(&normalized_dirs) {
+                    let score = fuzzy_match_precomputed(&matcher, expected_dir, actual_dir, normalized_dir, ideal);
                     if let Some(score) = score {
                         if score == i64::MAX {
                             log::trace!("[{name}] exact install dir match: {actual_dir}");
@@ -192,6 +219,68 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    fn old_fuzzy_match(
+        matcher: &fuzzy_matcher::skim::SkimMatcherV2,
+        reference: &str,
+        candidate: &str,
+        ideal: Option<i64>,
+    ) -> Option<i64> {
+        if reference == candidate {
+            return Some(i64::MAX);
+        }
+
+        let candidate = candidate
+            .replace(['_', '-'], " ")
+            .replace(INVALID_FILE_CHARS, " ")
+            .replace("    ", " ")
+            .replace("   ", " ")
+            .replace("  ", " ");
+
+        let actual = matcher.fuzzy_match(reference, &candidate);
+        if let (Some(ideal), Some(actual)) = (ideal, actual) {
+            if actual == ideal {
+                return Some(i64::MAX);
+            } else if actual > (ideal / 4 * 3) {
+                return Some(actual);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn precomputed_candidates_match_per_pair_normalization() {
+        let matcher = make_fuzzy_matcher();
+        let actual_dirs = [
+            "A Fun Game",
+            "A_Fun_Game",
+            "a-fun-game",
+            "A  Fun   Game",
+            "A!!! Fun??? Game",
+            "A Fun Game!",
+            "A Funner Game",
+            "A FUN GAME",
+            "A    Fun    Game",
+            "Something Else",
+            "A Fun Game 2",
+            "A_Fun-Game",
+            "a_fun-game ",
+        ];
+        let expected_dirs = ["A Fun Game", "A Funner Game", "A Fun Game 2", "a fun game"];
+
+        let normalized_dirs: Vec<_> = actual_dirs.iter().map(|dir| normalize_install_dir(dir)).collect();
+
+        for expected_dir in expected_dirs {
+            let ideal = matcher.fuzzy_match(expected_dir, expected_dir);
+            for (actual_dir, normalized_dir) in actual_dirs.iter().zip(&normalized_dirs) {
+                assert_eq!(
+                    old_fuzzy_match(&matcher, expected_dir, actual_dir, ideal),
+                    fuzzy_match_precomputed(&matcher, expected_dir, actual_dir, normalized_dir, ideal,),
+                    "expected {expected_dir:?}, actual {actual_dir:?}",
+                );
+            }
+        }
+    }
 
     #[test]
     fn fuzzy_matching() {
