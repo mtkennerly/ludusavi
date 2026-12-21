@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     sync::LazyLock,
 };
 
@@ -42,12 +42,6 @@ struct TitleGameInfo {
 }
 
 #[derive(Clone, Debug, Default)]
-struct NormalizedTitleGameInfo {
-    canonical: String,
-    score: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default)]
 struct TitleGameOperationInfo {
     known: bool,
     enabled: bool,
@@ -60,7 +54,7 @@ pub struct TitleFinder {
     steam_ids: HashMap<u32, String>,
     gog_ids: HashMap<u64, String>,
     lutris_ids: HashMap<String, String>,
-    normalized: HashMap<String, NormalizedTitleGameInfo>,
+    normalized: HashMap<String, String>,
     aliases: HashMap<String, String>,
 }
 
@@ -89,21 +83,17 @@ impl TitleFinder {
         let lutris_ids = manifest.map_lutris_ids_to_names();
         let aliases = manifest.aliases();
 
-        let mut normalized: HashMap<String, NormalizedTitleGameInfo> = HashMap::new();
+        let mut normalized: HashMap<String, String> = HashMap::new();
         for title in games.keys() {
-            let norm = normalize_title(title);
-            let entry = normalized.entry(norm.clone()).or_default();
-            let new_score = strsim::jaro_winkler(title, &norm);
-            match entry.score {
-                Some(old_score) => {
-                    if new_score > old_score {
-                        entry.canonical = title.to_owned();
-                        entry.score = Some(new_score);
-                    }
+            match normalized.entry(normalize_title(title)) {
+                Entry::Vacant(entry) => {
+                    entry.insert(title.clone());
                 }
-                None => {
-                    entry.canonical = title.to_owned();
-                    entry.score = Some(new_score);
+                Entry::Occupied(mut entry) => {
+                    let key = entry.key();
+                    if strsim::jaro_winkler(title, key) > strsim::jaro_winkler(entry.get(), key) {
+                        entry.get_mut().clone_from(title);
+                    }
                 }
             }
         }
@@ -238,10 +228,12 @@ impl TitleFinder {
 
                 if normalized {
                     for name in &names {
-                        if let Some(found) = self.normalized.get(&normalize_title(name))
-                            && self.eligible(&found.canonical, backup, restore)
+                        let key = normalize_title(name);
+                        if let Some(found) = self.normalized.get(&key)
+                            && self.eligible(found, backup, restore)
                         {
-                            update(found.canonical.to_owned(), TitleMatch { score: found.score });
+                            let score = strsim::jaro_winkler(found, &key);
+                            update(found.to_owned(), TitleMatch { score: Some(score) });
                             if !multiple {
                                 break 'outer;
                             }
@@ -731,6 +723,23 @@ mod tests {
             },
             finder_exact.find(TitleQuery {
                 names: vec!["FOO BAR (2024)".to_string()],
+                normalized: true,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn normalized_collision_can_favor_a_longer_title() {
+        let manifest = Manifest::load_from_string("FOO BAR: {}\nfoo bar (2020): {}\n").unwrap();
+        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+
+        let score = strsim::jaro_winkler("foo bar (2020)", "foo bar");
+        assert!(score > strsim::jaro_winkler("FOO BAR", "foo bar"));
+        assert_eq!(
+            btree_map! { "foo bar (2020)".to_string(): TitleMatch { score: Some(score) } },
+            finder.find(TitleQuery {
+                names: vec!["FOO BAR (2021)".to_string()],
                 normalized: true,
                 ..Default::default()
             })

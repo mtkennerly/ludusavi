@@ -151,10 +151,16 @@ fn parse_games(games: Vec<String>) -> Vec<String> {
 }
 
 pub fn evaluate_games(
-    default: BTreeSet<String>,
+    default: impl FnOnce() -> BTreeSet<String>,
     requested: Vec<String>,
     title_finder: &TitleFinder,
 ) -> Result<Vec<String>, Vec<String>> {
+    // Named requests never use the default set, which can hold every manifest title.
+    let default = if requested.is_empty() {
+        default()
+    } else {
+        BTreeSet::new()
+    };
     evaluate_games_with(default, requested, |name, _| title_finder.find_one_by_name(name))
 }
 
@@ -298,7 +304,7 @@ fn run_inner(
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
-            let games = match evaluate_games(manifest.primary_titles(), games, &title_finder) {
+            let games = match evaluate_games(|| manifest.primary_titles(), games, &title_finder) {
                 Ok(games) => games,
                 Err(games) => {
                     reporter.trip_unknown_games(games.clone());
@@ -611,7 +617,7 @@ fn run_inner(
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
-            let games = match evaluate_games(layout.restorable_game_set(), games, &title_finder) {
+            let games = match evaluate_games(|| layout.restorable_game_set(), games, &title_finder) {
                 Ok(games) => games,
                 Err(games) => {
                     reporter.trip_unknown_games(games.clone());
@@ -868,7 +874,7 @@ fn run_inner(
                 let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
                 let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
-                let games = match evaluate_games(layout.restorable_game_set(), games, &title_finder) {
+                let games = match evaluate_games(|| layout.restorable_game_set(), games, &title_finder) {
                     Ok(games) => games,
                     Err(games) => {
                         reporter.trip_unknown_games(games.clone());
@@ -1144,7 +1150,7 @@ fn run_inner(
                 let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
                 let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
-                let games = match evaluate_games(layout.restorable_game_set(), games, &title_finder) {
+                let games = match evaluate_games(|| layout.restorable_game_set(), games, &title_finder) {
                     Ok(games) => games,
                     Err(games) => {
                         let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
@@ -1188,7 +1194,7 @@ fn run_inner(
                 let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
                 let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
-                let games = match evaluate_games(layout.restorable_game_set(), games, &title_finder) {
+                let games = match evaluate_games(|| layout.restorable_game_set(), games, &title_finder) {
                     Ok(games) => games,
                     Err(games) => {
                         let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
@@ -1470,7 +1476,7 @@ fn run_inner(
 
             let layout = BackupLayout::new(backup_dir.clone());
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-            let games = match evaluate_games(manifest.primary_titles(), requested, &title_finder) {
+            let games = match evaluate_games(|| manifest.primary_titles(), requested, &title_finder) {
                 Ok(games) => games,
                 Err(games) => {
                     return Err(Error::CliUnrecognizedGames { games });
@@ -1810,32 +1816,33 @@ mod tests {
         .unwrap();
         let finder = TitleFinder::new(&Config::default(), &manifest, BTreeSet::new());
         let defaults = BTreeSet::from(["Game B".to_string(), "Game A".to_string()]);
+        let unused = || -> BTreeSet<String> { panic!("named requests should not build the default set") };
 
         // Empty request falls back to sorted defaults.
         assert_eq!(
             Ok(vec!["Game A".to_string(), "Game B".to_string()]),
-            evaluate_games(defaults.clone(), vec![], &finder),
+            evaluate_games(|| defaults, vec![], &finder),
         );
 
         // Aliases resolve to primary titles, deduplicate, and sort.
         assert_eq!(
             Ok(vec!["Game A".to_string(), "Game B".to_string()]),
             evaluate_games(
-                defaults.clone(),
+                unused,
                 vec!["Game B".to_string(), "Alias A".to_string(), "Game A".to_string()],
                 &finder,
             ),
         );
         assert_eq!(
             Ok(vec!["Game A".to_string()]),
-            evaluate_games(defaults.clone(), vec!["Alias A".to_string()], &finder),
+            evaluate_games(unused, vec!["Alias A".to_string()], &finder),
         );
 
         // Unrecognized games return a sorted, deduplicated error list.
         assert_eq!(
             Err(vec!["Unknown A".to_string(), "Unknown Z".to_string()]),
             evaluate_games(
-                defaults,
+                unused,
                 vec![
                     "Game A".to_string(),
                     "Unknown Z".to_string(),
