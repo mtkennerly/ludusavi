@@ -23,6 +23,8 @@
     This behavior triggers when you configure the root as the folder containing `installations.jsonl`.
     Ludusavi will also scan any associated Wine prefixes on Linux.
     ([Prototyped by sehraf](https://github.com/mtkennerly/ludusavi/issues/656))
+  * In the GUI, you can now [back up enabled games when their files change](/docs/help/backup-automation.md#file-changes).
+    This works independently of game exit detection.
   * You can now enable an automatic backup watch mode,
     where Ludusavi will watch for games to run and then back up when you quit the game.
     This incorporates known game executables from the manifest and from launcher metadata,

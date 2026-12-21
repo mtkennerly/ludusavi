@@ -110,6 +110,8 @@ pub enum Event {
     SortCustomGames,
     OnlyConstructiveBackups(bool),
     AutomaticBackupEnabled(bool),
+    AutomaticBackupFiles(bool),
+    AutomaticBackupWaitForExit(bool),
     AutomaticBackupPollInterval(u64),
     AutomaticBackupExitDelay(u64),
     AutomaticBackupNotifications(bool),
@@ -179,6 +181,8 @@ impl Event {
             | Self::CloudPath(_)
             | Self::SortCustomGames
             | Self::OnlyConstructiveBackups(_)
+            | Self::AutomaticBackupWaitForExit(_)
+            | Self::AutomaticBackupFiles(_)
             | Self::AutomaticBackupEnabled(_)
             | Self::AutomaticBackupPollInterval(_)
             | Self::AutomaticBackupExitDelay(_)
@@ -1265,7 +1269,7 @@ pub struct BackupConfig {
     pub format: BackupFormats,
     /// Don't create a new backup if there are only removed saves and no new/edited ones.
     pub only_constructive: bool,
-    /// Settings for automatic backups when games exit.
+    /// Settings for automatic backups.
     pub automatic: AutomaticBackup,
 }
 
@@ -1274,6 +1278,10 @@ pub struct BackupConfig {
 pub struct AutomaticBackup {
     /// Back up enabled games automatically when they close while Ludusavi is running.
     pub enabled: bool,
+    /// Back up enabled games when their files change in the GUI.
+    pub on_file_change: bool,
+    /// Require a successful process check before backing up changed files.
+    pub wait_for_exit: bool,
     /// How often to check for running games, in seconds (minimum 1).
     pub poll_interval: u64,
     /// How long to wait after a game exits before backing it up, in seconds.
@@ -1286,6 +1294,8 @@ impl Default for AutomaticBackup {
     fn default() -> Self {
         Self {
             enabled: false,
+            on_file_change: false,
+            wait_for_exit: false,
             poll_interval: Self::DEFAULT_POLL_INTERVAL,
             exit_delay: Self::DEFAULT_EXIT_DELAY,
             notifications: false,
@@ -2552,6 +2562,8 @@ mod tests {
                     only_constructive: true,
                     automatic: AutomaticBackup {
                         enabled: true,
+                        on_file_change: false,
+                        wait_for_exit: false,
                         poll_interval: 5,
                         exit_delay: 10,
                         notifications: true,
@@ -2690,6 +2702,8 @@ backup:
   onlyConstructive: false
   automatic:
     enabled: false
+    onFileChange: false
+    waitForExit: false
     pollInterval: 2
     exitDelay: 4
     notifications: false

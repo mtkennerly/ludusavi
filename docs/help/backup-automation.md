@@ -17,6 +17,28 @@ as well as any manually defined executables from custom game entries.
 On Linux, this requires a non-Flatpak build, because the Flatpak sandbox isolates host processes.
 -->
 
+## File changes
+In the GUI, open `Other` → `Backup` and enable **Back up enabled games automatically when their files change while Ludusavi is running**.
+Run a backup preview to discover your games. You can also enable backups on game exit.
+
+Ludusavi watches existing files and folders for enabled games in your recent scan or backup history.
+After about ten seconds without another write to a game's files, Ludusavi checks that game for changes
+and uses your usual backup settings, including retention and cloud synchronization.
+By default, this works even while playing. A pause in writing cannot guarantee a complete save.
+Enable **Wait until the game closes** to keep changes pending while Ludusavi detects the game running.
+This only backs up games with file changes unless you also enable the separate game exit trigger.
+If a process scan fails or a game has no detection target, the backup stays pending.
+You can add an executable under Custom Games. Process detection is best effort and may miss a running game.
+Flatpak cannot check host games, so leave this option off there.
+Consider keeping multiple backups.
+
+* Monitoring pauses during restores. Deletions alone and Windows registry edits do not trigger backups.
+* New files inside watched directories can trigger backups. Newly matching wildcard paths or
+  recreated folders may need another preview or the next five-minute watch refresh.
+  Refreshing watches does not replay missed changes.
+* File notifications can be missed, especially on network drives. Keep scheduled backups for coverage.
+  In Flatpak, only accessible paths can be watched.
+
 ## Windows: Task Scheduler
 On Windows, you can use the built-in Task Scheduler app.
 This is how to use it on Windows 11:

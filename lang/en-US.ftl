@@ -316,6 +316,9 @@ custom-game-will-extend = This custom game extends a manifest entry
 operation-will-only-include-listed-games = This will only process the games that are currently listed
 
 automatic-backup-enabled = Back up enabled games automatically when they close while Ludusavi is running
+automatic-backup-files = Back up enabled games automatically when their files change while Ludusavi is running
+automatic-backup-wait-for-exit = Wait until the game closes
+automatic-backup-wait-for-exit-help = Games that Ludusavi cannot monitor stay pending. You can add executables under Custom Games.
 automatic-backup-exit-delay = Delay after exit (seconds)
 automatic-backup-flatpak-warning = Automatic backup cannot detect games outside the Flatpak sandbox.
 automatic-backup-notifications = Show desktop notifications when automatic backups finish

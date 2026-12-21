@@ -641,20 +641,41 @@ pub fn other<'a>(
                                             Message::config(|x| config::Event::AutomaticBackupExitDelay(x as u64)),
                                         ))
                                 })
-                                .push_if(config.backup.automatic.enabled, || {
-                                    Row::new()
+                                .push(Row::new().spacing(5).align_y(Alignment::Center).push(checkbox(
+                                    TRANSLATOR.automatic_backup_files(),
+                                    config.backup.automatic.on_file_change,
+                                    Message::config(config::Event::AutomaticBackupFiles),
+                                )))
+                                .push_if(config.backup.automatic.on_file_change, || {
+                                    Column::new()
                                         .padding(padding::left(29))
                                         .spacing(5)
-                                        .align_y(Alignment::Center)
                                         .push(checkbox(
-                                            TRANSLATOR.automatic_backup_notifications(),
-                                            config.backup.automatic.notifications,
-                                            Message::config(config::Event::AutomaticBackupNotifications),
+                                            TRANSLATOR.automatic_backup_wait_for_exit(),
+                                            config.backup.automatic.wait_for_exit,
+                                            Message::config(config::Event::AutomaticBackupWaitForExit),
                                         ))
+                                        .push_if(config.backup.automatic.wait_for_exit, || {
+                                            text(TRANSLATOR.automatic_backup_wait_for_exit_help()).size(16)
+                                        })
                                 })
                                 .push_if(
-                                    config.backup.automatic.enabled
-                                        && !*crate::prelude::FLATPAK
+                                    config.backup.automatic.enabled || config.backup.automatic.on_file_change,
+                                    || {
+                                        Row::new()
+                                            .padding(padding::left(29))
+                                            .spacing(5)
+                                            .align_y(Alignment::Center)
+                                            .push(checkbox(
+                                                TRANSLATOR.automatic_backup_notifications(),
+                                                config.backup.automatic.notifications,
+                                                Message::config(config::Event::AutomaticBackupNotifications),
+                                            ))
+                                    },
+                                )
+                                .push_if(
+                                    (config.backup.automatic.on_file_change
+                                        || (config.backup.automatic.enabled && !*crate::prelude::FLATPAK))
                                         && watch_status.has_display_info(),
                                     || {
                                         let mut status = Column::new().padding(padding::left(29)).spacing(5);
