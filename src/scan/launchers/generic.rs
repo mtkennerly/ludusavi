@@ -19,6 +19,32 @@ fn make_fuzzy_matcher() -> fuzzy_matcher::skim::SkimMatcherV2 {
         })
 }
 
+fn lower_chars(value: &str) -> Vec<char> {
+    value.chars().map(|c| c.to_ascii_lowercase()).collect()
+}
+
+fn may_fuzzy_match(choice_lower: &[char], pattern_lower: &[char]) -> bool {
+    // Mirrors fuzzy-matcher's `cheap_matches` with ASCII-only case folding,
+    // so skipped pairs are exactly the pairs where `fuzzy_match` returns None.
+    if pattern_lower.len() > choice_lower.len() {
+        return false;
+    }
+    let mut pattern = pattern_lower.iter();
+    let mut expected = match pattern.next() {
+        Some(&c) => c,
+        None => return true,
+    };
+    for &choice in choice_lower {
+        if choice == expected {
+            match pattern.next() {
+                Some(&next) => expected = next,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
 fn normalize_install_dir(candidate: &str) -> String {
     // A space-consolidating regex would be better, but is too much of a performance hit.
     // Also, this is used for files/folders, so we can always ignore illegal characters.
@@ -66,10 +92,16 @@ fn fuzzy_match_precomputed(
     reference: &str,
     candidate: &str,
     normalized_candidate: &str,
+    lowered_reference: &[char],
+    lowered_candidate: &[char],
     ideal: Option<i64>,
 ) -> Option<i64> {
     if reference == candidate {
         return Some(i64::MAX);
+    }
+
+    if !may_fuzzy_match(lowered_reference, lowered_candidate) {
+        return None;
     }
 
     score_normalized(matcher, reference, normalized_candidate, ideal)
@@ -98,6 +130,7 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
         .unwrap_or_default();
     log::debug!("actual install folders: {}", actual_dirs.join(" | "));
     let normalized_dirs: Vec<_> = actual_dirs.iter().map(|dir| normalize_install_dir(dir)).collect();
+    let lowered_dirs: Vec<_> = normalized_dirs.iter().map(|dir| lower_chars(dir)).collect();
 
     let scores: Vec<_> = subjects
         .into_par_iter()
@@ -124,9 +157,20 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
                     continue;
                 }
 
+                let lowered_expected_dir = lower_chars(expected_dir);
                 let ideal = matcher.fuzzy_match(expected_dir, expected_dir);
-                for (actual_dir, normalized_dir) in actual_dirs.iter().zip(&normalized_dirs) {
-                    let score = fuzzy_match_precomputed(&matcher, expected_dir, actual_dir, normalized_dir, ideal);
+                for ((actual_dir, normalized_dir), lowered_dir) in
+                    actual_dirs.iter().zip(&normalized_dirs).zip(&lowered_dirs)
+                {
+                    let score = fuzzy_match_precomputed(
+                        &matcher,
+                        expected_dir,
+                        actual_dir,
+                        normalized_dir,
+                        &lowered_expected_dir,
+                        lowered_dir,
+                        ideal,
+                    );
                     if let Some(score) = score {
                         if score == i64::MAX {
                             log::trace!("[{name}] exact install dir match: {actual_dir}");
@@ -248,6 +292,96 @@ mod tests {
         None
     }
 
+    const NAME_PAIRS: &[(&str, &str)] = &[
+        ("", ""),
+        ("", "a"),
+        ("a", ""),
+        ("a", "a"),
+        ("a", "A"),
+        ("Hades", "hADES"),
+        ("hADES", "Hades"),
+        ("Éclair", "éclair"),
+        ("éclair", "Éclair"),
+        ("Straße", "STRASSE"),
+        ("STRASSE", "Straße"),
+        ("İ", "i"),
+        ("i", "İ"),
+        ("Portal 2", "portal 2"),
+        ("Portal2", "portal 2"),
+        ("Game!?", "game"),
+        ("a_b-c", "A B C"),
+        ("A  Fun   Game", "a fun game"),
+        ("a", "abc"),
+        ("ab", "acb"),
+        ("aab", "ab"),
+        ("abc", "acb"),
+        ("ab", "aab"),
+        ("Hollow Knight", "hollow  knight"),
+        ("Final_Fantasy_VII", "Final Fantasy VII"),
+    ];
+
+    const REALISTIC_NAMES: &[&str] = &[
+        "Hollow Knight",
+        "Hades",
+        "Hades II",
+        "Dead Cells",
+        "Celeste",
+        "Stardew Valley",
+        "Slay the Spire",
+        "The Witcher 3",
+        "DOOM",
+        "Doom Eternal",
+        "Portal 2",
+        "Half-Life 2",
+        "Terraria",
+        "FINAL FANTASY VII",
+        "Final_Fantasy_VII",
+    ];
+
+    fn fuzzy_pairs() -> Vec<(&'static str, &'static str)> {
+        let mut pairs = NAME_PAIRS.to_vec();
+        for &choice in REALISTIC_NAMES {
+            for &pattern in REALISTIC_NAMES {
+                pairs.push((choice, pattern));
+            }
+        }
+        pairs
+    }
+
+    #[test]
+    fn may_fuzzy_match_mirrors_cheap_matches() {
+        let matcher = make_fuzzy_matcher();
+        for (choice, pattern) in fuzzy_pairs() {
+            let may_match = may_fuzzy_match(&lower_chars(choice), &lower_chars(pattern));
+            let actual = matcher.fuzzy_match(choice, pattern);
+            assert_eq!(may_match, actual.is_some(), "choice {choice:?}, pattern {pattern:?}",);
+        }
+    }
+
+    #[test]
+    fn prefiltered_scan_matches_unfiltered() {
+        let matcher = make_fuzzy_matcher();
+        for (expected_dir, actual_dir) in fuzzy_pairs() {
+            let ideal = matcher.fuzzy_match(expected_dir, expected_dir);
+            let normalized_dir = normalize_install_dir(actual_dir);
+            let lowered_expected = lower_chars(expected_dir);
+            let lowered_actual = lower_chars(&normalized_dir);
+            assert_eq!(
+                old_fuzzy_match(&matcher, expected_dir, actual_dir, ideal),
+                fuzzy_match_precomputed(
+                    &matcher,
+                    expected_dir,
+                    actual_dir,
+                    &normalized_dir,
+                    &lowered_expected,
+                    &lowered_actual,
+                    ideal,
+                ),
+                "expected {expected_dir:?}, actual {actual_dir:?}",
+            );
+        }
+    }
+
     #[test]
     fn precomputed_candidates_match_per_pair_normalization() {
         let matcher = make_fuzzy_matcher();
@@ -269,13 +403,25 @@ mod tests {
         let expected_dirs = ["A Fun Game", "A Funner Game", "A Fun Game 2", "a fun game"];
 
         let normalized_dirs: Vec<_> = actual_dirs.iter().map(|dir| normalize_install_dir(dir)).collect();
+        let lowered_dirs: Vec<_> = normalized_dirs.iter().map(|dir| lower_chars(dir)).collect();
 
         for expected_dir in expected_dirs {
             let ideal = matcher.fuzzy_match(expected_dir, expected_dir);
-            for (actual_dir, normalized_dir) in actual_dirs.iter().zip(&normalized_dirs) {
+            let lowered_expected_dir = lower_chars(expected_dir);
+            for ((actual_dir, normalized_dir), lowered_dir) in
+                actual_dirs.iter().zip(&normalized_dirs).zip(&lowered_dirs)
+            {
                 assert_eq!(
                     old_fuzzy_match(&matcher, expected_dir, actual_dir, ideal),
-                    fuzzy_match_precomputed(&matcher, expected_dir, actual_dir, normalized_dir, ideal,),
+                    fuzzy_match_precomputed(
+                        &matcher,
+                        expected_dir,
+                        actual_dir,
+                        normalized_dir,
+                        &lowered_expected_dir,
+                        lowered_dir,
+                        ideal,
+                    ),
                     "expected {expected_dir:?}, actual {actual_dir:?}",
                 );
             }
