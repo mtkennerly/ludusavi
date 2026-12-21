@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::SystemTime;
 
 use crate::{
     lang::TRANSLATOR,
@@ -517,62 +520,163 @@ impl ResourceFile for Manifest {
     const FILE_NAME: &'static str = "manifest.yaml";
 }
 
+#[cfg(unix)]
+const STAMP_SETTLE: Duration = Duration::from_secs(2);
+const CACHE_PREFIX: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    ":",
+    env!("LUDUSAVI_MANIFEST_SCHEMA_HASH"),
+    ":"
+);
+
 impl Manifest {
-    /// Binary copy of the parsed primary manifest, because parsing the YAML is slow: the cache key, a newline, then the bitcode-encoded manifest.
+    /// Binary copy of the parsed primary manifest, because parsing the YAML is slow: `version:schema:sha1:stamp`,
+    /// a newline, then the bitcode-encoded manifest. The stamp is the YAML file's metadata, so a settled, unchanged
+    /// file skips reading and hashing it.
     fn cache_path() -> StrictPath {
         app_dir().joined("cache/manifest.bin")
     }
 
-    fn cache_key(content: &[u8]) -> String {
+    fn content_sha1(content: &[u8]) -> String {
         use sha1::Digest;
+        format!("{:x}", sha1::Sha1::digest(content))
+    }
+
+    fn cache_header(sha: &str, stamp: &str) -> String {
+        format!("{CACHE_PREFIX}{sha}:{stamp}")
+    }
+
+    /// Returns the sha1, stamp, and body bytes, or `None` if the cache is not for this version and schema.
+    fn split_cache(bytes: &[u8]) -> Option<(&str, &str, &[u8])> {
+        let newline = bytes.iter().position(|&b| b == b'\n')?;
+        let header = std::str::from_utf8(&bytes[..newline]).ok()?;
+        let rest = header.strip_prefix(CACHE_PREFIX)?;
+        let (sha, stamp) = rest.split_once(':')?;
+        Some((sha, stamp, &bytes[newline + 1..]))
+    }
+
+    #[cfg(unix)]
+    fn stamp(metadata: &std::fs::Metadata) -> String {
+        use std::os::unix::fs::MetadataExt;
         format!(
-            "{}:{}:{:x}",
-            env!("CARGO_PKG_VERSION"),
-            env!("LUDUSAVI_MANIFEST_SCHEMA_HASH"),
-            sha1::Sha1::digest(content)
+            "{}-{}-{}-{}.{}-{}.{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
         )
     }
 
-    fn save_cache_for_content(cache_path: &StrictPath, content: &str, manifest: Manifest) -> Manifest {
-        Self::save_cache_with_key(cache_path, &Self::cache_key(content.as_bytes()), manifest)
+    #[cfg(not(unix))]
+    fn stamp(_metadata: &std::fs::Metadata) -> String {
+        String::new()
     }
 
-    fn save_cache_with_key(cache_path: &StrictPath, key: &str, manifest: Manifest) -> Manifest {
-        if let Err(e) = Self::save_cache(cache_path, key, &manifest) {
-            log::warn!("Unable to write manifest cache: {cache_path:?} - {e}");
-        }
+    /// Linux timestamps tick coarsely, so only trust a stamp that has been still for a while.
+    #[cfg(unix)]
+    fn is_settled(metadata: &std::fs::Metadata, now: SystemTime) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(now) = now.duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        let settled = |secs: i64, nsec: i64| {
+            let (Ok(secs), Ok(nsec)) = (u64::try_from(secs), u32::try_from(nsec)) else {
+                return false;
+            };
+            Duration::from_secs(secs)
+                .checked_add(Duration::from_nanos(u64::from(nsec)))
+                .and_then(|time| now.checked_sub(time))
+                .is_some_and(|age| age >= STAMP_SETTLE)
+        };
+        settled(metadata.mtime(), metadata.mtime_nsec()) && settled(metadata.ctime(), metadata.ctime_nsec())
+    }
+
+    #[cfg(not(unix))]
+    fn is_settled(_metadata: &std::fs::Metadata, _now: SystemTime) -> bool {
+        false
+    }
+
+    fn save_cache_for_content(cache_path: &StrictPath, content: &str, manifest: Manifest) -> Manifest {
+        let sha = Self::content_sha1(content.as_bytes());
+        Self::save_cache_logged(cache_path, &Self::cache_header(&sha, ""), &bitcode::encode(&manifest));
         manifest
     }
 
-    fn load_cached(path: &StrictPath, cache_path: &StrictPath) -> Result<Self, crate::prelude::AnyError> {
-        if !path.exists() {
-            return Ok(Self::default().initialize());
+    fn save_cache_logged(cache_path: &StrictPath, header: &str, body: &[u8]) {
+        if let Err(e) = Self::save_cache(cache_path, header, body) {
+            log::warn!("Unable to write manifest cache: {cache_path:?} - {e}");
         }
-        let raw = path.as_std_path_buf().and_then(std::fs::read)?;
-        let key = Self::cache_key(&raw);
-        if let Ok(bytes) = cache_path.as_std_path_buf().and_then(std::fs::read)
-            && let Some(body) = bytes
-                .strip_prefix(key.as_bytes())
-                .and_then(|rest| rest.strip_prefix(b"\n"))
+    }
+
+    fn load_cached(path: &StrictPath, cache_path: &StrictPath) -> Result<Self, crate::prelude::AnyError> {
+        Self::load_cached_at(path, cache_path, SystemTime::now())
+    }
+
+    fn load_cached_at(
+        path: &StrictPath,
+        cache_path: &StrictPath,
+        now: SystemTime,
+    ) -> Result<Self, crate::prelude::AnyError> {
+        let pre = match path.metadata() {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default().initialize()),
+            Err(e) => return Err(e.into()),
+        };
+        let cached = cache_path.as_std_path_buf().and_then(std::fs::read).ok();
+        let header = cached.as_deref().and_then(Self::split_cache);
+        let pre_stamp = Self::stamp(&pre);
+        if let Some((_, cached_stamp, body)) = header
+            && !cached_stamp.is_empty()
+            && cached_stamp == pre_stamp
             && let Ok(manifest) = bitcode::decode::<Manifest>(body)
         {
             return Ok(manifest);
         }
 
+        let raw = std::fs::read(path.as_std_path_buf()?)?;
+        let post = path.metadata()?;
+        let sha = Self::content_sha1(&raw);
+        let stamp = if pre_stamp.is_empty()
+            || pre_stamp != Self::stamp(&post)
+            || !Self::is_settled(&pre, now)
+            || !Self::is_settled(&post, now)
+        {
+            String::new()
+        } else {
+            pre_stamp
+        };
+        if let Some((cached_sha, cached_stamp, body)) = header
+            && cached_sha == sha.as_str()
+            && let Ok(manifest) = bitcode::decode::<Manifest>(body)
+        {
+            if !stamp.is_empty() && stamp != cached_stamp {
+                Self::save_cache_logged(cache_path, &Self::cache_header(&sha, &stamp), body);
+            }
+            return Ok(manifest);
+        }
+
         let content = String::from_utf8(raw)?;
         let manifest = Self::load_from_string(&content)?;
-        Ok(Self::save_cache_with_key(cache_path, &key, manifest))
+        Self::save_cache_logged(
+            cache_path,
+            &Self::cache_header(&sha, &stamp),
+            &bitcode::encode(&manifest),
+        );
+        Ok(manifest)
     }
 
     /// Readers must never see a partial or mixed file, so publish a complete temporary file by rename.
-    fn save_cache(cache_path: &StrictPath, key: &str, manifest: &Manifest) -> std::io::Result<()> {
+    fn save_cache(cache_path: &StrictPath, header: &str, body: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         let staged = cache_path.stage()?;
         {
             let mut file = std::fs::File::create(staged.path().as_std_path_buf()?)?;
-            file.write_all(key.as_bytes())?;
+            file.write_all(header.as_bytes())?;
             file.write_all(b"\n")?;
-            file.write_all(&bitcode::encode(manifest))?;
+            file.write_all(body)?;
         }
         staged.commit()?;
         Ok(())
@@ -1082,6 +1186,8 @@ impl Manifest {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use pretty_assertions::assert_eq;
     use velcro::{btree_map, btree_set, hash_map};
 
@@ -1161,7 +1267,12 @@ game:
         assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
 
         let stale = Manifest::load_from_string("stale: {}\n").unwrap();
-        Manifest::save_cache(&cache, "0.0.0:0000000000000000:deadbeef", &stale).unwrap();
+        Manifest::save_cache(
+            &cache,
+            "0.0.0:0000000000000000:deadbeef:deadbeef",
+            &bitcode::encode(&stale),
+        )
+        .unwrap();
         assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
 
         std::fs::remove_file(cache.as_std_path_buf().unwrap()).unwrap();
@@ -2440,10 +2551,198 @@ secondary-game:
         assert_eq!(parsed, returned);
         assert!(cache.exists());
 
-        let (key, stored) = decode_cache(&std::fs::read(cache.as_std_path_buf().unwrap()).unwrap());
-        assert_eq!(Manifest::cache_key(content.as_bytes()), key);
+        let (header, stored) = decode_cache(&std::fs::read(cache.as_std_path_buf().unwrap()).unwrap());
+        assert_eq!(
+            Manifest::cache_header(&Manifest::content_sha1(content.as_bytes()), ""),
+            header,
+        );
+        assert!(header.ends_with(':'));
         assert_eq!(parsed, stored);
         assert_eq!(parsed, Manifest::load_cached(&yaml, &cache).unwrap());
+    }
+
+    fn future_now() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(3600)
+    }
+
+    /// A replacement file has a new inode.
+    #[cfg(unix)]
+    fn replace_with_new_file(path: &StrictPath, content: &str) {
+        let target = path.as_std_path_buf().unwrap();
+        let tmp = target.with_file_name("replacement.yaml");
+        std::fs::write(&tmp, content).unwrap();
+        std::fs::rename(&tmp, target).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matching_stamp_skips_reading_and_hashing_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        yaml.write_with_content("cached: {}\n").unwrap();
+        let now = future_now();
+        let expected = Manifest::load_cached_at(&yaml, &cache, now).unwrap();
+
+        // Keep the recorded stamp but corrupt the sha: only a hit that never reads the YAML can pass.
+        let path = cache.as_std_path_buf().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let split = bytes.iter().position(|&b| b == b'\n').unwrap();
+        let header = String::from_utf8(bytes[..split].to_vec()).unwrap();
+        let (rest, stamp) = header.rsplit_once(':').unwrap();
+        let (prefix, _) = rest.rsplit_once(':').unwrap();
+        assert!(!stamp.is_empty());
+        let mut tampered = format!("{prefix}:deadbeef:{stamp}\n").into_bytes();
+        tampered.extend_from_slice(&bytes[split + 1..]);
+        std::fs::write(&path, tampered).unwrap();
+
+        assert_eq!(expected, Manifest::load_cached_at(&yaml, &cache, now).unwrap());
+
+        // Once the file no longer matches the stamp, the real content wins.
+        yaml.write_with_content("changed: {}\n").unwrap();
+        assert_eq!(
+            Manifest::load_from_string("changed: {}\n").unwrap(),
+            Manifest::load_cached_at(&yaml, &cache, now).unwrap(),
+        );
+    }
+
+    #[test]
+    fn recently_written_manifest_records_empty_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        yaml.write_with_content("game: {}\n").unwrap();
+
+        Manifest::load_cached_at(&yaml, &cache, SystemTime::now()).unwrap();
+
+        let (header, _) = decode_cache(&std::fs::read(cache.as_std_path_buf().unwrap()).unwrap());
+        assert!(header.ends_with(':'), "unexpected header: {header}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn later_load_records_settled_stamp_and_reuses_cache_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        yaml.write_with_content("game: {}\n").unwrap();
+        let expected = Manifest::load_cached_at(&yaml, &cache, SystemTime::now()).unwrap();
+        let path = cache.as_std_path_buf().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let (before_header, _) = decode_cache(&before);
+        assert!(before_header.ends_with(':'));
+
+        assert_eq!(expected, Manifest::load_cached_at(&yaml, &cache, future_now()).unwrap());
+
+        let after = std::fs::read(&path).unwrap();
+        let (after_header, _) = decode_cache(&after);
+        assert!(!after_header.ends_with(':'));
+        assert_eq!(
+            before_header.rsplit_once(':').unwrap().0,
+            after_header.rsplit_once(':').unwrap().0,
+        );
+        let body_of = |bytes: &[u8]| bytes[bytes.iter().position(|&b| b == b'\n').unwrap() + 1..].to_vec();
+        assert_eq!(body_of(&before), body_of(&after));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_content_with_new_stamp_reuses_cached_body_and_updates_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        yaml.write_with_content("original: {}\n").unwrap();
+        let now = future_now();
+        Manifest::load_cached_at(&yaml, &cache, now).unwrap();
+
+        let path = cache.as_std_path_buf().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let split = bytes.iter().position(|&b| b == b'\n').unwrap();
+        let old_header = String::from_utf8(bytes[..split].to_vec()).unwrap();
+        let (prefix, old_stamp) = old_header.rsplit_once(':').unwrap();
+        assert!(!old_stamp.is_empty());
+        // A different valid cached manifest proves the reused body wins over parsing the YAML.
+        let cached = Manifest::load_from_string("cached: {}\n").unwrap();
+        let mut tampered = format!("{prefix}:{old_stamp}\n").into_bytes();
+        tampered.extend_from_slice(&bitcode::encode(&cached));
+        std::fs::write(&path, tampered).unwrap();
+
+        replace_with_new_file(&yaml, "original: {}\n");
+
+        assert_eq!(cached, Manifest::load_cached_at(&yaml, &cache, now).unwrap());
+        let after = std::fs::read(&path).unwrap();
+        let (new_header, stored) = decode_cache(&after);
+        assert_eq!(cached, stored);
+        assert_ne!(old_header, new_header);
+        assert!(!new_header.ends_with(':'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_size_or_replaced_file_after_recorded_stamp_reparses_yaml() {
+        let now = future_now();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        yaml.write_with_content("first: {}\n").unwrap();
+        Manifest::load_cached_at(&yaml, &cache, now).unwrap();
+        yaml.write_with_content("second: {}\n").unwrap();
+        assert_eq!(
+            Manifest::load_from_string("second: {}\n").unwrap(),
+            Manifest::load_cached_at(&yaml, &cache, now).unwrap(),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        yaml.write_with_content("first: {}\n").unwrap();
+        Manifest::load_cached_at(&yaml, &cache, now).unwrap();
+        replace_with_new_file(&yaml, "other: {}\n");
+        assert_eq!(
+            Manifest::load_from_string("other: {}\n").unwrap(),
+            Manifest::load_cached_at(&yaml, &cache, now).unwrap(),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_same_size_edit_after_recorded_stamp_reparses_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        yaml.write_with_content("first: {}\n").unwrap();
+        let now = future_now();
+        Manifest::load_cached_at(&yaml, &cache, now).unwrap();
+        let old_time = filetime::FileTime::from_last_modification_time(&yaml.metadata().unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+        yaml.write_with_content("other: {}\n").unwrap();
+        filetime::set_file_mtime(yaml.as_std_path_buf().unwrap(), old_time).unwrap();
+
+        assert_eq!(
+            Manifest::load_from_string("other: {}\n").unwrap(),
+            Manifest::load_cached_at(&yaml, &cache, now).unwrap(),
+        );
+    }
+
+    #[test]
+    fn cache_with_wrong_version_or_schema_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        yaml.write_with_content("game: {}\n").unwrap();
+        let expected = Manifest::load_from_string("game: {}\n").unwrap();
+        let now = future_now();
+
+        let cached = Manifest::load_from_string("cached: {}\n").unwrap();
+        let valid_header = Manifest::cache_header(&Manifest::content_sha1(b"game: {}\n"), "stamp");
+        let parts: Vec<&str> = valid_header.splitn(4, ':').collect();
+        assert_eq!(4, parts.len());
+        let body = bitcode::encode(&cached);
+        for bad_header in [
+            format!("{}-wrong:{}:{}:stamp", parts[0], parts[1], parts[2]),
+            format!("{}:{}-wrong:{}:stamp", parts[0], parts[1], parts[2]),
+        ] {
+            let mut bytes = format!("{bad_header}\n").into_bytes();
+            bytes.extend_from_slice(&body);
+            std::fs::write(cache.as_std_path_buf().unwrap(), &bytes).unwrap();
+
+            assert_eq!(expected, Manifest::load_cached_at(&yaml, &cache, now).unwrap());
+            let (header, _) = decode_cache(&std::fs::read(cache.as_std_path_buf().unwrap()).unwrap());
+            assert!(header.starts_with(CACHE_PREFIX), "unexpected header: {header}");
+        }
     }
 
     #[test]
