@@ -2864,9 +2864,6 @@ impl App {
                         }
                     }
                     config::Event::GameSettings(mode) => {
-                        if !self.operation.idle() {
-                            return Task::none();
-                        }
                         if mode == GameSettings::Separate && config::MACHINE.is_none() {
                             return self.show_error(Error::ConfigInvalid {
                                 why: TRANSLATOR.machine_unavailable(),
