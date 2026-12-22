@@ -156,11 +156,13 @@
     including the `ludusavi gui` command.
   * When several backed up files would be restored to the same path, such as because of redirects,
     Ludusavi now restores only one of them and skips the others.
-  * Startup and CLI commands are faster due to caching the primary manifest and skipping unused title-lookup work.
+  * Startup and CLI commands are faster due to caching the primary manifest,
+    skipping unused manifest/title-lookup work, and skipping teardown before CLI exit.
     (Contributed by beallio in
     [#661](https://github.com/mtkennerly/ludusavi/pull/661),
     [#699](https://github.com/mtkennerly/ludusavi/pull/699),
-    [#703](https://github.com/mtkennerly/ludusavi/pull/703))
+    [#703](https://github.com/mtkennerly/ludusavi/pull/703),
+    [#704](https://github.com/mtkennerly/ludusavi/pull/704))
   * By default, the primary manifest is now downloaded from
     `https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/refs/heads/data/data/manifest.yaml`
     instead of
