@@ -1,9 +1,12 @@
-use std::{num::NonZeroU8, path::PathBuf};
+use std::{
+    num::{NonZeroU8, NonZeroU64},
+    path::PathBuf,
+};
 
 use crate::{
     cloud::WebDavProvider,
     prelude::StrictPath,
-    resource::config::{AutomaticBackup, BackupFormat, Sort, SortKey, ZipCompression},
+    resource::config::{BackupFormat, Sort, SortKey, ZipCompression},
 };
 
 use clap::{ArgGroup, Args, ValueEnum};
@@ -621,8 +624,8 @@ pub enum Subcommand {
 
         /// How often to check for running games, in seconds.
         /// When not specified, this defers to the config file.
-        #[clap(long, value_parser = clap::value_parser!(u64).range(AutomaticBackup::MIN_POLL_INTERVAL..))]
-        poll_interval: Option<u64>,
+        #[clap(long)]
+        poll_interval: Option<NonZeroU64>,
 
         /// How long to wait after a game exits before backing it up, in seconds.
         /// When not specified, this defers to the config file.
@@ -1008,6 +1011,10 @@ pub struct Cli {
     #[clap(long)]
     pub debug: bool,
 
+    /// Disable interactive prompts and fail if one would be needed.
+    #[clap(long)]
+    pub no_interactive: bool,
+
     #[clap(subcommand)]
     pub sub: Option<Subcommand>,
 }
@@ -1026,6 +1033,7 @@ mod tests {
             no_manifest_update: false,
             try_manifest_update: false,
             debug: false,
+            no_interactive: false,
             sub,
         }
     }
@@ -1049,6 +1057,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: None,
             },
         );
@@ -1077,6 +1086,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Backup {
                     split_config: None,
                     preview: false,
@@ -1142,6 +1152,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Backup {
                     split_config: None,
                     preview: true,
@@ -1177,6 +1188,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Backup {
                     split_config: None,
                     preview: false,
@@ -1220,6 +1232,7 @@ mod tests {
                     no_manifest_update: false,
                     try_manifest_update: false,
                     debug: false,
+                    no_interactive: false,
                     sub: Some(Subcommand::Backup {
                         split_config: None,
                         preview: false,
@@ -1256,6 +1269,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Backup {
                     split_config: None,
                     preview: false,
@@ -1291,6 +1305,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Restore {
                     preview: false,
                     path: None,
@@ -1339,6 +1354,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Restore {
                     preview: true,
                     path: Some(StrictPath::relative(
@@ -1411,6 +1427,7 @@ mod tests {
                     no_manifest_update: false,
                     try_manifest_update: false,
                     debug: false,
+                    no_interactive: false,
                     sub: Some(Subcommand::Restore {
                         preview: false,
                         path: None,
@@ -1441,6 +1458,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Validate {
                     path: None,
                     api: false,
@@ -1467,6 +1485,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Validate {
                     path: Some(StrictPath::relative(s("tests/backup"), Some(repo_raw()))),
                     api: true,
@@ -1485,6 +1504,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Complete {
                     shell: CompletionShell::Bash,
                 }),
@@ -1501,6 +1521,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Complete {
                     shell: CompletionShell::Fish,
                 }),
@@ -1517,6 +1538,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Complete {
                     shell: CompletionShell::Zsh,
                 }),
@@ -1533,6 +1555,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Complete {
                     shell: CompletionShell::PowerShell,
                 }),
@@ -1549,6 +1572,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Complete {
                     shell: CompletionShell::Elvish,
                 }),
@@ -1565,6 +1589,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Backups {
                     sub: None,
                     path: None,
@@ -1592,6 +1617,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Backups {
                     sub: None,
                     path: Some(StrictPath::relative(s("tests/backup"), Some(repo_raw()))),
@@ -1611,6 +1637,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Backups {
                     sub: Some(BackupsSubcommand::Edit {
                         path: None,
@@ -1649,6 +1676,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Backups {
                     sub: Some(BackupsSubcommand::Edit {
                         path: Some(StrictPath::relative(s("tests/backup"), Some(repo_raw()))),
@@ -1675,6 +1703,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Find {
                     api: false,
                     multiple: false,
@@ -1724,6 +1753,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Find {
                     api: true,
                     multiple: true,
@@ -1752,6 +1782,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Gui {
                     custom_game: None,
                     tray: false,
@@ -1769,6 +1800,7 @@ mod tests {
                 no_manifest_update: false,
                 try_manifest_update: false,
                 debug: false,
+                no_interactive: false,
                 sub: Some(Subcommand::Gui {
                     custom_game: Some("foo".to_string()),
                     tray: true,
@@ -1795,6 +1827,7 @@ mod tests {
             no_manifest_update: false,
             try_manifest_update: false,
             debug: false,
+            no_interactive: false,
             sub: Some(Subcommand::Wrap {
                 name_source: WrapSubcommand {
                     infer: None,
@@ -1831,6 +1864,7 @@ mod tests {
             no_manifest_update: false,
             try_manifest_update: false,
             debug: false,
+            no_interactive: false,
             sub: Some(Subcommand::Wrap {
                 name_source: WrapSubcommand {
                     infer: Some(Launcher::Steam),
@@ -1867,6 +1901,7 @@ mod tests {
             no_manifest_update: false,
             try_manifest_update: false,
             debug: false,
+            no_interactive: false,
             sub: Some(Subcommand::Watch {
                 split_config: None,
                 preview: false,
@@ -1912,6 +1947,7 @@ mod tests {
             no_manifest_update: false,
             try_manifest_update: false,
             debug: false,
+            no_interactive: false,
             sub: Some(Subcommand::Watch {
                 split_config: None,
                 preview: true,
@@ -1924,7 +1960,7 @@ mod tests {
                 cloud_sync: false,
                 no_cloud_sync: true,
                 include_disabled: true,
-                poll_interval: Some(5),
+                poll_interval: Some(NonZeroU64::new(5).unwrap()),
                 exit_delay: Some(10),
                 notifications: true,
                 no_notifications: false,
@@ -2009,6 +2045,7 @@ mod tests {
                 "--no-manifest-update",
                 "--try-manifest-update",
                 "--debug",
+                "--no-interactive",
                 "config",
                 "path",
             ],
@@ -2017,6 +2054,7 @@ mod tests {
                 no_manifest_update: true,
                 try_manifest_update: true,
                 debug: true,
+                no_interactive: true,
                 sub: Some(Subcommand::Config {
                     sub: ConfigSubcommand::Path,
                 }),

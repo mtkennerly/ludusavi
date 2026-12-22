@@ -175,23 +175,70 @@ fn falls_back_to_an_alias_only_for_a_discovered_target() {
 }
 
 #[test]
-fn empty_source_and_unloadable_mappings_have_no_discovered_games() {
+fn empty_and_unrelated_dirs_are_ignored_while_broken_mappings_fail_validation() {
     let config = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
     let mut command = validate(config.path());
     command.args(["--api", "--path"]).arg(source.path());
     assert_report(command.output().unwrap(), true, json!({"games": {}}));
 
-    let folder = source.path().join("Unrecognized");
-    fs::create_dir(&folder).unwrap();
-    fs::write(folder.join("mapping.yaml"), "[").unwrap();
-    let before = snapshot(source.path());
+    let unrelated = source.path().join("Unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join("notes.txt"), "hi").unwrap();
     assert_report(command.output().unwrap(), true, json!({"games": {}}));
+
+    let corrupt = source.path().join("Corrupt");
+    fs::create_dir(&corrupt).unwrap();
+    fs::write(corrupt.join("mapping.yaml"), "[").unwrap();
+
+    let missing_mapping = source.path().join("Missing Mapping");
+    fs::create_dir_all(missing_mapping.join("drive-C")).unwrap();
+    fs::write(missing_mapping.join("drive-C/save.txt"), "save").unwrap();
+
+    let escaped = source.path().join("Foo_ Bar");
+    fs::create_dir(&escaped).unwrap();
+    fs::write(escaped.join("mapping.yaml"), "[").unwrap();
+
+    let before = snapshot(source.path());
     assert_report(
-        command.arg("Unrecognized").output().unwrap(),
+        command.output().unwrap(),
         false,
         json!({
-            "errors": {"unknownGames": ["Unrecognized"]}, "games": {}
+            "errors": {"someGamesFailed": true},
+            "games": {
+                "Corrupt": {"valid": false},
+                "Foo_ Bar": {"valid": false},
+                "Missing Mapping": {"valid": false},
+            }
+        }),
+    );
+    assert_report(
+        validate(config.path())
+            .args(["--api", "--path"])
+            .arg(source.path())
+            .args(["Corrupt", "Foo: Bar"])
+            .output()
+            .unwrap(),
+        false,
+        json!({
+            "errors": {"someGamesFailed": true},
+            "games": {
+                "Corrupt": {"valid": false},
+                "Foo_ Bar": {"valid": false},
+            }
+        }),
+    );
+    assert_report(
+        validate(config.path())
+            .args(["--api", "--path"])
+            .arg(source.path())
+            .arg("Unrelated")
+            .output()
+            .unwrap(),
+        false,
+        json!({
+            "errors": {"unknownGames": ["Unrelated"]},
+            "games": {}
         }),
     );
     assert_eq!(before, snapshot(source.path()));

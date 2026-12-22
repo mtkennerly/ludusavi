@@ -318,6 +318,7 @@ fn main() {
     });
     let gui = sub.gui();
     let force = sub.force();
+    cli::ui::set_interactive(!args.no_interactive && !matches!(sub, cli::parse::Subcommand::Api { .. }));
 
     match sub {
         cli::parse::Subcommand::Gui { custom_game, tray } => {
