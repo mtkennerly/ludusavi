@@ -44,7 +44,7 @@ const PROGRESS_BAR_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 pub fn show_error(games: &[String], error: &Error, gui: bool, force: bool) {
     let message = TRANSLATOR.handle_error(error);
 
-    if gui {
+    if gui && ui::is_interactive() {
         let _ = ui::alert(games, gui, force, &message);
     } else {
         eprintln!("{message}");

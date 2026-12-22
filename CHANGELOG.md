@@ -52,6 +52,7 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/677))
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.
     ([Contributed by ChrisJr404](https://github.com/mtkennerly/ludusavi/pull/645))
+  * CLI: Global `--no-interactive` option to disable interactive prompts and fail if one would be needed.
 * Fixed:
   * If any save file or registry key fails to back up while previous backups already exist,
     then Ludusavi now leaves the existing backups in place and discards the incomplete backup.
