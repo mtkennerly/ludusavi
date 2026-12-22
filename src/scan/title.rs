@@ -154,6 +154,36 @@ impl TitleFinder {
         })
     }
 
+    pub fn evaluate_games(
+        &self,
+        default: impl FnOnce() -> BTreeSet<String>,
+        requested: Vec<String>,
+    ) -> Result<Vec<String>, Vec<String>> {
+        if requested.is_empty() {
+            return Ok(default().into_iter().collect());
+        }
+
+        let mut valid = BTreeSet::new();
+        let mut invalid = BTreeSet::new();
+
+        for game in requested {
+            match self.find_one_by_name(&game) {
+                Some(found) => {
+                    valid.insert(found);
+                }
+                None => {
+                    invalid.insert(game);
+                }
+            }
+        }
+
+        if !invalid.is_empty() {
+            return Err(invalid.into_iter().collect());
+        }
+
+        Ok(valid.into_iter().collect())
+    }
+
     /// Look up games based on certain criteria.
     /// Returns a set of matching game names.
     ///
@@ -790,6 +820,55 @@ mod tests {
             finder.find_one_by_normalized_name("Foo Bar (2020)")
         );
         assert!(finder.normalized.get().is_some());
+    }
+
+    #[test]
+    fn evaluate_games_handles_defaults_aliases_and_unrecognized() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            Game A: {}
+            Game B: {}
+            Alias A:
+              alias: Game A
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Config::default(), &manifest, BTreeSet::new());
+        let defaults = BTreeSet::from(["Game B".to_string(), "Game A".to_string()]);
+        let unused = || -> BTreeSet<String> { panic!("named requests should not build the default set") };
+
+        // Empty request falls back to sorted defaults.
+        assert_eq!(
+            Ok(vec!["Game A".to_string(), "Game B".to_string()]),
+            finder.evaluate_games(|| defaults, vec![]),
+        );
+
+        // Aliases resolve to primary titles, deduplicate, and sort.
+        assert_eq!(
+            Ok(vec!["Game A".to_string(), "Game B".to_string()]),
+            finder.evaluate_games(
+                unused,
+                vec!["Game B".to_string(), "Alias A".to_string(), "Game A".to_string()],
+            ),
+        );
+        assert_eq!(
+            Ok(vec!["Game A".to_string()]),
+            finder.evaluate_games(unused, vec!["Alias A".to_string()]),
+        );
+
+        // Unrecognized games return a sorted, deduplicated error list.
+        assert_eq!(
+            Err(vec!["Unknown A".to_string(), "Unknown Z".to_string()]),
+            finder.evaluate_games(
+                unused,
+                vec![
+                    "Game A".to_string(),
+                    "Unknown Z".to_string(),
+                    "Unknown A".to_string(),
+                    "Unknown Z".to_string(),
+                ],
+            ),
+        );
     }
 
     #[test]

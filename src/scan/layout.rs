@@ -2686,27 +2686,40 @@ pub struct BackupLayout {
     pub base: StrictPath,
     games: HashMap<String, StrictPath>,
     games_lowercase: HashMap<String, StrictPath>,
+    invalid_games: HashMap<String, StrictPath>,
+    invalid_games_lowercase: HashMap<String, StrictPath>,
 }
 
 impl BackupLayout {
     pub fn new(base: StrictPath) -> Self {
-        let games = Self::load(&base);
+        let (games, invalid_games) = Self::load_all(&base);
         let games_lowercase = games.iter().map(|(k, v)| (k.to_lowercase(), v.clone())).collect();
+        let invalid_games_lowercase = invalid_games
+            .iter()
+            .map(|(k, v)| (k.to_lowercase(), v.clone()))
+            .collect();
         Self {
             base,
             games,
             games_lowercase,
+            invalid_games,
+            invalid_games_lowercase,
         }
     }
 
     pub fn load(base: &StrictPath) -> HashMap<String, StrictPath> {
-        let mut overall = HashMap::new();
+        Self::load_all(base).0
+    }
+
+    fn load_all(base: &StrictPath) -> (HashMap<String, StrictPath>, HashMap<String, StrictPath>) {
+        let mut games = HashMap::new();
+        let mut invalid_games = HashMap::new();
 
         let Ok(base_interpreted) = base.interpret() else {
-            return HashMap::new();
+            return (games, invalid_games);
         };
 
-        for game_dir in walkdir::WalkDir::new(base_interpreted)
+        for entry in walkdir::WalkDir::new(base_interpreted)
             .max_depth(1)
             .follow_links(false)
             .into_iter()
@@ -2714,21 +2727,31 @@ impl BackupLayout {
             .filter_map(|x| crate::scan::filter_map_walkdir("ludusavi::BackupLayout", x))
             .filter(|x| x.file_type().is_dir())
         {
-            let game_dir = StrictPath::from(&game_dir);
-            let mapping_file = game_dir.joined("mapping.yaml");
-            if mapping_file.is_file() {
-                match IndividualMapping::load(&mapping_file) {
-                    Ok(mapping) => {
-                        overall.insert(mapping.name.clone(), game_dir);
+            let folder_name = entry.file_name().to_string_lossy().into_owned();
+            let game_dir = StrictPath::from(&entry);
+            let mapping_file = GameLayout::mapping_file(&game_dir);
+            match IndividualMapping::try_load(&mapping_file) {
+                Ok(Some(mapping)) => {
+                    games.insert(mapping.name.clone(), game_dir);
+                }
+                Ok(None) => {
+                    let holds_backups = IndividualMapping::new(folder_name.clone())
+                        .irrelevant_parents(&game_dir)
+                        .into_iter()
+                        .any(|x| x.is_file() || x.is_dir());
+                    if holds_backups {
+                        log::warn!("Found backup directory without mapping: {:?}", game_dir);
+                        invalid_games.insert(folder_name, game_dir);
                     }
-                    Err(e) => {
-                        log::warn!("Ignoring unloadable mapping: {:?} | {:?}", mapping_file, e);
-                    }
+                }
+                Err(e) => {
+                    log::warn!("Ignoring unloadable mapping: {:?} | {:?}", mapping_file, e);
+                    invalid_games.insert(folder_name, game_dir);
                 }
             }
         }
 
-        overall
+        (games, invalid_games)
     }
 
     pub fn game_layout(&self, name: &str) -> GameLayout {
@@ -2779,9 +2802,27 @@ impl BackupLayout {
 
     pub fn validate_game(&self, name: &str, backup_id: BackupId) -> bool {
         self.contains_game(name)
+            && !self.invalid_games.contains_key(name)
             && self
                 .try_game_layout(name)
                 .is_some_and(|mut layout| layout.migrate_backups(false).is_ok() && layout.validate(backup_id))
+    }
+
+    pub fn find_invalid_game(&self, name: &str) -> Option<String> {
+        let lookup = |candidate: &str| -> Option<String> {
+            if let Some((key, _)) = self.invalid_games.get_key_value(candidate) {
+                return Some(key.clone());
+            }
+            if !Os::HOST.is_case_sensitive()
+                && let Some(path) = self.invalid_games_lowercase.get(&candidate.to_lowercase())
+                && let Some(leaf) = path.leaf_lexical()
+            {
+                return Some(leaf);
+            }
+            None
+        };
+
+        lookup(name).or_else(|| self.game_folder(name).leaf_lexical().and_then(|folder| lookup(&folder)))
     }
 
     /// An empty directory list would tell Rclone to sync everything.
@@ -2863,6 +2904,14 @@ impl BackupLayout {
 
     pub fn restorable_game_set(&self) -> BTreeSet<String> {
         self.games.keys().cloned().collect()
+    }
+
+    pub fn validatable_games(&self) -> Vec<String> {
+        self.validatable_game_set().into_iter().collect()
+    }
+
+    pub fn validatable_game_set(&self) -> BTreeSet<String> {
+        self.games.keys().chain(self.invalid_games.keys()).cloned().collect()
     }
 }
 
@@ -8514,6 +8563,35 @@ backups:
             if !Os::HOST.is_case_sensitive() {
                 assert_eq!(Some("game".to_string()), layout.game_folder("Game").leaf());
             }
+        }
+
+        #[test]
+        fn validatable_games_include_corrupt_and_missing_mappings_but_ignore_unrelated_dirs() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = StrictPath::from(tmp.path());
+
+            write_file(&base.joined("Corrupt/mapping.yaml"), b"[");
+            write_file(&base.joined("Missing/drive-C/save.txt"), b"save");
+            write_file(&base.joined("Escaped_ Name/mapping.yaml"), b"[");
+            write_file(&base.joined("Unrelated/notes.txt"), b"hello");
+
+            let layout = BackupLayout::new(base);
+            assert!(layout.restorable_games().is_empty());
+            assert_eq!(
+                layout.validatable_game_set(),
+                velcro::btree_set![
+                    "Corrupt".to_string(),
+                    "Escaped_ Name".to_string(),
+                    "Missing".to_string(),
+                ]
+            );
+            assert!(!layout.validate_game("Corrupt", BackupId::Latest));
+            assert!(!layout.validate_game("Missing", BackupId::Latest));
+            assert_eq!(
+                Some("Escaped_ Name".to_string()),
+                layout.find_invalid_game("Escaped: Name")
+            );
+            assert_eq!(None, layout.find_invalid_game("Unrelated"));
         }
     }
 }

@@ -88,7 +88,7 @@ impl Cache {
                 .manifest
                 .url
                 .as_ref()
-                .is_some_and(|url| url == config::MANIFEST_URL)
+                .is_some_and(|url| url == config::LEGACY_MANIFEST_URL)
             {
                 config.manifest.url = None;
             }
@@ -171,7 +171,7 @@ mod tests {
             let mut config = Config {
                 language: Language::Russian,
                 manifest: config::ManifestConfig {
-                    url: Some(config::MANIFEST_URL.to_string()),
+                    url: Some(config::LEGACY_MANIFEST_URL.to_string()),
                     ..Default::default()
                 },
                 roots: vec![steam_root.clone()],
@@ -237,7 +237,7 @@ mod tests {
             let mut config = Config {
                 language: Language::Russian,
                 manifest: config::ManifestConfig {
-                    url: Some(config::MANIFEST_URL.to_string()),
+                    url: Some(config::LEGACY_MANIFEST_URL.to_string()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -255,7 +255,7 @@ mod tests {
             .migrate_config(&mut config);
 
             assert_eq!(Language::Russian, config.language);
-            assert_eq!(Some(config::MANIFEST_URL.to_string()), config.manifest.url);
+            assert_eq!(Some(config::LEGACY_MANIFEST_URL.to_string()), config.manifest.url);
             assert_eq!(Some(*CANONICAL_VERSION), cache.version);
             assert!(!dir.joined(Cache::FILE_NAME).exists());
             assert!(!dir.joined(Config::FILE_NAME).exists());

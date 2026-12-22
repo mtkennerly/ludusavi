@@ -166,6 +166,9 @@ pub enum ApiGame {
         /// How this game compares to its previous backup (if doing a new backup)
         /// or how its previous backup compares to the current system state (if doing a restore).
         change: ScanChange,
+        /// Whether this game failed to process.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        failed: bool,
         /// Each key is a file path.
         files: BTreeMap<String, ApiFile>,
         /// Each key is a registry path.
@@ -539,6 +542,7 @@ impl Reporter {
                     ApiGame::Operative {
                         decision,
                         change: scan_info.overall_change(),
+                        failed: !successful,
                         files,
                         registry,
                         dump,
@@ -1191,6 +1195,7 @@ Overall:
     "foo": {
       "decision": "Processed",
       "change": "Same",
+      "failed": true,
       "files": {
         "/file1": {
           "change": "Unknown",
@@ -2460,6 +2465,7 @@ Overall:
     "foo": {
       "decision": "Processed",
       "change": "Unknown",
+      "failed": true,
       "files": {},
       "registry": {}
     }
