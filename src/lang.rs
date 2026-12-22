@@ -1692,6 +1692,12 @@ impl Translator {
         translate_args("smart-sync-conflicts", &args)
     }
 
+    pub fn smart_sync_blocked(&self, total: usize) -> String {
+        let mut args = FluentArgs::new();
+        args.set(TOTAL, total);
+        translate_args("smart-sync-blocked", &args)
+    }
+
     pub fn smart_sync_safety(&self) -> String {
         translate("smart-sync-safety")
     }
@@ -1722,6 +1728,26 @@ impl Translator {
         translate("smart-sync-settings-changed")
     }
 
+    pub fn smart_sync_changed_local(&self) -> String {
+        translate("smart-sync-changed-local")
+    }
+
+    pub fn smart_sync_changed_cloud(&self) -> String {
+        translate("smart-sync-changed-cloud")
+    }
+
+    pub fn smart_sync_invalid_local(&self) -> String {
+        translate("smart-sync-invalid-local")
+    }
+
+    pub fn smart_sync_invalid_cloud(&self) -> String {
+        translate("smart-sync-invalid-cloud")
+    }
+
+    pub fn smart_sync_verification_failed(&self) -> String {
+        translate("smart-sync-verification-failed")
+    }
+
     pub fn smart_sync_this_computer(&self) -> String {
         translate("smart-sync-this-computer")
     }
@@ -1736,6 +1762,12 @@ impl Translator {
             Reason::CloudChanged => "smart-sync-reason-cloud-changed",
             Reason::BothChanged => "smart-sync-reason-both-changed",
             Reason::NoHistory => "smart-sync-reason-no-history",
+            Reason::ResumeUpload => "smart-sync-reason-resume-upload",
+            Reason::CloudInterrupted => "smart-sync-reason-cloud-interrupted",
+            Reason::LocalInterrupted => "smart-sync-reason-local-interrupted",
+            Reason::LocalUnreadable => "smart-sync-reason-local-unreadable",
+            Reason::LocalNoMapping => "smart-sync-reason-local-no-mapping",
+            Reason::CloudUnreadable => "smart-sync-reason-cloud-unreadable",
         })
     }
 
@@ -1756,6 +1788,7 @@ impl Translator {
             Action::InSync => translate("smart-sync-action-in-sync"),
             Action::Skip => translate("smart-sync-action-skip"),
             Action::Conflict => translate("smart-sync-action-conflict"),
+            Action::Blocked => translate("smart-sync-action-blocked"),
         }
     }
 

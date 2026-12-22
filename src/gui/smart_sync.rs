@@ -80,6 +80,7 @@ impl Dialog {
         let count = |action: Action| self.items.iter().filter(|x| x.action() == action).count();
         let (upload, download) = (count(Action::Upload), count(Action::Download));
         let conflicts = self.items.iter().filter(|x| x.planned == Action::Conflict).count();
+        let blocked = count(Action::Blocked);
         let failed = self
             .items
             .iter()
@@ -89,15 +90,24 @@ impl Dialog {
 
         let body = match &self.phase {
             Phase::Planning => TRANSLATOR.smart_sync_comparing(),
-            Phase::Ready if upload + download == 0 => TRANSLATOR.smart_sync_nothing_to_transfer(self.items.len()),
             Phase::Ready => {
-                let mut out = TRANSLATOR.smart_sync_summary(upload, download);
+                let mut out = if upload + download == 0 {
+                    TRANSLATOR.smart_sync_nothing_to_transfer(self.items.len())
+                } else {
+                    TRANSLATOR.smart_sync_summary(upload, download)
+                };
                 if conflicts > 0 {
                     out.push('\n');
                     out.push_str(&TRANSLATOR.smart_sync_conflicts(conflicts));
                 }
-                out.push('\n');
-                out.push_str(&TRANSLATOR.smart_sync_safety());
+                if blocked > 0 {
+                    out.push('\n');
+                    out.push_str(&TRANSLATOR.smart_sync_blocked(blocked));
+                }
+                if upload + download > 0 {
+                    out.push('\n');
+                    out.push_str(&TRANSLATOR.smart_sync_safety());
+                }
                 out
             }
             Phase::Syncing => TRANSLATOR.smart_sync_progress(done + failed, upload + download),
@@ -123,9 +133,10 @@ impl Dialog {
 
         let order = |x: &Item| match x.planned {
             Action::Conflict => 0,
-            Action::Upload | Action::Download => 1,
-            Action::Skip => 2,
-            Action::InSync => 3,
+            Action::Blocked => 1,
+            Action::Upload | Action::Download => 2,
+            Action::Skip => 3,
+            Action::InSync => 4,
         };
 
         let header = Row::new()
@@ -146,7 +157,7 @@ impl Dialog {
     fn row<'a>(&'a self, item: &'a Item) -> Column<'a> {
         let action: Element = if item.planned == Action::Conflict && self.phase == Phase::Ready {
             let folder = item.folder.clone();
-            Container::new(pick_list(Choice::ALL, item.choice, move |choice| {
+            Container::new(pick_list(item.choices(), item.choice, move |choice| {
                 Message::SmartSync(Event::Choose {
                     folder: folder.clone(),
                     choice,
@@ -164,9 +175,10 @@ impl Dialog {
             Status::Failed(_) => text(TRANSLATOR.smart_sync_status_failed()).class(style::Text::Failure),
         };
         let error = match &item.status {
-            Status::Failed(e) => Some(text(e.clone()).size(12).class(style::Text::Failure)),
-            _ => None,
-        };
+            Status::Failed(e) => Some(e.as_str()),
+            _ => item.problem(),
+        }
+        .map(|e| text(e).size(12).class(style::Text::Failure));
 
         Column::new()
             .push(
@@ -179,8 +191,8 @@ impl Dialog {
                             .push(text(&item.name))
                             .push(text(item.reason.describe()).size(12)),
                     )
-                    .push(text(when(item.local)).width(130))
-                    .push(text(when(item.cloud)).width(130))
+                    .push(text(when(item.local.when())).width(130))
+                    .push(text(when(item.cloud.when())).width(130))
                     .push(action)
                     .push(status.width(70)),
             )
@@ -222,6 +234,7 @@ pub fn update(dialog: Option<&mut Dialog>, config: &Config, event: Event) -> ice
         Event::Choose { folder, choice } => {
             if dialog.phase == Phase::Ready
                 && let Some(item) = dialog.items.iter_mut().find(|x| x.folder == folder)
+                && item.choices().contains(&choice)
             {
                 item.choice = Some(choice);
             }
