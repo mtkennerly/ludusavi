@@ -29,7 +29,7 @@ use crate::{
     resource::{
         ResourceFile, SaveableResourceFile,
         cache::Cache,
-        config::{AutomaticBackup, BackupFormat, BackupFormats, Config, ZipCompression},
+        config::{BackupFormat, BackupFormats, Config, ZipCompression},
         manifest::Manifest,
     },
     scan::{
@@ -1543,13 +1543,13 @@ fn run_inner(
             log::info!("Watching {} games for automatic backup", index.watched_game_count());
 
             let poll_duration = poll_interval
-                .map(|seconds| Duration::from_secs(seconds.max(AutomaticBackup::MIN_POLL_INTERVAL)))
-                .unwrap_or_else(|| config.backup.automatic.poll_interval_duration());
+                .map(|seconds| Duration::from_secs(seconds.get()))
+                .unwrap_or_else(|| config.backup.watch.poll_interval_duration());
             let exit_delay_duration = exit_delay
                 .map(Duration::from_secs)
-                .unwrap_or_else(|| config.backup.automatic.exit_delay_duration());
+                .unwrap_or_else(|| config.backup.watch.exit_delay_duration());
             let show_notifications =
-                !preview && negatable_flag(notifications, no_notifications, config.backup.automatic.notifications);
+                !preview && negatable_flag(notifications, no_notifications, config.backup.watch.notifications);
 
             let mut monitor = watch::Monitor::new(exit_delay_duration);
             let mut scanner = watch::Scanner::new();

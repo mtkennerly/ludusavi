@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    num::NonZeroU8,
+    num::{NonZeroU8, NonZeroU64},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -191,7 +191,7 @@ struct WatchState {
 }
 
 impl WatchState {
-    fn new(config: &config::AutomaticBackup) -> Self {
+    fn new(config: &config::Watch) -> Self {
         Self {
             monitor: watch::Monitor::new(config.exit_delay_duration()),
             ..Self::default()
@@ -1448,7 +1448,7 @@ impl App {
         outcome: AutomaticBackupOutcome,
         games: &[String],
     ) -> Option<crate::notification::DesktopNotification> {
-        if !self.config.backup.automatic.notifications {
+        if !self.config.backup.watch.notifications {
             return None;
         }
         let summary = match outcome {
@@ -1502,11 +1502,7 @@ impl App {
                 Task::none()
             }
             WatchEvent::Tick => {
-                if !self.config.backup.automatic.enabled
-                    || *crate::prelude::FLATPAK
-                    || self.watch.scanning
-                    || self.exiting
-                {
+                if !self.config.backup.watch.enable || *crate::prelude::FLATPAK || self.watch.scanning || self.exiting {
                     return Task::none();
                 }
 
@@ -1581,7 +1577,7 @@ impl App {
             }
             WatchEvent::IndexBuilt { revision, index } => {
                 self.watch.scanning = false;
-                if !self.config.backup.automatic.enabled || self.exiting {
+                if !self.config.backup.watch.enable || self.exiting {
                     return Task::none();
                 }
                 log::debug!(
@@ -1600,7 +1596,7 @@ impl App {
                     log::trace!("Ignoring stale watch scan result (revision {revision})");
                     return Task::none();
                 }
-                if !self.config.backup.automatic.enabled || self.exiting {
+                if !self.config.backup.watch.enable || self.exiting {
                     return Task::none();
                 }
                 let Some(running) = running else {
@@ -2023,7 +2019,7 @@ impl App {
             }))
         }
 
-        let watch = WatchState::new(&config.backup.automatic);
+        let watch = WatchState::new(&config.backup.watch);
         let start_in_tray = flags.start_in_tray;
         let activation = flags.to_activation();
         let tray = (config.runtime.close_to_tray || start_in_tray).then(tray::Tray::default);
@@ -2810,20 +2806,22 @@ impl App {
                             entry.scan_info.only_constructive_backups = value;
                         }
                     }
-                    config::Event::AutomaticBackupEnabled(enabled) => {
-                        self.config.backup.automatic.enabled = enabled;
+                    config::Event::WatchEnabled(enabled) => {
+                        self.config.backup.watch.enable = enabled;
                         self.watch.set_enabled(enabled);
                     }
-                    config::Event::AutomaticBackupPollInterval(seconds) => {
-                        self.config.backup.automatic.set_poll_interval(seconds);
+                    config::Event::WatchPollInterval(seconds) => {
+                        if let Some(seconds) = NonZeroU64::new(seconds) {
+                            self.config.backup.watch.poll_interval = seconds;
+                        }
                     }
-                    config::Event::AutomaticBackupExitDelay(seconds) => {
-                        self.config.backup.automatic.exit_delay = seconds;
+                    config::Event::WatchExitDelay(seconds) => {
+                        self.config.backup.watch.exit_delay = seconds;
                         self.watch
-                            .set_exit_delay(self.config.backup.automatic.exit_delay_duration());
+                            .set_exit_delay(self.config.backup.watch.exit_delay_duration());
                     }
-                    config::Event::AutomaticBackupNotifications(enabled) => {
-                        self.config.backup.automatic.notifications = enabled;
+                    config::Event::WatchNotifications(enabled) => {
+                        self.config.backup.watch.notifications = enabled;
                     }
                 }
 
@@ -3938,9 +3936,9 @@ impl App {
             subscriptions.push(iced::time::every(Duration::from_millis(200)).map(|_| Message::Save));
         }
 
-        if self.config.backup.automatic.enabled && !*crate::prelude::FLATPAK {
+        if self.config.backup.watch.enable && !*crate::prelude::FLATPAK {
             subscriptions.push(
-                iced::time::every(self.config.backup.automatic.poll_interval_duration())
+                iced::time::every(self.config.backup.watch.poll_interval_duration())
                     .map(|_| Message::Watch(WatchEvent::Tick)),
             );
             subscriptions.push(
@@ -4457,9 +4455,9 @@ mod tests {
 
         // Enabling via config event debounces save instead of writing directly to disk.
         let _ = app.update(Message::Config {
-            event: config::Event::AutomaticBackupEnabled(true),
+            event: config::Event::WatchEnabled(true),
         });
-        assert!(app.config.backup.automatic.enabled);
+        assert!(app.config.backup.watch.enable);
         assert!(app.pending_save.contains_key(&SaveKind::Config));
         app.pending_save.remove(&SaveKind::Config);
 
@@ -4619,16 +4617,16 @@ mod tests {
         let mut app = App::default();
         let games = vec!["Game A".to_string(), "Game B".to_string()];
 
-        assert!(!app.config.backup.automatic.notifications);
+        assert!(!app.config.backup.watch.notifications);
         assert!(
             app.automatic_backup_desktop_notification(AutomaticBackupOutcome::New, &games)
                 .is_none()
         );
 
         let _ = app.update(Message::Config {
-            event: config::Event::AutomaticBackupNotifications(true),
+            event: config::Event::WatchNotifications(true),
         });
-        assert!(app.config.backup.automatic.notifications);
+        assert!(app.config.backup.watch.notifications);
 
         assert_eq!(
             app.automatic_backup_desktop_notification(AutomaticBackupOutcome::New, &games),
@@ -5546,7 +5544,7 @@ mod tests {
 
     #[test]
     fn watch_state_and_handle_watch_gate_stale_revisions() {
-        let mut watch = WatchState::new(&config::AutomaticBackup::default());
+        let mut watch = WatchState::new(&config::Watch::default());
         assert!(watch.needs_index_build());
         assert!(!watch.status().index_built);
 
@@ -5591,7 +5589,7 @@ mod tests {
 
         // Enable automatic backups and verify IndexBuilt revision gating.
         let _ = app.update(Message::Config {
-            event: config::Event::AutomaticBackupEnabled(true),
+            event: config::Event::WatchEnabled(true),
         });
         let rev1 = app.watch.monitor.revision();
         assert!(app.watch.needs_index_build());
@@ -5644,10 +5642,10 @@ mod tests {
 
         // Re-enabling bumps revision, invalidating subsequent scans tagged with the old revision.
         let _ = app.update(Message::Config {
-            event: config::Event::AutomaticBackupEnabled(false),
+            event: config::Event::WatchEnabled(false),
         });
         let _ = app.update(Message::Config {
-            event: config::Event::AutomaticBackupEnabled(true),
+            event: config::Event::WatchEnabled(true),
         });
         assert!(app.watch.monitor.revision() > rev1);
         let _ = app.update(Message::Watch(WatchEvent::Scanned {
@@ -6219,7 +6217,7 @@ mod tests {
             modals: vec![Modal::NoMissingRoots, Modal::Loading],
             ..Default::default()
         };
-        app.config.backup.automatic.enabled = true;
+        app.config.backup.watch.enable = true;
 
         // Watch tick waits while manifest load is pending.
         let _ = app.update(Message::Watch(WatchEvent::Tick));
@@ -6602,7 +6600,7 @@ mod tests {
             }));
             assert!(app.operation.idle());
         }
-        app.config.backup.automatic.enabled = true;
+        app.config.backup.watch.enable = true;
         app.watch.set_exit_delay(Duration::ZERO);
         app.watch.monitor.observe(["Game".into()].into(), Instant::now());
         let scanned = Message::Watch(WatchEvent::Scanned {

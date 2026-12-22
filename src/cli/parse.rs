@@ -1,9 +1,12 @@
-use std::{num::NonZeroU8, path::PathBuf};
+use std::{
+    num::{NonZeroU8, NonZeroU64},
+    path::PathBuf,
+};
 
 use crate::{
     cloud::WebDavProvider,
     prelude::StrictPath,
-    resource::config::{AutomaticBackup, BackupFormat, Sort, SortKey, ZipCompression},
+    resource::config::{BackupFormat, Sort, SortKey, ZipCompression},
 };
 
 use clap::{ArgGroup, Args, ValueEnum};
@@ -605,8 +608,8 @@ pub enum Subcommand {
 
         /// How often to check for running games, in seconds.
         /// When not specified, this defers to the config file.
-        #[clap(long, value_parser = clap::value_parser!(u64).range(AutomaticBackup::MIN_POLL_INTERVAL..))]
-        poll_interval: Option<u64>,
+        #[clap(long)]
+        poll_interval: Option<NonZeroU64>,
 
         /// How long to wait after a game exits before backing it up, in seconds.
         /// When not specified, this defers to the config file.
@@ -1887,7 +1890,7 @@ mod tests {
                 cloud_sync: false,
                 no_cloud_sync: true,
                 include_disabled: true,
-                poll_interval: Some(5),
+                poll_interval: Some(NonZeroU64::new(5).unwrap()),
                 exit_delay: Some(10),
                 notifications: true,
                 no_notifications: false,

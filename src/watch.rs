@@ -8,7 +8,7 @@ use crate::{
     path::CommonPath,
     prelude::StrictPath,
     resource::{
-        config::{AutomaticBackup, Config, Root},
+        config::{Config, Root, Watch},
         manifest::{Game, GameFileEntry, GameLaunchEntry, Manifest, Os, Store, placeholder},
     },
     scan::{Launchers, SteamShortcut, SteamShortcuts},
@@ -42,7 +42,7 @@ pub struct Monitor {
 
 impl Default for Monitor {
     fn default() -> Self {
-        Self::new(AutomaticBackup::default().exit_delay_duration())
+        Self::new(Watch::default().exit_delay_duration())
     }
 }
 
