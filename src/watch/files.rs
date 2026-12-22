@@ -38,6 +38,8 @@ fn stamp(path: &std::path::Path) -> Option<Stamp> {
 struct State {
     pending: BTreeMap<String, Burst>,
     files: HashMap<PathBuf, Stamp>,
+    /// Games whose files were covered by the last check.
+    games: BTreeSet<String>,
     checked: Option<Instant>,
     rescan: bool,
 }
@@ -102,6 +104,7 @@ impl Changes {
         let base = app_dir();
         let destination = path_key(&config.backup.path, Os::HOST)?;
         let filter = &config.backup.filter;
+        let mut watched = BTreeSet::new();
         for (name, game) in manifest.processable_games() {
             if !(recent.contains(name) || backups.contains(name))
                 || !config.is_game_enabled_for_backup(name)
@@ -109,6 +112,7 @@ impl Changes {
             {
                 continue;
             }
+            watched.insert(name.clone());
             let candidates = backup_candidates(game, name, roots, &base, launchers, filter, None, shortcuts.get(name));
             for (paths, _) in candidates.matches(filter) {
                 for path in paths {
@@ -142,12 +146,15 @@ impl Changes {
                 log::warn!("Unable to watch {}: {error}", dir.display());
             }
         }
-        self.reconcile(paths, config);
+        self.reconcile(paths, watched, config);
         Some(watcher)
     }
 
     // Already on the index worker. Compare metadata without holding the callback lock.
-    fn reconcile(&self, paths: BTreeMap<PathBuf, BTreeSet<String>>, config: &Config) {
+    fn reconcile(&self, paths: BTreeMap<PathBuf, BTreeSet<String>>, watched: BTreeSet<String>, config: &Config) {
+        // When we start to watch a game, its current files are the baseline.
+        // Otherwise, a preview or enabling a game would lead to a backup without any changes.
+        let known = self.0.lock().unwrap().games.clone();
         let mut files = HashMap::new();
         for (root, games) in paths {
             for entry in walkdir::WalkDir::new(root)
@@ -162,13 +169,10 @@ impl Changes {
                 let path = entry.into_path();
                 let Some(current) = stamp(&path) else { continue };
                 files.insert(path.clone(), current);
-                let changed = {
-                    let state = self.0.lock().unwrap();
-                    state.checked.is_some() && state.files.get(&path) != Some(&current)
-                };
+                let changed = self.0.lock().unwrap().files.get(&path) != Some(&current);
                 if changed {
                     let file = StrictPath::from(path);
-                    for game in &games {
+                    for game in games.intersection(&known) {
                         if !config.backup.filter.is_path_ignored(&file)
                             && !config.backup.toggled_paths.is_ignored(game, &file)
                         {
@@ -181,6 +185,7 @@ impl Changes {
         let mut state = self.0.lock().unwrap();
         state.checked = Some(Instant::now());
         state.files = files;
+        state.games = watched;
     }
 }
 
@@ -284,7 +289,13 @@ mod tests {
         fs::write(&file, "old").unwrap();
         let changes = Changes::default();
         let config = Config::default();
-        let refresh = || changes.reconcile([(tmp.path().to_owned(), ["A".into()].into())].into(), &config);
+        let refresh = || {
+            changes.reconcile(
+                [(tmp.path().to_owned(), ["A".into()].into())].into(),
+                ["A".into()].into(),
+                &config,
+            )
+        };
         refresh();
         assert!(changes.pending().is_empty());
         fs::write(&file, "missed").unwrap();
@@ -302,6 +313,60 @@ mod tests {
         fs::remove_file(file).unwrap();
         refresh();
         assert!(changes.pending().is_empty());
+    }
+
+    #[test]
+    fn newly_watched_games_are_not_pending_until_their_files_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manifest = Manifest::default();
+        for game in ["Old", "New", "Disabled", "Empty"] {
+            let dir = tmp.path().join(game);
+            fs::create_dir(&dir).unwrap();
+            if game != "Empty" {
+                fs::write(dir.join("slot1"), "old").unwrap();
+            }
+            manifest.0.insert(
+                game.into(),
+                Game {
+                    files: [(format!("{}/slot*", StrictPath::from(dir).render()), Default::default())].into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut config = Config::default();
+        config.backup.path = StrictPath::from(tmp.path().join("backups"));
+        config.disable_game_for_backup("Disabled");
+
+        let changes = Changes::default();
+        // Drop each watcher so that only the refresh can detect changes.
+        let refresh = |config: &Config, recent: &[&str]| {
+            let watcher = changes.watch(
+                config,
+                &manifest,
+                &[],
+                &Launchers::default(),
+                &SteamShortcuts::default(),
+                &recent.iter().map(|x| x.to_string()).collect(),
+                &BTreeSet::new(),
+            );
+            assert!(watcher.is_some());
+        };
+
+        refresh(&config, &["Old", "Disabled", "Empty"]);
+        assert!(changes.pending().is_empty());
+
+        // A preview finds another game, and the user enables one.
+        config.enable_game_for_backup("Disabled");
+        let all = ["Old", "New", "Disabled", "Empty"];
+        refresh(&config, &all);
+        assert!(changes.pending().is_empty());
+
+        // Later changes still count, including new files.
+        fs::write(tmp.path().join("New/slot1"), "changed").unwrap();
+        fs::write(tmp.path().join("Disabled/slot2"), "new").unwrap();
+        fs::write(tmp.path().join("Empty/slot1"), "new").unwrap();
+        refresh(&config, &all);
+        assert_eq!(changes.pending(), ["Disabled", "Empty", "New"]);
     }
 
     #[test]

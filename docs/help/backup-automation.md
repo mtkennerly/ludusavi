@@ -37,6 +37,7 @@ Consider keeping multiple backups.
 * New files inside watched directories can trigger backups. Newly matching wildcard paths or
   recreated folders may need another preview or the next five-minute watch refresh.
   Each refresh checks for new files and changes in size or modification time since monitoring began.
+  Previewing or enabling a game starts monitoring it, but doesn't back it up until its files change.
   If the watcher reports lost events, Ludusavi requests an earlier refresh, at most once per minute.
   A missed edit that preserves both size and modification time can go undetected.
 * File notifications can be missed, especially on network drives. Keep scheduled backups for coverage.
