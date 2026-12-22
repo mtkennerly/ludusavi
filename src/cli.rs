@@ -919,17 +919,25 @@ fn run_inner(
 
             let layout = BackupLayout::new(path.clone());
             let mut aliases = None;
-            let selected = evaluate_games_with(layout.restorable_game_set(), parse_games(games), |name, discovered| {
-                if let Some(found) = discovered.get(name) {
-                    return Some(found.clone());
-                }
-                let aliases = aliases.get_or_insert_with(|| {
-                    load_manifest(&config, &mut cache, true, false)
-                        .unwrap_or_default()
-                        .aliases()
+            let selected =
+                evaluate_games_with(layout.validatable_game_set(), parse_games(games), |name, discovered| {
+                    if let Some(found) = discovered.get(name) {
+                        return Some(found.clone());
+                    }
+                    if let Some(found) = layout.find_invalid_game(name) {
+                        return Some(found);
+                    }
+                    let aliases = aliases.get_or_insert_with(|| {
+                        load_manifest(&config, &mut cache, true, false)
+                            .unwrap_or_default()
+                            .aliases()
+                    });
+                    let target = aliases.get(name)?;
+                    discovered
+                        .get(target)
+                        .cloned()
+                        .or_else(|| layout.find_invalid_game(target))
                 });
-                discovered.get(aliases.get(name)?).cloned()
-            });
             let games = match selected {
                 Ok(games) => games,
                 Err(games) => {

@@ -1347,7 +1347,7 @@ impl App {
                 Task::perform(
                     async move {
                         let layout = BackupLayout::new(restore_path);
-                        let subjects = layout.restorable_games();
+                        let subjects = layout.validatable_games();
                         (layout, subjects)
                     },
                     move |(layout, subjects)| {
