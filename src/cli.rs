@@ -256,18 +256,23 @@ fn run_inner(
         *games = parse_games(std::mem::take(games));
 
         let summary = watch_summary.as_deref_mut();
-        run_partition(
+        // A failed save shouldn't prevent backing up the settings.
+        let saves = run_partition(
             sub.clone(),
             no_update,
             try_update,
             summary,
             config.clone(),
             Partition::Saves,
-        )?;
+        );
         if let Subcommand::Backup { path, .. } = &mut sub {
             *path = Some(settings);
         }
-        return run_partition(sub, true, false, watch_summary, config, Partition::Settings);
+        let settings = run_partition(sub, true, false, watch_summary, config, Partition::Settings);
+        if let (Err(_), Err(e)) = (&saves, &settings) {
+            log::error!("Failed to back up settings as well: {e:?}");
+        }
+        return saves.and(settings);
     }
     run_partition(sub, no_update, try_update, watch_summary, config, Partition::All)
 }
@@ -1755,7 +1760,8 @@ fn cloud_paths(
 ) -> Result<(StrictPath, String), Error> {
     match (local, cloud) {
         (Some(local), Some(cloud)) => Ok((local, cloud)),
-        (None, None) => crate::cloud::target(config, false),
+        // The other commands also use the combined folder unless told otherwise.
+        (None, None) => Ok((config.backup.path.clone(), config.cloud.path.clone())),
         (local, cloud) if config.backup.game_settings.together() => Ok((
             local.unwrap_or_else(|| config.backup.path.clone()),
             cloud.unwrap_or_else(|| config.cloud.path.clone()),

@@ -35,7 +35,10 @@ In **Restore Mode**, select **Shared saves** or the machine badge when available
 These shortcuts only change the source. Check the source and preview before restoring.
 Use the folder picker to open older backups or another computer's settings.
 
-The command line opts in separately. Give each machine a distinct label
+The command line opts in separately.
+Without `--split-config`, commands such as `backup`, `wrap`, `restore`, and `cloud upload`
+ignore the choice above and use the combined folder, including settings.
+Give each machine a distinct label
 using 1–64 ASCII letters, numbers, underscores or hyphens. Labels are case insensitive.
 
 ```sh

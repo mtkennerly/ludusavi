@@ -60,6 +60,10 @@ pub fn restore_remote(config: &Config, local: &StrictPath) -> Option<String> {
     if local == &root.joined("saves") {
         return split_remote(&config.cloud.path, None).ok();
     }
+    // The command line still uses the combined folder in the other modes.
+    if local == root {
+        return Some(config.cloud.path.clone());
+    }
     (config.backup.game_settings.together() && !root.joined("config").is_prefix_of(local))
         .then(|| config.cloud.path.clone())
 }
@@ -961,7 +965,9 @@ impl Rclone {
                 path.is_dir() && !path.joined("mapping.yaml").is_file()
             })
             .collect::<Vec<_>>();
-        let split = is_machine_folder(local) || local.leaf().as_deref() == Some("saves");
+        // Someone may already use an ordinary folder with this name.
+        let split = is_machine_folder(local)
+            || (local.leaf().as_deref() == Some("saves") && remote_path.trim_end_matches('/').ends_with("-saves"));
         if (!protected.is_empty() || split)
             && game_dirs.is_empty()
             && direction == SyncDirection::Upload
@@ -1690,6 +1696,30 @@ backups:
     }
 
     #[test]
+    fn empty_upload_is_only_refused_for_split_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rclone = Rclone::new(
+            App {
+                path: StrictPath::new("rclone"),
+                arguments: "".to_string(),
+            },
+            Remote::Custom {
+                id: "cloud".to_string(),
+            },
+        );
+        for (local, remote, ok) in [
+            ("saves", "library-saves", false),
+            ("saves", "library", true),
+            ("config/machine-pc", "library-settings/machine-pc", false),
+            ("other", "library", true),
+        ] {
+            let local = StrictPath::from(tmp.path()).joined(local);
+            let args = rclone.sync_args_with_env(&local, remote, SyncDirection::Upload, Finality::Final, &[], |_| None);
+            assert_eq!(ok, args.is_ok(), "{local:?} -> {remote}");
+        }
+    }
+
+    #[test]
     fn split_cloud_destinations_are_disjoint() {
         use crate::resource::config::GameSettings;
         let mut config = Config::default();
@@ -1706,6 +1736,7 @@ backups:
             assert_eq!("nested/library-saves", cloud);
             assert_eq!(Some(cloud), restore_remote(&config, &saves));
             assert_eq!(None, restore_remote(&config, &root.joined("config/machine-other")));
+            assert_eq!(Some(config.cloud.path.clone()), restore_remote(&config, &root));
             assert_eq!(mode == GameSettings::Separate, target(&config, true).is_ok());
         }
         assert_eq!(

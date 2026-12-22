@@ -124,3 +124,44 @@ fn split_config_keeps_machine_settings_out_of_shared_backups() {
     assert_eq!(fs::read_to_string(&slot).unwrap(), "level1");
     assert_eq!(fs::read_to_string(&prefs).unwrap(), "800p");
 }
+
+#[test]
+fn split_config_backs_up_settings_even_if_saves_fail() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let slot = dir.join("slot");
+    let prefs = dir.join("graphics.ini");
+    fs::write(&slot, "level1").unwrap();
+    fs::write(&prefs, "1080p").unwrap();
+    fs::write(dir.join("config.yaml"), "roots: []").unwrap();
+    let file = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+    fs::write(
+        dir.join("manifest.yaml"),
+        json!({"Test": {"files": {
+            (file(&slot)): {"tags":["save"]}, (file(&prefs)): {"tags":["config"]}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    // An unreadable history makes Ludusavi refuse to back up the saves.
+    let root = dir.join("split");
+    let mapping = root.join("saves/Test/mapping.yaml");
+    fs::create_dir_all(mapping.parent().unwrap()).unwrap();
+    fs::write(&mapping, "invalid: [").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ludusavi"))
+        .env("HOME", dir)
+        .arg("--config")
+        .arg(dir)
+        .args(["--no-manifest-update", "backup", "--force", "--path"])
+        .arg(&root)
+        .args(["--split-config", "pc", "Test"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!("invalid: [", fs::read_to_string(&mapping).unwrap());
+    let settings = fs::read_to_string(root.join("config/machine-pc/Test/mapping.yaml")).unwrap();
+    assert!(settings.contains("graphics.ini"), "{settings}");
+}

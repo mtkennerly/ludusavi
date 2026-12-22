@@ -4173,6 +4173,9 @@ mod tests {
         let prefs = StrictPath::from(temp.path().join("prefs"));
         slot.write_with_content("first").unwrap();
         prefs.write_with_content("low").unwrap();
+        // Scans report resolved paths, which look different on Windows and Mac.
+        let slot = slot.interpreted().unwrap().rendered();
+        let prefs = prefs.interpreted().unwrap().rendered();
         let mut app = App::default();
         let root = StrictPath::from(temp.path().join("backups"));
         app.config.backup.path = root.clone();
