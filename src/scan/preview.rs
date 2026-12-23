@@ -339,8 +339,8 @@ impl ScanInfo {
             return false;
         }
 
-        self.found_files.iter().all(|(scan_key, file)| {
-            let Ok(live) = file.effective(scan_key).get_mtime() else {
+        self.found_files.keys().all(|scan_key| {
+            let Ok(live) = scan_key.get_mtime() else {
                 return true;
             };
             let live = chrono::DateTime::<chrono::Utc>::from(live);
@@ -1001,26 +1001,26 @@ mod tests {
         let scan_missing = ScanInfo {
             found_files: hash_map! {
                 older.clone(): ScannedFile::with_change(3, "h1", ScanChange::Different),
-                missing: ScannedFile::with_change(0, "", ScanChange::Different),
+                missing.clone(): ScannedFile::with_change(0, "", ScanChange::Different),
             },
             ..Default::default()
         };
         assert!(scan_missing.is_downgraded_backup(t_mid));
 
-        // Uses effective (redirected) path for mtime lookup.
-        let scan_redirected_older = ScanInfo {
+        // Backup redirects point to virtual backup target paths, so mtime must come from the live `scan_key`.
+        let scan_redirected_newer_live = ScanInfo {
             found_files: hash_map! {
                 newer.clone(): ScannedFile {
                     change: ScanChange::Different,
-                    redirected: Some(older.clone()),
+                    redirected: Some(missing),
                     ..Default::default()
                 },
             },
             ..Default::default()
         };
-        assert!(scan_redirected_older.is_downgraded_backup(t_mid));
+        assert!(!scan_redirected_newer_live.is_downgraded_backup(t_mid));
 
-        let scan_redirected_newer = ScanInfo {
+        let scan_redirected_older_live = ScanInfo {
             found_files: hash_map! {
                 older: ScannedFile {
                     change: ScanChange::Different,
@@ -1030,7 +1030,7 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(!scan_redirected_newer.is_downgraded_backup(t_mid));
+        assert!(scan_redirected_older_live.is_downgraded_backup(t_mid));
 
         // Registry-only backup (no files) is never treated as a downgraded file backup.
         let scan_registry_only = ScanInfo {
