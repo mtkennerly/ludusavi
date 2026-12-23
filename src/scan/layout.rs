@@ -392,7 +392,7 @@ impl DifferentialBackup {
     }
 
     pub fn only_inherits_and_overrides(&self) -> bool {
-        self.files.values().all(|x| x.is_none()) && self.registry.is_none()
+        self.files.values().all(|x| x.is_none()) && self.registry.as_ref().is_none_or(|x| x.hash.is_none())
     }
 
     pub fn label(&self) -> String {
@@ -3729,6 +3729,13 @@ mod tests {
                 },
                 ..Default::default()
             };
+            let planned = layout.plan_differential_backup(
+                &scan,
+                &now(),
+                &BackupFormats::default(),
+                Retention::default(),
+                &PlannedRegistry::read(&scan),
+            );
             assert_eq!(
                 DifferentialBackup {
                     name: format!("backup-{}-diff", now_str()),
@@ -3737,13 +3744,17 @@ mod tests {
                     registry: Some(IndividualMappingRegistry { hash: None }),
                     ..Default::default()
                 },
-                layout.plan_differential_backup(
-                    &scan,
-                    &now(),
-                    &BackupFormats::default(),
-                    Retention::default(),
-                    &PlannedRegistry::read(&scan),
-                ),
+                planned,
+            );
+            assert!(planned.only_inherits_and_overrides());
+            assert!(
+                !DifferentialBackup {
+                    registry: Some(IndividualMappingRegistry {
+                        hash: Some("bar".into()),
+                    }),
+                    ..planned
+                }
+                .only_inherits_and_overrides()
             );
         }
 

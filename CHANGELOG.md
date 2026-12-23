@@ -76,7 +76,7 @@
     Ludusavi now validates the backup before restoring and verifies the restored files afterward.
     Validating backups also now checks zip checksums.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/696))
-  * Validating a zip differential backup that only recorded file deletions would falsely report it as invalid.
+  * Validating a zip differential backup that only recorded file or registry deletions would falsely report it as invalid.
   * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
   * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) and games with backup redirects as downgraded.
   * Backups of games affected by a restore redirect could falsely report the redirected path as removed and create unnecessary differential backups.
