@@ -459,13 +459,17 @@ impl IndividualMapping {
             None => {
                 // The escaped folder name is not injective (e.g. distinct UNC
                 // shares like \\a_b\c and \\a\b_c both escape to the same
-                // string), so disambiguate on collision. Otherwise two drives
-                // share one backup folder and saves from one silently overwrite
-                // the other.
+                // string), and folder names differing only in case collide on
+                // case-insensitive filesystems (e.g. \\Server\Share vs
+                // \\server\share), so disambiguate case-insensitively on
+                // collision. Otherwise two drives share one backup folder and
+                // saves from one silently overwrite the other.
                 let base = Self::new_drive_folder_name(drive);
                 let mut key = base.clone();
                 let mut suffix = 2;
-                while self.drives.get(&key).is_some_and(|existing| existing != drive) {
+                while self.drives.iter().any(|(existing_key, existing_drive)| {
+                    existing_drive != drive && existing_key.to_lowercase() == key.to_lowercase()
+                }) {
                     key = format!("{base}-{suffix}");
                     suffix += 1;
                 }
@@ -641,19 +645,32 @@ pub struct GameLayout {
     mapping_state: MappingState,
 }
 
+fn restore_target_key(path: &StrictPath, case_sensitive: bool) -> String {
+    let rendered = path.render();
+    if case_sensitive {
+        rendered
+    } else {
+        rendered.to_lowercase()
+    }
+}
+
 /// When several backed up files would be restored to the same place,
 /// keep only one of them, preferring files that were not redirected
 /// and then files from a Proton prefix (`pfx`).
-fn drop_restore_collisions(files: &mut HashMap<StrictPath, ScannedFile>, semantics: &[&BackupSemantics]) {
+fn drop_restore_collisions(
+    files: &mut HashMap<StrictPath, ScannedFile>,
+    semantics: &[&BackupSemantics],
+    case_sensitive: bool,
+) {
     let mut by_target = HashMap::<String, Vec<StrictPath>>::new();
     for (scan_key, file) in files.iter() {
         by_target
-            .entry(file.effective(scan_key).render())
+            .entry(restore_target_key(file.effective(scan_key), case_sensitive))
             .or_default()
             .push(scan_key.clone());
     }
 
-    for (target, mut scan_keys) in by_target {
+    for mut scan_keys in by_target.into_values() {
         if scan_keys.len() < 2 {
             continue;
         }
@@ -667,13 +684,14 @@ fn drop_restore_collisions(files: &mut HashMap<StrictPath, ScannedFile>, semanti
             )
         });
         let winner = files[&scan_keys[0]].original_path(&scan_keys[0]).clone();
+        let winner_target = files[&scan_keys[0]].effective(&scan_keys[0]).render();
         for scan_key in &scan_keys[1..] {
             if let Some(removed) = files.remove(scan_key) {
                 log::warn!(
                     "Skipping {:?} because {:?} will also be restored to {:?}",
                     removed.original_path(scan_key),
                     winner,
-                    target
+                    winner_target
                 );
             }
         }
@@ -918,7 +936,11 @@ impl GameLayout {
                     wine_redirect,
                 );
                 // If an inherited file would be restored to the same place as a newer one, skip it.
-                let diff_targets: HashSet<_> = diff_files.iter().map(|(k, v)| v.effective(k).render()).collect();
+                let case_sensitive = Os::HOST.is_case_sensitive();
+                let diff_targets: HashSet<_> = diff_files
+                    .iter()
+                    .map(|(k, v)| restore_target_key(v.effective(k), case_sensitive))
+                    .collect();
                 files.extend(diff_files);
 
                 for (scan_key, full_file) in self.restorable_files_from_full_backup(
@@ -931,7 +953,7 @@ impl GameLayout {
                 ) {
                     let original_path = full_file.original_path.as_ref().unwrap().render();
                     if diff.file(original_path) == BackupInclusion::Inherited
-                        && !diff_targets.contains(&full_file.effective(&scan_key).render())
+                        && !diff_targets.contains(&restore_target_key(full_file.effective(&scan_key), case_sensitive))
                     {
                         files.insert(scan_key, full_file);
                     }
@@ -940,7 +962,7 @@ impl GameLayout {
         }
 
         if scan_kind.is_restore() {
-            drop_restore_collisions(&mut files, &semantics);
+            drop_restore_collisions(&mut files, &semantics, Os::HOST.is_case_sensitive());
         }
 
         files
@@ -2993,6 +3015,18 @@ mod tests {
                 mapping.drives
             );
         }
+
+        #[test]
+        fn drives_differing_only_in_case_do_not_collide_to_same_folder() {
+            let mut mapping = IndividualMapping::new("foo".to_owned());
+            let folder1 = mapping.drive_folder_name(r#"\\Server\Share"#);
+            let folder2 = mapping.drive_folder_name(r#"\\server\share"#);
+
+            assert_ne!(folder1.to_lowercase(), folder2.to_lowercase());
+            assert_eq!(folder1, mapping.drive_folder_name(r#"\\Server\Share"#));
+            assert_eq!(folder2, mapping.drive_folder_name(r#"\\server\share"#));
+            assert_eq!(2, mapping.drives.len());
+        }
     }
 
     mod backup_layout {
@@ -4302,6 +4336,97 @@ mod tests {
             let file = files.values().next().unwrap();
             assert_eq!(Some(StrictPath::new(wine)), file.original_path);
             assert!(!file.ignored);
+        }
+
+        #[test]
+        fn drop_restore_collisions_respects_case_sensitivity() {
+            let direct = StrictPath::new("C:/Users/Alice/AppData/Roaming/TestGame/Save.dat");
+            let redirected_src = StrictPath::new("C:/Users/Alice/AppData/Roaming/Other/save.dat");
+            let redirected_dst = StrictPath::new("C:/Users/Alice/AppData/Roaming/testgame/save.dat");
+
+            let make_files = || {
+                hash_map! {
+                    StrictPath::new("/backup/direct"): ScannedFile {
+                        size: 1,
+                        hash: "direct".into(),
+                        original_path: Some(direct.clone()),
+                        ..Default::default()
+                    },
+                    StrictPath::new("/backup/redirected"): ScannedFile {
+                        size: 1,
+                        hash: "redirected".into(),
+                        original_path: Some(redirected_src.clone()),
+                        redirected: Some(redirected_dst.clone()),
+                        ..Default::default()
+                    },
+                }
+            };
+
+            let mut ci_files = make_files();
+            drop_restore_collisions(&mut ci_files, &[], false);
+            assert_eq!(1, ci_files.len());
+            assert_eq!(Some(direct.clone()), ci_files.values().next().unwrap().original_path);
+
+            let mut cs_files = make_files();
+            drop_restore_collisions(&mut cs_files, &[], true);
+            assert_eq!(2, cs_files.len());
+        }
+
+        #[test]
+        fn prefers_newer_backup_when_inherited_file_differs_only_in_case_on_case_insensitive_os() {
+            let windows = "C:/Users/Alice/AppData/Roaming/Game/Save.dat";
+            let wine = "/home/deck/prefix/pfx/drive_c/users/steamuser/AppData/Roaming/game/save.dat";
+            let layout = GameLayout {
+                path: StrictPath::new(format!("{}/tests/backup/game1", repo_raw())),
+                mapping: IndividualMapping {
+                    name: "game1".to_string(),
+                    drives: drives_x(),
+                    backups: VecDeque::from(vec![FullBackup {
+                        name: "backup-1".into(),
+                        when: past(),
+                        files: btree_map! {
+                            windows.to_string(): IndividualMappingFile { hash: "old".into(), size: 1 },
+                        },
+                        children: VecDeque::from([DifferentialBackup {
+                            name: "backup-2".into(),
+                            when: past2(),
+                            semantics: wine_semantics("/home/deck/prefix/pfx"),
+                            files: btree_map! {
+                                wine.to_string(): Some(IndividualMappingFile { hash: "new".into(), size: 1 }),
+                            },
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }]),
+                },
+                ..Default::default()
+            };
+            let wine_ctx = semantic::Wine {
+                detected: true,
+                preferred_prefix: None,
+                known_folders: Some(semantic::KnownFolders {
+                    app_data: Some("C:/Users/Alice/AppData/Roaming".to_string()),
+                    ..Default::default()
+                }),
+            };
+            let files = layout.restorable_files(
+                &BackupId::Latest,
+                ScanKind::Restore,
+                &[],
+                false,
+                &Default::default(),
+                Some(&wine_ctx),
+            );
+
+            if Os::HOST.is_case_sensitive() {
+                assert_eq!(2, files.len());
+            } else {
+                assert_eq!(1, files.len());
+                assert_eq!(
+                    Some(StrictPath::new(wine)),
+                    files.values().next().unwrap().original_path
+                );
+            }
         }
 
         #[test]
