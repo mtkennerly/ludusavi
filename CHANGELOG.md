@@ -79,6 +79,7 @@
   * Validating a zip differential backup that only recorded file deletions would falsely report it as invalid.
   * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
   * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) and games with backup redirects as downgraded.
+  * Backups of games affected by a restore redirect could falsely report the redirected path as removed and create unnecessary differential backups.
   * Rclone sync did not work when the `RCLONE_PROGRESS` environment variable was set.
     ([Contributed by bm1016bm-svg](https://github.com/mtkennerly/ludusavi/pull/635))
   * Choosing to upload during a cloud conflict when backing up specific games
