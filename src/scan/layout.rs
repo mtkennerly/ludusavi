@@ -2191,7 +2191,7 @@ impl GameLayout {
 
         // Only Windows restores the registry.
         let hives = if cfg!(target_os = "windows") {
-            self.check_restore_registry(scan)
+            self.check_restore_registry(scan, toggled)
         } else {
             Ok(None)
         };
@@ -2647,7 +2647,26 @@ impl GameLayout {
 
     /// Load the registry data that a restore would apply.
     /// Fails if the mapping says that there should be some, but none can be read.
-    fn check_restore_registry(&self, scan: &ScanInfo) -> Result<Option<registry::Hives>, AnyError> {
+    fn check_restore_registry(
+        &self,
+        scan: &ScanInfo,
+        toggled: &ToggledRegistry,
+    ) -> Result<Option<registry::Hives>, AnyError> {
+        if !scan.found_registry_keys.is_empty() {
+            let needs_restore = scan.found_registry_keys.iter().any(|(path, entry)| {
+                let key_enabled = !entry.ignored && !toggled.is_ignored(&scan.game_name, path, None);
+                (key_enabled && entry.change.is_changed())
+                    || entry.values.iter().any(|(value_name, value)| {
+                        !value.ignored
+                            && !toggled.is_ignored(&scan.game_name, path, Some(value_name))
+                            && value.change.is_changed()
+                    })
+            });
+            if !needs_restore {
+                return Ok(None);
+            }
+        }
+
         let (hives, hash) = match &scan.backup {
             None => return Ok(None),
             Some(Backup::Full(full)) => (
@@ -6390,7 +6409,9 @@ children: []
                     backup: layout.find_by_id_flattened(&BackupId::Latest),
                     ..Default::default()
                 };
-                let actual = layout.check_restore_registry(&scan).map_err(|_| ());
+                let actual = layout
+                    .check_restore_registry(&scan, &Default::default())
+                    .map_err(|_| ());
                 assert_eq!(expected.map(|x| x.cloned()), actual, "{context}");
             }
 
@@ -6426,7 +6447,13 @@ children: []
                     backup: layout.find_by_id_flattened(&BackupId::Latest),
                     ..Default::default()
                 };
-                assert_eq!(expected, layout.check_restore_registry(&scan).unwrap().as_ref());
+                assert_eq!(
+                    expected,
+                    layout
+                        .check_restore_registry(&scan, &Default::default())
+                        .unwrap()
+                        .as_ref()
+                );
             }
 
             // If there are identical differentials under different full backups,
@@ -6460,7 +6487,11 @@ children: []
                     backup: layout.find_by_id_flattened(&BackupId::Latest),
                     ..Default::default()
                 };
-                assert_eq!(None, layout.check_restore_registry(&scan).unwrap(), "{stored_in}");
+                assert_eq!(
+                    None,
+                    layout.check_restore_registry(&scan, &Default::default()).unwrap(),
+                    "{stored_in}"
+                );
             }
         }
 
@@ -6494,7 +6525,10 @@ children: []
                 };
                 let loaded = layout.registry_content(&id);
                 assert_eq!(Some(&empty), loaded.as_ref());
-                assert_eq!(loaded, layout.check_restore_registry(&scan).unwrap());
+                assert_eq!(
+                    loaded,
+                    layout.check_restore_registry(&scan, &Default::default()).unwrap()
+                );
             }
         }
 
@@ -6528,7 +6562,7 @@ children: []
                 backup: layout.find_by_id_flattened(&BackupId::Latest),
                 ..Default::default()
             };
-            assert_eq!(None, layout.check_restore_registry(&scan).unwrap());
+            assert_eq!(None, layout.check_restore_registry(&scan, &Default::default()).unwrap());
         }
 
         /// Version 0.31.0 and earlier could reuse a name for backups made in the same second.
@@ -6604,7 +6638,117 @@ backups:
                 backup,
                 ..Default::default()
             };
-            assert_eq!(None, layout.check_restore_registry(&scan).unwrap());
+            assert_eq!(None, layout.check_restore_registry(&scan, &Default::default()).unwrap());
+        }
+
+        #[test]
+        fn check_restore_registry_skips_when_all_discovered_registry_items_are_ignored_or_unchanged() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = StrictPath::from(tmp.path());
+            // Mapping declares registry data, but the registry file is intentionally missing on disk.
+            let mut mapping = IndividualMapping::new(s("game"));
+            mapping.backups.push_back(FullBackup {
+                name: s("full"),
+                registry: IndividualMappingRegistry { hash: Some(s("hash")) },
+                ..Default::default()
+            });
+            let layout = GameLayout::new(path, mapping);
+            let backup = layout.find_by_id_flattened(&BackupId::Latest);
+            let key: registry::RegistryItem = "HKEY_CURRENT_USER/Software/Ludusavi".into();
+
+            // Empty found_registry_keys still validates and fails when the registry file is missing.
+            let empty_scan = ScanInfo {
+                game_name: s("game"),
+                backup: backup.clone(),
+                ..Default::default()
+            };
+            assert!(layout.check_restore_registry(&empty_scan, &Default::default()).is_err());
+
+            // All discovered keys and values ignored via ScanInfo flags -> skipped.
+            let ignored_scan = ScanInfo {
+                game_name: s("game"),
+                backup: backup.clone(),
+                found_registry_keys: hash_map! {
+                    key.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .ignored()
+                        .with_value("sz", ScanChange::Different, true),
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                None,
+                layout
+                    .check_restore_registry(&ignored_scan, &Default::default())
+                    .unwrap()
+            );
+
+            // All discovered keys and values ignored via ToggledRegistry -> skipped.
+            let unflagged_scan = ScanInfo {
+                game_name: s("game"),
+                backup: backup.clone(),
+                found_registry_keys: hash_map! {
+                    key.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value("sz", ScanChange::Different, false),
+                },
+                ..Default::default()
+            };
+            let mut toggled = ToggledRegistry::default();
+            toggled.toggle("game", &key, None);
+            assert_eq!(None, layout.check_restore_registry(&unflagged_scan, &toggled).unwrap());
+
+            // Key unchanged and all non-ignored values unchanged -> skipped.
+            let unchanged_scan = ScanInfo {
+                game_name: s("game"),
+                backup: backup.clone(),
+                found_registry_keys: hash_map! {
+                    key.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::Same)
+                        .with_value("same", ScanChange::Same, false)
+                        .with_value("ignored_diff", ScanChange::Different, true),
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                None,
+                layout
+                    .check_restore_registry(&unchanged_scan, &Default::default())
+                    .unwrap()
+            );
+
+            // An enabled changed value under an ignored parent key still requires the registry backup.
+            let enabled_value_scan = ScanInfo {
+                game_name: s("game"),
+                backup: backup.clone(),
+                found_registry_keys: hash_map! {
+                    key.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::Same)
+                        .ignored()
+                        .with_value("sz", ScanChange::Different, false),
+                },
+                ..Default::default()
+            };
+            assert!(
+                layout
+                    .check_restore_registry(&enabled_value_scan, &Default::default())
+                    .is_err()
+            );
+
+            // An enabled changed empty key still requires the registry backup.
+            let enabled_key_scan = ScanInfo {
+                game_name: s("game"),
+                backup,
+                found_registry_keys: hash_map! {
+                    key: ScannedRegistry::new().change_as(ScanChange::New),
+                },
+                ..Default::default()
+            };
+            assert!(
+                layout
+                    .check_restore_registry(&enabled_key_scan, &Default::default())
+                    .is_err()
+            );
         }
 
         #[test]
