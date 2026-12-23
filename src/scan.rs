@@ -227,6 +227,23 @@ pub fn parse_paths(
     );
 
     match root.store() {
+        Store::Epic => {
+            if Os::HOST == Os::Linux && root_globbable.ends_with(root::Epic::FLATPAK_SUFFIX) {
+                // Epic is installed via Flatpak.
+                add_path!(
+                    path.replace(
+                        p::XDG_DATA,
+                        check_nonwindows_path(&format!("{}/../../data", root_globbable)),
+                    )
+                    .replace(
+                        p::XDG_CONFIG,
+                        check_nonwindows_path(&format!("{}/../../config", root_globbable)),
+                    )
+                    .replace(p::STORE_USER_ID, "*")
+                    .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
+                );
+            }
+        }
         Store::Faugus => {
             if Os::HOST == Os::Linux && root_globbable.ends_with(root::Faugus::FLATPAK_SUFFIX) {
                 // Faugus is installed via Flatpak.
@@ -453,7 +470,6 @@ pub fn parse_paths(
             );
         }
         Store::Ea
-        | Store::Epic
         | Store::GogGalaxy
         | Store::Legendary
         | Store::Microsoft

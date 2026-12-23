@@ -52,6 +52,7 @@ mod library {
             if game.complete.unwrap_or(true)
                 && !game.deleted.unwrap_or(false)
                 && let Some(id) = &game.item_id
+                && !id.trim().is_empty()
             {
                 games.insert(id.clone(), game);
             }
@@ -70,20 +71,21 @@ mod catalog {
 
     #[derive(Debug, serde::Deserialize)]
     pub struct Data {
-        pub items: HashMap<ItemId, ItemWrapper>,
+        #[serde(default)]
+        pub items: HashMap<ItemId, Option<ItemWrapper>>,
     }
 
     #[derive(Debug, serde::Deserialize)]
     pub struct ItemWrapper {
-        pub item: Item,
+        pub item: Option<Item>,
     }
 
     #[derive(Debug, serde::Deserialize)]
     pub struct Item {
         /// Item ID.
-        pub id: ItemId,
+        pub id: Option<ItemId>,
         /// Human-readable title.
-        pub title: Title,
+        pub title: Option<Title>,
     }
 
     pub fn load(root: &StrictPath) -> Result<HashMap<ItemId, Title>, AnyError> {
@@ -92,8 +94,13 @@ mod catalog {
 
         Ok(parsed
             .items
-            .into_values()
-            .map(|wrapper| (wrapper.item.id, wrapper.item.title))
+            .into_iter()
+            .filter_map(|(key, wrapper)| {
+                let item = wrapper?.item?;
+                let id = item.id.filter(|x| !x.trim().is_empty()).unwrap_or(key);
+                let title = item.title.filter(|x| !x.trim().is_empty())?;
+                Some((id, title))
+            })
             .collect())
     }
 }
@@ -168,10 +175,11 @@ fn scan_spec(
             }
         };
 
-        let install_dir = info.dir;
+        let install_dir = info.dir.filter(|x| !x.raw().trim().is_empty());
 
         let prefix = info
             .artifact_id
+            .filter(|id| !id.trim().is_empty())
             .map(|id| root.joined(format!("compat/compatdata/{id}/pfx")))
             .filter(|path| path.exists());
 
@@ -378,5 +386,67 @@ mod tests {
         .unwrap();
         let root = root::Epic { path: root_path };
         assert_eq!(HashMap::new(), scan(&root, &title_finder()));
+    }
+
+    #[test]
+    fn catalog_load_skips_incomplete_entries_and_scan_ignores_empty_dir_and_artifact_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_path = StrictPath::from(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("cache/prod")).unwrap();
+        // Create `compat/compatdata/pfx` to ensure an empty `artifactId` does not resolve to it.
+        std::fs::create_dir_all(tmp.path().join("compat/compatdata/pfx")).unwrap();
+
+        std::fs::write(
+            tmp.path().join(catalog::PATH),
+            serde_json::json!({
+                "items": {
+                    "null-wrapper": null,
+                    "missing-item": {},
+                    "missing-title": { "item": { "id": "missing-title" } },
+                    "empty-title": { "item": { "id": "empty-title", "title": "   " } },
+                    "fallback-id": { "item": { "title": "Fuzzy Match" } },
+                    "valid": { "item": { "id": "valid", "title": "Exact Match" } }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let loaded_catalog = catalog::load(&root_path).unwrap();
+        assert_eq!(
+            hash_map! {
+                "valid".to_string(): "Exact Match".to_string(),
+                "fallback-id".to_string(): "Fuzzy Match".to_string(),
+            },
+            loaded_catalog,
+        );
+
+        std::fs::write(
+            tmp.path().join(library::PATH),
+            concat!(
+                "{\"version\":1}\n",
+                "{\"itemId\":\"\",\"complete\":true,\"dir\":\"/ignored\"}\n",
+                "{\"itemId\":\"valid\",\"complete\":true,\"dir\":\"\",\"artifactId\":\"\",\"platform\":\"Windows\"}\n",
+                "{\"itemId\":\"fallback-id\",\"complete\":true,\"dir\":\"/fuzzy\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let root = root::Epic { path: root_path };
+        assert_eq!(
+            hash_map! {
+                "Exact Match".to_string(): hash_set![LauncherGame {
+                    install_dir: None,
+                    prefix: None,
+                    platform: Some(Os::Windows),
+                }],
+                "Fuzzy Match".to_string(): hash_set![LauncherGame {
+                    install_dir: Some(StrictPath::new("/fuzzy")),
+                    prefix: None,
+                    platform: None,
+                }],
+            },
+            scan(&root, &title_finder()),
+        );
     }
 }
