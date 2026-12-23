@@ -38,9 +38,14 @@ pub const INVALID_FILE_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>
 
 pub static STEAM_DECK: LazyLock<bool> =
     LazyLock::new(|| Os::HOST == Os::Linux && StrictPath::new("/home/deck".to_string()).exists());
+pub static FLATPAK_ID: LazyLock<Option<String>> = LazyLock::new(|| {
+    (Os::HOST == Os::Linux)
+        .then(|| std::env::var("FLATPAK_ID").ok())
+        .flatten()
+        .filter(|id| !id.trim().is_empty())
+});
 pub static FLATPAK: LazyLock<bool> = LazyLock::new(|| {
-    Os::HOST == Os::Linux
-        && (std::env::var_os("FLATPAK_ID").is_some() || StrictPath::new("/.flatpak-info".to_string()).exists())
+    Os::HOST == Os::Linux && (FLATPAK_ID.is_some() || StrictPath::new("/.flatpak-info".to_string()).exists())
 });
 pub static OS_USERNAME: LazyLock<String> = LazyLock::new(whoami::username);
 
@@ -57,7 +62,11 @@ const ENV_THREADS: &str = "LUDUSAVI_THREADS";
 pub const ENV_LINUX_APP_ID: &str = "LUDUSAVI_LINUX_APP_ID";
 
 pub fn linux_app_id() -> String {
-    std::env::var(ENV_LINUX_APP_ID).unwrap_or_else(|_| LINUX_APP_ID.to_string())
+    std::env::var(ENV_LINUX_APP_ID)
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| FLATPAK_ID.clone())
+        .unwrap_or_else(|| LINUX_APP_ID.to_string())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
