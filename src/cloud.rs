@@ -223,14 +223,16 @@ impl RcloneProcess {
                 }
             },
             Ok(Log::Change { msg, object }) => match msg.as_str() {
-                "Copied (new)" => events.push(RcloneProcessEvent::Change(CloudChange {
+                "Copied (new)" | "Multi-thread Copied (new)" => events.push(RcloneProcessEvent::Change(CloudChange {
                     path: object,
                     change: ScanChange::New,
                 })),
-                "Copied (replaced existing)" => events.push(RcloneProcessEvent::Change(CloudChange {
-                    path: object,
-                    change: ScanChange::Different,
-                })),
+                "Copied (replaced existing)" | "Multi-thread Copied (replaced existing)" => {
+                    events.push(RcloneProcessEvent::Change(CloudChange {
+                        path: object,
+                        change: ScanChange::Different,
+                    }))
+                }
                 "Deleted" => events.push(RcloneProcessEvent::Change(CloudChange {
                     path: object,
                     change: ScanChange::Removed,
@@ -1292,6 +1294,8 @@ backups:
             r#"{"skipped":"update","object":"game1/ignored.txt"}"#,
             r#"{"msg":"Copied (new)","object":"game2/new.txt"}"#,
             r#"{"msg":"Copied (replaced existing)","object":"game2/mod.txt"}"#,
+            r#"{"msg":"Multi-thread Copied (new)","object":"game2/big-new.zip"}"#,
+            r#"{"msg":"Multi-thread Copied (replaced existing)","object":"game2/big-mod.zip"}"#,
             r#"{"msg":"Deleted","object":"game2/del.txt"}"#,
             r#"{"msg":"Unchanged skipping","object":"game2/same.txt"}"#,
             r#"{"stats":{"bytes":50.0,"totalBytes":200.0}}"#,
@@ -1319,6 +1323,14 @@ backups:
                 }),
                 RcloneProcessEvent::Change(CloudChange {
                     path: "game2/mod.txt".to_string(),
+                    change: ScanChange::Different,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game2/big-new.zip".to_string(),
+                    change: ScanChange::New,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game2/big-mod.zip".to_string(),
                     change: ScanChange::Different,
                 }),
                 RcloneProcessEvent::Change(CloudChange {

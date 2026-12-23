@@ -98,6 +98,8 @@
     Ludusavi could miss some of them.
     This could hide a cloud conflict before a backup, which would then upload anyway.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/695))
+  * Large files that Rclone transferred in several parts (256 MiB and up by default)
+    were missing from the list of changes after a cloud sync.
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
