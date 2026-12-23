@@ -83,6 +83,18 @@ pub fn alert_with_error(games: &[String], gui: bool, force: bool, msg: &str, err
     )
 }
 
+fn confirm_reset_config_buttons(exit: String, defaults: String) -> rfd::MessageButtons {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        // Windows TaskDialog and macOS NSAlert treat the first button as the default (Enter),
+        // while Escape/close maps to Cancel rather than the second custom button.
+        rfd::MessageButtons::OkCancelCustom(exit, defaults)
+    } else {
+        // rfd's GTK3 backend assigns GTK_RESPONSE_CANCEL to the second button,
+        // which GTK triggers on Escape; keep the safe Exit action on Cancel.
+        rfd::MessageButtons::OkCancelCustom(defaults, exit)
+    }
+}
+
 pub fn confirm_reset_config(gui: bool, msg: &str) -> Result<bool, Error> {
     ensure_interactive(gui)?;
 
@@ -95,7 +107,7 @@ pub fn confirm_reset_config(gui: bool, msg: &str) -> Result<bool, Error> {
                 .set_title(TRANSLATOR.app_name())
                 .set_description(msg)
                 .set_level(rfd::MessageLevel::Warning)
-                .set_buttons(rfd::MessageButtons::OkCancelCustom(exit, defaults.clone()))
+                .set_buttons(confirm_reset_config_buttons(exit, defaults.clone()))
                 .show(),
             rfd::MessageDialogResult::Custom(raw) if raw == defaults
         );
@@ -409,5 +421,21 @@ mod tests {
         assert_eq!(Ok(()), alert(&[], true, false, "Fallback to stderr"));
         assert_eq!(Ok(true), confirm(&[], true, true, false, "Forced"));
         assert_eq!(Ok(None), ask_cloud_conflict(&[], true, false, true));
+    }
+
+    #[test]
+    fn confirm_reset_config_buttons_keep_safe_exit_on_platform_default_or_cancel() {
+        let buttons = confirm_reset_config_buttons("Exit".to_string(), "Reset".to_string());
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            assert!(matches!(
+                buttons,
+                rfd::MessageButtons::OkCancelCustom(ok, cancel) if ok == "Exit" && cancel == "Reset"
+            ));
+        } else {
+            assert!(matches!(
+                buttons,
+                rfd::MessageButtons::OkCancelCustom(ok, cancel) if ok == "Reset" && cancel == "Exit"
+            ));
+        }
     }
 }
