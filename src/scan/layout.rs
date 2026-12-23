@@ -1940,6 +1940,13 @@ impl GameLayout {
             return None;
         }
 
+        let discarded_failure = |error| {
+            Some(BackupInfo {
+                discarded: true,
+                ..BackupInfo::total_failure(scan, BackupError::App(error))
+            })
+        };
+
         log::trace!("[{}] preparing for backup", scan.game_name);
         if let Some(error) = self.mapping_error_before_backup() {
             log::error!(
@@ -1947,7 +1954,7 @@ impl GameLayout {
                 scan.game_name,
                 error
             );
-            return Some(BackupInfo::total_failure(scan, BackupError::App(error)));
+            return discarded_failure(error);
         }
 
         if let Err(e) = prepare_backup_target(&self.path) {
@@ -1956,15 +1963,12 @@ impl GameLayout {
                 scan.game_name,
                 self.path
             );
-            return Some(BackupInfo::total_failure(scan, BackupError::App(e)));
+            return discarded_failure(e);
         }
 
         let publication_failed = |error| {
             log::error!("[{}] Failed to save backup history: {error:?}", scan.game_name);
-            Some(BackupInfo {
-                discarded: true,
-                ..BackupInfo::total_failure(scan, BackupError::App(error))
-            })
+            discarded_failure(error)
         };
         if let Err(error) = self.migrate_backups(true) {
             return publication_failed(error);
@@ -1982,10 +1986,7 @@ impl GameLayout {
                     let path = self.path.joined(backup.name());
                     if !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
                         log::error!("[{}] cannot confirm backup path is unused: {:?}", scan.game_name, path);
-                        return Some(BackupInfo::total_failure(
-                            scan,
-                            BackupError::App(Error::CannotPrepareBackupTarget { path }),
-                        ));
+                        return discarded_failure(Error::CannotPrepareBackupTarget { path });
                     }
                 }
 
@@ -6019,6 +6020,7 @@ children: []
                 )
                 .unwrap();
 
+            assert!(backup_info.discarded);
             assert!(!backup_info.successful());
             assert!(!scan_info.needs_cloud_sync(&backup_info));
             let message = backup_info.failed_files.values().next().unwrap().message();
@@ -6055,6 +6057,7 @@ children: []
                 )
                 .unwrap();
 
+            assert!(backup_info.discarded);
             assert!(!backup_info.successful());
             assert_eq!(
                 Some(corrupt_mapping().to_string()),
@@ -6077,6 +6080,7 @@ children: []
                 )
                 .unwrap();
 
+            assert!(backup_info.discarded);
             assert!(!backup_info.successful());
             assert!(path.joined("backup-20260101T000000Z").is_dir());
             assert!(path.joined("mapping.yaml").is_dir());
@@ -6097,6 +6101,7 @@ children: []
                 )
                 .unwrap();
 
+            assert!(backup_info.discarded);
             assert!(!backup_info.successful());
             assert!(path.joined("drive-X").is_dir());
         }
@@ -6122,6 +6127,7 @@ children: []
                     )
                     .unwrap();
 
+                assert!(backup_info.discarded);
                 assert!(!backup_info.successful());
                 let message = backup_info.failed_files.values().next().unwrap().message();
                 assert!(
@@ -7389,12 +7395,9 @@ backups:
                     BackupFormat::Zip => layout.path.joined("backup-20240615T120000Z-2.zip"),
                 };
                 write_file(&occupied, b"unmapped");
-                assert!(
-                    !layout
-                        .back_up(&scan, &now, &formats, retention, false)
-                        .unwrap()
-                        .successful()
-                );
+                let refused = layout.back_up(&scan, &now, &formats, retention, false).unwrap();
+                assert!(refused.discarded);
+                assert!(!refused.successful());
                 assert_eq!(b"unmapped", read_bytes(&occupied).as_slice());
                 assert_eq!(before, read_bytes(&mapping));
             }
@@ -8386,6 +8389,7 @@ backups:
                     false,
                 )
                 .unwrap();
+            assert!(failed.discarded);
             assert!(!failed.successful());
             assert!(matches!(
                 failed.failed_files.get(&keep_file),
