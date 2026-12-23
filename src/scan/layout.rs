@@ -41,6 +41,45 @@ fn fail_active_registry(scan: &ScanInfo, backup_info: &mut BackupInfo, error: &s
     }
 }
 
+#[derive(Default)]
+struct PlannedRegistry {
+    serialized: Option<String>,
+    failed: HashMap<registry::RegistryItem, BackupError>,
+}
+
+impl PlannedRegistry {
+    fn read(#[cfg_attr(not(target_os = "windows"), allow(unused))] scan: &ScanInfo) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let mut hives = registry::Hives::default();
+            let failed = hives
+                .back_up(&scan.game_name, &scan.found_registry_keys)
+                .err()
+                .unwrap_or_default();
+            let serialized = (failed.is_empty() && !hives.is_empty()).then(|| hives.serialize(registry::Format::Reg));
+            Self { serialized, failed }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self::default()
+        }
+    }
+
+    fn sha1(&self) -> Option<String> {
+        self.serialized.clone().map(crate::prelude::sha1)
+    }
+
+    fn is_failed(&self) -> bool {
+        !self.failed.is_empty()
+    }
+}
+
+enum BackupPlan {
+    None,
+    Ready { backup: Backup, registry: PlannedRegistry },
+    Failed(BackupInfo),
+}
+
 macro_rules! some_or_continue {
     ($maybe:expr) => {
         match $maybe {
@@ -179,7 +218,6 @@ impl Backup {
         }
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(unused))]
     pub fn includes_registry(&self) -> bool {
         match self {
             Self::Full(backup) => backup.registry.hash.is_some(),
@@ -1214,21 +1252,32 @@ impl GameLayout {
         now: &chrono::DateTime<chrono::Utc>,
         format: &BackupFormats,
         retention: Retention,
-    ) -> Option<Backup> {
+    ) -> BackupPlan {
         if !scan.found_anything_processable() && !retention.force_new_full {
-            return None;
+            return BackupPlan::None;
         }
 
         let kind = self.plan_backup_kind(retention);
+        let registry = PlannedRegistry::read(scan);
 
         let backup = match kind {
-            BackupKind::Full => Backup::Full(self.plan_full_backup(scan, now, format, retention)),
+            BackupKind::Full => Backup::Full(self.plan_full_backup(scan, now, format, retention, &registry)),
             BackupKind::Differential => {
-                Backup::Differential(self.plan_differential_backup(scan, now, format, retention))
+                Backup::Differential(self.plan_differential_backup(scan, now, format, retention, &registry))
             }
         };
 
-        backup.needed().then_some(backup)
+        if backup.needed() {
+            BackupPlan::Ready { backup, registry }
+        } else if registry.is_failed() {
+            BackupPlan::Failed(BackupInfo {
+                discarded: true,
+                failed_registry: registry.failed,
+                ..Default::default()
+            })
+        } else {
+            BackupPlan::None
+        }
     }
 
     fn plan_backup_kind(&self, retention: Retention) -> BackupKind {
@@ -1257,10 +1306,9 @@ impl GameLayout {
         now: &chrono::DateTime<chrono::Utc>,
         format: &BackupFormats,
         retention: Retention,
+        planned_registry: &PlannedRegistry,
     ) -> FullBackup {
         let mut files = BTreeMap::new();
-        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-        let mut registry = IndividualMappingRegistry::default();
 
         for (scan_key, file) in scan.found_files.iter().filter(|(_, x)| !x.ignored) {
             match file.change() {
@@ -1277,14 +1325,6 @@ impl GameLayout {
             }
         }
 
-        #[cfg(target_os = "windows")]
-        {
-            use crate::scan::registry::Hives;
-            let mut hives = Hives::default();
-            let _ = hives.back_up(&scan.game_name, &scan.found_registry_keys);
-            registry.hash = hives.sha1(registry::Format::Reg);
-        }
-
         FullBackup {
             name: self.generate_backup_name(&BackupKind::Full, now, format, retention),
             when: *now,
@@ -1293,7 +1333,9 @@ impl GameLayout {
             locked: false,
             semantics: scan.semantics.clone(),
             files,
-            registry,
+            registry: IndividualMappingRegistry {
+                hash: planned_registry.sha1(),
+            },
             children: VecDeque::new(),
         }
     }
@@ -1304,10 +1346,12 @@ impl GameLayout {
         now: &chrono::DateTime<chrono::Utc>,
         format: &BackupFormats,
         retention: Retention,
+        planned_registry: &PlannedRegistry,
     ) -> DifferentialBackup {
         let mut files = BTreeMap::new();
-        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-        let mut registry = Some(IndividualMappingRegistry::default());
+        let mut registry = Some(IndividualMappingRegistry {
+            hash: planned_registry.sha1(),
+        });
 
         for (scan_key, file) in &scan.found_files {
             match file.change() {
@@ -1325,18 +1369,6 @@ impl GameLayout {
                 }
                 ScanChange::Unknown => (),
             };
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            use crate::scan::registry::Hives;
-            let mut hives = Hives::default();
-            let _ = hives.back_up(&scan.game_name, &scan.found_registry_keys);
-            if !hives.is_empty() {
-                registry = Some(IndividualMappingRegistry {
-                    hash: hives.sha1(registry::Format::Reg),
-                });
-            }
         }
 
         // Individual saves' ScanChange are relative to the latest full + differential composite.
@@ -1371,8 +1403,16 @@ impl GameLayout {
         }
     }
 
-    fn execute_backup_as_simple(&mut self, backup: &Backup, scan: &ScanInfo) -> (BackupInfo, Option<Vec<StrictPath>>) {
-        let mut backup_info = BackupInfo::default();
+    fn execute_backup_as_simple(
+        &mut self,
+        backup: &Backup,
+        scan: &ScanInfo,
+        planned_registry: &PlannedRegistry,
+    ) -> (BackupInfo, Option<Vec<StrictPath>>) {
+        let mut backup_info = BackupInfo {
+            failed_registry: planned_registry.failed.clone(),
+            ..Default::default()
+        };
 
         // Stage every copy beside its target and only move them into place once
         // all reads finished. If anything fails while a previous backup exists,
@@ -1415,34 +1455,23 @@ impl GameLayout {
             }
         }
 
-        #[cfg(target_os = "windows")]
         let mut staged_registry: Option<StagedFile> = None;
-        #[cfg(target_os = "windows")]
+        if backup.includes_registry()
+            && let Some(serialized) = &planned_registry.serialized
         {
-            if backup.includes_registry() {
-                let target_registry_file = self.path.joined(backup.name()).joined(registry::Format::Reg.filename());
-                let mut hives = registry::Hives::default();
-                if let Err(failed) = hives.back_up(&scan.game_name, &scan.found_registry_keys) {
-                    backup_info.failed_registry.extend(failed);
-                }
-                if backup_info.failed_registry.is_empty() {
-                    let result = target_registry_file.stage().and_then(|staged| {
-                        staged
-                            .path()
-                            .write_with_content(&hives.serialize(registry::Format::Reg))?;
-                        Ok(staged)
-                    });
-                    match result {
-                        Ok(staged) => staged_registry = Some(staged),
-                        Err(e) => fail_active_registry(scan, &mut backup_info, &e.to_string()),
-                    }
-                }
+            let target_registry_file = self.path.joined(backup.name()).joined(registry::Format::Reg.filename());
+            let result = target_registry_file.stage().and_then(|staged| {
+                staged.path().write_with_content(serialized)?;
+                Ok(staged)
+            });
+            match result {
+                Ok(staged) => staged_registry = Some(staged),
+                Err(e) => fail_active_registry(scan, &mut backup_info, &e.to_string()),
             }
         }
 
         if !backup_info.successful() && !self.mapping.backups.is_empty() {
             drop(staged);
-            #[cfg(target_os = "windows")]
             drop(staged_registry);
             log::error!(
                 "[{}] backup failed; keeping the previous backup untouched",
@@ -1467,7 +1496,6 @@ impl GameLayout {
             }
         }
 
-        #[cfg(target_os = "windows")]
         if let Some(staged_registry_file) = staged_registry {
             let target_registry_file = staged_registry_file.target().clone();
             match staged_registry_file.commit() {
@@ -1488,8 +1516,17 @@ impl GameLayout {
         (backup_info, solo_files)
     }
 
-    fn execute_backup_as_zip(&mut self, backup: &Backup, scan: &ScanInfo, format: &BackupFormats) -> BackupInfo {
-        let mut backup_info = BackupInfo::default();
+    fn execute_backup_as_zip(
+        &mut self,
+        backup: &Backup,
+        scan: &ScanInfo,
+        format: &BackupFormats,
+        planned_registry: &PlannedRegistry,
+    ) -> BackupInfo {
+        let mut backup_info = BackupInfo {
+            failed_registry: planned_registry.failed.clone(),
+            ..Default::default()
+        };
 
         let fail_file = |file: &StrictPath, backup_info: &mut BackupInfo, error: String| {
             backup_info.failed_files.insert(file.clone(), BackupError::Raw(error))
@@ -1623,30 +1660,21 @@ impl GameLayout {
             }
         }
 
-        #[cfg(target_os = "windows")]
+        if backup.includes_registry()
+            && let Some(serialized) = &planned_registry.serialized
         {
-            use crate::scan::registry::Hives;
-
-            if backup.includes_registry() {
-                let mut hives = Hives::default();
-                if let Err(failed) = hives.back_up(&scan.game_name, &scan.found_registry_keys) {
-                    backup_info.failed_registry.extend(failed);
-                }
-                if backup_info.failed_registry.is_empty() {
-                    let format = registry::Format::Reg;
-                    let result = zip
-                        .start_file(format.filename(), options)
-                        .map_err(std::io::Error::from)
-                        .and_then(|()| zip.write_all(hives.serialize(format).as_bytes()));
-                    if let Err(e) = result {
-                        log::error!(
-                            "[{}] unable to write registry backup to zip: {:?} | {e}",
-                            self.mapping.name,
-                            archive_path
-                        );
-                        fail_active_registry(scan, &mut backup_info, &e.to_string());
-                    }
-                }
+            let format = registry::Format::Reg;
+            let result = zip
+                .start_file(format.filename(), options)
+                .map_err(std::io::Error::from)
+                .and_then(|()| zip.write_all(serialized.as_bytes()));
+            if let Err(e) = result {
+                log::error!(
+                    "[{}] unable to write registry backup to zip: {:?} | {e}",
+                    self.mapping.name,
+                    archive_path
+                );
+                fail_active_registry(scan, &mut backup_info, &e.to_string());
             }
         }
 
@@ -1732,13 +1760,20 @@ impl GameLayout {
         backup: &Backup,
         scan: &ScanInfo,
         format: &BackupFormats,
+        planned_registry: &PlannedRegistry,
     ) -> (BackupInfo, Option<Vec<StrictPath>>) {
         if backup.only_inherits_and_overrides() {
-            (BackupInfo::default(), None)
+            (
+                BackupInfo {
+                    failed_registry: planned_registry.failed.clone(),
+                    ..Default::default()
+                },
+                None,
+            )
         } else {
             match format.chosen {
-                BackupFormat::Simple => self.execute_backup_as_simple(backup, scan),
-                BackupFormat::Zip => (self.execute_backup_as_zip(backup, scan, format), None),
+                BackupFormat::Simple => self.execute_backup_as_simple(backup, scan, planned_registry),
+                BackupFormat::Zip => (self.execute_backup_as_zip(backup, scan, format, planned_registry), None),
             }
         }
     }
@@ -1913,11 +1948,12 @@ impl GameLayout {
             return publication_failed(error);
         }
         match self.plan_backup(scan, now, format, retention) {
-            None => {
+            BackupPlan::None => {
                 log::info!("[{}] no need for new backup", scan.game_name);
                 None
             }
-            Some(mut backup) => {
+            BackupPlan::Failed(backup_info) => Some(backup_info),
+            BackupPlan::Ready { mut backup, registry } => {
                 // An untracked container might belong to a backup whose mapping wasn't saved.
                 // Simply choosing another name would let cleanup delete it.
                 if backup.name() != SOLO {
@@ -1949,7 +1985,7 @@ impl GameLayout {
                     }
                 }
                 let original_drives = self.mapping.drives.clone();
-                let (mut backup_info, solo_files) = self.execute_backup(&backup, scan, format);
+                let (mut backup_info, solo_files) = self.execute_backup(&backup, scan, format, &registry);
                 backup.prune_failures(&backup_info, scan);
                 let failed = !backup_info.successful();
                 // A failed backup is missing the files it could not read, so it must
@@ -3106,10 +3142,10 @@ mod tests {
                 mapping: IndividualMapping::new("game1".to_string()),
                 ..Default::default()
             };
-            assert_eq!(
-                None,
-                layout.plan_backup(&scan, &now(), &BackupFormats::default(), Retention::default())
-            );
+            assert!(matches!(
+                layout.plan_backup(&scan, &now(), &BackupFormats::default(), Retention::default()),
+                BackupPlan::None
+            ));
         }
 
         #[test]
@@ -3307,7 +3343,13 @@ mod tests {
                     },
                     ..Default::default()
                 },
-                layout.plan_full_backup(&scan, &now(), &BackupFormats::default(), Retention::default()),
+                layout.plan_full_backup(
+                    &scan,
+                    &now(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    &PlannedRegistry::read(&scan),
+                ),
             );
         }
 
@@ -3355,7 +3397,13 @@ mod tests {
                     },
                     ..Default::default()
                 },
-                layout.plan_full_backup(&scan, &now(), &BackupFormats::default(), Retention::default()),
+                layout.plan_full_backup(
+                    &scan,
+                    &now(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    &PlannedRegistry::read(&scan),
+                ),
             );
         }
 
@@ -3401,7 +3449,13 @@ mod tests {
                     registry: None,
                     ..Default::default()
                 },
-                layout.plan_differential_backup(&scan, &now(), &BackupFormats::default(), Retention::default()),
+                layout.plan_differential_backup(
+                    &scan,
+                    &now(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    &PlannedRegistry::read(&scan),
+                ),
             );
         }
 
@@ -3459,7 +3513,13 @@ mod tests {
                     registry: None,
                     ..Default::default()
                 },
-                layout.plan_differential_backup(&scan, &now(), &BackupFormats::default(), Retention::default()),
+                layout.plan_differential_backup(
+                    &scan,
+                    &now(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    &PlannedRegistry::read(&scan),
+                ),
             );
         }
 
@@ -3501,7 +3561,13 @@ mod tests {
                     }),
                     ..Default::default()
                 },
-                layout.plan_differential_backup(&scan, &now(), &BackupFormats::default(), Retention::default()),
+                layout.plan_differential_backup(
+                    &scan,
+                    &now(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    &PlannedRegistry::read(&scan),
+                ),
             );
         }
 
@@ -3548,7 +3614,13 @@ mod tests {
                     }),
                     ..Default::default()
                 },
-                layout.plan_differential_backup(&scan, &now(), &BackupFormats::default(), Retention::default()),
+                layout.plan_differential_backup(
+                    &scan,
+                    &now(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    &PlannedRegistry::read(&scan),
+                ),
             );
         }
 
@@ -3590,7 +3662,13 @@ mod tests {
                     registry: None,
                     ..Default::default()
                 },
-                layout.plan_differential_backup(&scan, &now(), &BackupFormats::default(), Retention::default()),
+                layout.plan_differential_backup(
+                    &scan,
+                    &now(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    &PlannedRegistry::read(&scan),
+                ),
             );
         }
 
@@ -3625,7 +3703,13 @@ mod tests {
                     registry: Some(IndividualMappingRegistry { hash: None }),
                     ..Default::default()
                 },
-                layout.plan_differential_backup(&scan, &now(), &BackupFormats::default(), Retention::default()),
+                layout.plan_differential_backup(
+                    &scan,
+                    &now(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    &PlannedRegistry::read(&scan),
+                ),
             );
         }
 
@@ -5264,14 +5348,16 @@ children: []
             let (good, bad) = save_files(tmp.path());
             let mut layout = game_layout(tmp.path());
             let scan = scan(&good, &bad);
-            let backup = layout
-                .plan_backup(&scan, &when(0), &BackupFormats::default(), Retention::new(1, 0))
-                .unwrap();
+            let BackupPlan::Ready { backup, registry } =
+                layout.plan_backup(&scan, &when(0), &BackupFormats::default(), Retention::new(1, 0))
+            else {
+                panic!("expected ready backup plan");
+            };
             let empty = layout.path.joined("drive-0/empty");
             empty.create_dirs().unwrap();
             make_bad_unreadable(tmp.path());
 
-            let (info, _) = layout.execute_backup_as_simple(&backup, &scan);
+            let (info, _) = layout.execute_backup_as_simple(&backup, &scan, &registry);
             assert!(info.failed_files.contains_key(&bad));
             assert!(empty.is_dir());
         }
@@ -6685,6 +6771,125 @@ backups:
                     .collect();
                 assert!(stale.is_empty(), "leftover staging files: {stale:?}");
             }
+        }
+
+        #[test]
+        #[cfg(target_os = "windows")]
+        fn keeps_previous_registry_backup_when_all_registry_keys_fail() {
+            for chosen in [BackupFormat::Simple, BackupFormat::Zip] {
+                for retention in [Retention::new(1, 0), Retention::new(1, 1)] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let save_path = StrictPath::from(tmp.path().join("save.dat"));
+                    save_path.write_with_content("v1").unwrap();
+                    let temp_reg =
+                        registry::win::TempRegKey::new(&format!("fail-all-{chosen:?}-diff{}", retention.differential));
+                    let gone_leaf = temp_reg.child("gone");
+                    let initial = Hives(btree_map! {
+                        s("HKEY_CURRENT_USER"): Keys(btree_map! {
+                            gone_leaf.clone(): Entries(btree_map! {
+                                s("sz"): Entry::Sz(s("present")),
+                            }),
+                        }),
+                    });
+                    initial.restore("game", &ToggledRegistry::default()).unwrap();
+
+                    let scan = ScanInfo {
+                        game_name: s("game"),
+                        found_files: hash_map! {
+                            save_path.clone(): ScannedFile {
+                                size: save_path.size(),
+                                hash: save_path.sha1(),
+                                change: ScanChange::New,
+                                ..Default::default()
+                            },
+                        },
+                        found_registry_keys: hash_map! {
+                            temp_reg.item(Some("gone")): ScannedRegistry::new()
+                                .change_as(ScanChange::New)
+                                .with_value_new("sz"),
+                        },
+                        ..Default::default()
+                    };
+
+                    let formats = BackupFormats {
+                        chosen,
+                        ..Default::default()
+                    };
+                    let backup_root = StrictPath::from(tmp.path().join("backups"));
+                    let mut layout = BackupLayout::new(backup_root).game_layout("game");
+                    let first = layout
+                        .back_up(&scan, &chrono::Utc::now(), &formats, retention, false)
+                        .unwrap();
+                    assert!(first.successful());
+                    let mapping_before = GameLayout::mapping_file(&layout.path).read().unwrap();
+
+                    // Delete the sole registry key so planning reads zero registry keys.
+                    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+                        .delete_subkey_all(&gone_leaf)
+                        .unwrap();
+                    save_path.write_with_content("v2").unwrap();
+                    let second_scan = ScanInfo {
+                        game_name: s("game"),
+                        found_files: hash_map! {
+                            save_path.clone(): ScannedFile {
+                                size: save_path.size(),
+                                hash: save_path.sha1(),
+                                change: ScanChange::Different,
+                                ..Default::default()
+                            },
+                        },
+                        found_registry_keys: hash_map! {
+                            temp_reg.item(Some("gone")): ScannedRegistry::new()
+                                .change_as(ScanChange::Different)
+                                .with_value("sz", ScanChange::Different, false),
+                        },
+                        ..Default::default()
+                    };
+                    let second = layout
+                        .back_up(
+                            &second_scan,
+                            &(chrono::Utc::now() + chrono::Duration::seconds(5)),
+                            &formats,
+                            retention,
+                            false,
+                        )
+                        .unwrap();
+
+                    assert!(second.discarded);
+                    assert!(second.failed_registry.contains_key(&temp_reg.item(Some("gone"))));
+                    assert_eq!(mapping_before, GameLayout::mapping_file(&layout.path).read().unwrap());
+                    assert_eq!(Some(initial), layout.registry_content(&BackupId::Latest));
+                }
+            }
+        }
+
+        #[test]
+        #[cfg(target_os = "windows")]
+        fn reports_failure_when_first_registry_only_backup_fails_to_read() {
+            let tmp = tempfile::tempdir().unwrap();
+            let temp_reg = registry::win::TempRegKey::new("fail-first-reg-only");
+            let scan = ScanInfo {
+                game_name: s("game"),
+                found_registry_keys: hash_map! {
+                    temp_reg.item(Some("missing")): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("sz"),
+                },
+                ..Default::default()
+            };
+            let mut layout = BackupLayout::new(StrictPath::from(tmp.path().join("backups"))).game_layout("game");
+            let info = layout
+                .back_up(
+                    &scan,
+                    &chrono::Utc::now(),
+                    &BackupFormats::default(),
+                    Retention::default(),
+                    false,
+                )
+                .unwrap();
+            assert!(info.discarded);
+            assert!(info.failed_registry.contains_key(&temp_reg.item(Some("missing"))));
+            assert!(!GameLayout::mapping_file(&layout.path).exists());
         }
 
         #[test]
