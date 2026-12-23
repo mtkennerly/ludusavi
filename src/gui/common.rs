@@ -439,6 +439,7 @@ pub enum Operation {
         force_new_full_backup: bool,
         syncable_games: HashSet<String>,
         active_games: HashMap<String, chrono::DateTime<chrono::Utc>>,
+        failed_entries: bool,
     },
     Restore {
         finality: Finality,
@@ -448,6 +449,7 @@ pub enum Operation {
         errors: Vec<Error>,
         cloud_changes: i64,
         active_games: HashMap<String, chrono::DateTime<chrono::Utc>>,
+        failed_entries: bool,
     },
     ValidateBackups {
         cancelling: bool,
@@ -481,6 +483,7 @@ impl Operation {
             force_new_full_backup: false,
             syncable_games: HashSet::new(),
             active_games: HashMap::new(),
+            failed_entries: false,
         }
     }
 
@@ -493,6 +496,7 @@ impl Operation {
             errors: vec![],
             cloud_changes: 0,
             active_games: HashMap::new(),
+            failed_entries: false,
         }
     }
 
@@ -561,6 +565,22 @@ impl Operation {
             Operation::Restore { cancelling, .. } => *cancelling = true,
             Operation::ValidateBackups { cancelling, .. } => *cancelling = true,
             Operation::Cloud { cancelling, .. } => *cancelling = true,
+        }
+    }
+
+    pub fn flag_failed_entries(&mut self) {
+        match self {
+            Operation::Backup { failed_entries, .. } | Operation::Restore { failed_entries, .. } => {
+                *failed_entries = true;
+            }
+            Operation::Idle | Operation::ValidateBackups { .. } | Operation::Cloud { .. } => (),
+        }
+    }
+
+    pub fn failed_entries(&self) -> bool {
+        match self {
+            Operation::Backup { failed_entries, .. } | Operation::Restore { failed_entries, .. } => *failed_entries,
+            Operation::Idle | Operation::ValidateBackups { .. } | Operation::Cloud { .. } => false,
         }
     }
 

@@ -766,6 +766,11 @@ impl App {
                         scan_info.game_name
                     );
                     self.operation.remove_active_game(&scan_info.game_name);
+                    if let Some(backup_info) = backup_info.as_ref()
+                        && !backup_info.successful()
+                    {
+                        self.operation.flag_failed_entries();
+                    }
                     if let Some(active) = &mut self.watch.active_backup
                         && let Some(backup_info) = backup_info.as_ref()
                     {
@@ -867,7 +872,6 @@ impl App {
             }
             BackupPhase::Done => {
                 log::info!("completed backup");
-                let mut failed = false;
                 let preview = self.operation.preview();
                 let full = self.operation.full();
 
@@ -879,11 +883,6 @@ impl App {
 
                 for entry in &self.backup_screen.log.entries {
                     self.cache.backup.recent_games.insert(entry.scan_info.game_name.clone());
-                    if let Some(backup_info) = &entry.backup_info
-                        && !backup_info.successful()
-                    {
-                        failed = true;
-                    }
                 }
 
                 if !preview && full {
@@ -892,7 +891,7 @@ impl App {
 
                 self.save_cache();
 
-                if failed {
+                if self.operation.failed_entries() {
                     self.operation.push_error(Error::SomeEntriesFailed);
                 }
 
@@ -1214,6 +1213,11 @@ impl App {
                         scan_info.game_name
                     );
                     self.operation.remove_active_game(&scan_info.game_name);
+                    if let Some(backup_info) = backup_info.as_ref()
+                        && !backup_info.successful()
+                    {
+                        self.operation.flag_failed_entries();
+                    }
 
                     if scan_info.can_report_game_with_result(backup_info.as_ref()) {
                         if let Some(backup_info) = backup_info.as_ref() {
@@ -1277,7 +1281,6 @@ impl App {
             }
             RestorePhase::Done => {
                 log::info!("completed restore");
-                let mut failed = false;
                 let full = self.operation.full();
 
                 self.handle_notify_on_single_game_scanned();
@@ -1291,16 +1294,11 @@ impl App {
                         .restore
                         .recent_games
                         .insert(entry.scan_info.game_name.clone());
-                    if let Some(backup_info) = &entry.backup_info
-                        && !backup_info.successful()
-                    {
-                        failed = true;
-                    }
                 }
 
                 self.save_cache();
 
-                if failed {
+                if self.operation.failed_entries() {
                     self.operation.push_error(Error::SomeEntriesFailed);
                 }
 
@@ -4610,6 +4608,94 @@ mod tests {
         let last = app.watch.status().last_backup.expect("failed outcome recorded");
         assert_eq!(last.games, vec![game]);
         assert_eq!(last.outcome, AutomaticBackupOutcome::Failed);
+    }
+
+    #[test]
+    fn targeted_backup_and_restore_ignore_prior_failed_entries_for_other_games() {
+        use crate::scan::{BackupError, BackupInfo, ScannedFile, layout::GameLayout};
+
+        let failed_game = "Failed Game".to_string();
+        let healthy_game = "Healthy Game".to_string();
+
+        let make_scan = |game_name: &str| ScanInfo {
+            game_name: game_name.to_string(),
+            found_files: HashMap::from([(
+                StrictPath::from("save.dat"),
+                ScannedFile {
+                    change: ScanChange::New,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        // Backup: prior failed entry for Failed Game should not mark Healthy Game's automatic backup as failed.
+        let mut app = App::default();
+        let failed_scan = make_scan(&failed_game);
+        let failed_info = BackupInfo::total_failure(&failed_scan, BackupError::Raw("test".into()));
+        app.backup_screen.log.update_game(
+            failed_scan,
+            Some(failed_info.clone()),
+            &app.config.backup.sort,
+            &app.backup_screen.duplicate_detector,
+            &Default::default(),
+            None,
+            &app.config,
+            ScanKind::Backup,
+        );
+
+        app.operation = Operation::new_backup(Finality::Final, Some(GameSelection::single(healthy_game.clone())));
+        app.operation_steps_active = 1;
+        app.watch.active_backup = Some(ActiveAutomaticBackup {
+            requested_games: vec![healthy_game.clone()],
+            ..Default::default()
+        });
+        let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+            scan_info: Some(make_scan(&healthy_game)),
+            backup_info: Some(BackupInfo::default()),
+        }));
+        assert!(app.modals.is_empty());
+        let last = app.watch.status().last_backup.expect("automatic backup recorded");
+        assert_eq!(last.games, vec![healthy_game.clone()]);
+        assert_eq!(last.outcome, AutomaticBackupOutcome::New);
+
+        // Restore: prior failed entry for Failed Game should not trigger an error modal when Healthy Game succeeds.
+        let failed_restore_scan = make_scan(&failed_game);
+        app.restore_screen.log.update_game(
+            failed_restore_scan,
+            Some(failed_info),
+            &app.config.restore.sort,
+            &app.restore_screen.duplicate_detector,
+            &Default::default(),
+            Some(GameLayout::default()),
+            &app.config,
+            ScanKind::Restore,
+        );
+        app.operation = Operation::new_restore(Finality::Final, Some(GameSelection::single(healthy_game.clone())));
+        app.operation_steps_active = 1;
+        let _ = app.update(Message::Restore(RestorePhase::GameScanned {
+            scan_info: Some(make_scan(&healthy_game)),
+            backup_info: Some(BackupInfo::default()),
+            game_layout: Box::new(GameLayout::default()),
+        }));
+        assert!(app.modals.is_empty());
+
+        // Restore: a failure during the current operation still shows Modal::Errors.
+        let failing_scan = make_scan(&healthy_game);
+        let failing_info = BackupInfo::total_failure(&failing_scan, BackupError::Raw("test".into()));
+        app.operation = Operation::new_restore(Finality::Final, Some(GameSelection::single(healthy_game)));
+        app.operation_steps_active = 1;
+        let _ = app.update(Message::Restore(RestorePhase::GameScanned {
+            scan_info: Some(failing_scan),
+            backup_info: Some(failing_info),
+            game_layout: Box::new(GameLayout::default()),
+        }));
+        assert_eq!(
+            app.modals,
+            vec![Modal::Errors {
+                errors: vec![Error::SomeEntriesFailed],
+            }]
+        );
     }
 
     #[test]

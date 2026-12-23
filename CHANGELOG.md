@@ -136,6 +136,7 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/692))
   * GUI: Updating games during a restore scan used the Backup screen's sort order instead of the Restore screen's.
   * GUI: Active games were not shown in the progress popup while validating backups.
+  * GUI: Backing up or restoring a subset of games could report an error if an unrelated game in the list had failed in an earlier run.
   * GUI: The scan elapsed timer could display negative values when crossing UTC midnight.
   * GUI: On Windows, a console window no longer briefly flashes when the application starts.
   * GUI: The window now appears more quickly when the application starts.
