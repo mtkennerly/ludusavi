@@ -78,6 +78,8 @@ pub struct RcloneProcess {
     child: std::process::Child,
     /// Rclone's output is read on another thread, so waiting for it never delays cancellation.
     events: mpsc::Receiver<RcloneProcessEvent>,
+    /// Drains stdout concurrently so large stdout output cannot deadlock the child process.
+    stdout_reader: Option<std::thread::JoinHandle<VecDeque<String>>>,
     /// Returns the retained warnings and errors once Rclone closes its output.
     reader: Option<std::thread::JoinHandle<VecDeque<String>>>,
     output_closed: bool,
@@ -111,17 +113,21 @@ impl RcloneProcess {
         })?;
 
         let (sender, events) = mpsc::channel();
+        let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let mut process = Self {
             program,
             args,
             child,
             events,
+            stdout_reader: None,
             reader: None,
             output_closed: false,
             kill_attempted: false,
         };
-        // If the thread can't start, dropping the process stops Rclone.
+        // If either thread can't start, dropping the process stops Rclone.
+        process.stdout_reader =
+            stdout.map(|stdout| std::thread::spawn(move || Self::read_stdout(BufReader::new(stdout))));
         process.reader =
             stderr.map(|stderr| std::thread::spawn(move || Self::read_events(BufReader::new(stderr), &sender)));
         Ok(process)
@@ -288,6 +294,17 @@ impl RcloneProcess {
         diagnostics.push_back(diagnostic);
     }
 
+    fn read_stdout(stdout: impl BufRead) -> VecDeque<String> {
+        let mut lines = VecDeque::new();
+        for line in stdout.lines().map_while(Result::ok) {
+            if lines.len() >= MAX_DIAGNOSTICS {
+                lines.pop_front();
+            }
+            lines.push_back(line);
+        }
+        lines
+    }
+
     pub fn succeeded(&mut self) -> Option<Result<(), CommandError>> {
         // Rclone can exit before all of its output has been received.
         if !self.output_closed {
@@ -298,10 +315,12 @@ impl RcloneProcess {
             Ok(Some(status)) => match status.code() {
                 Some(0) => Some(Ok(())),
                 Some(code) => {
-                    let stdout = self.child.stdout.as_mut().and_then(|x| {
-                        let lines = BufReader::new(x).lines().map_while(Result::ok).collect::<Vec<_>>();
-                        (!lines.is_empty()).then_some(lines.join("\n"))
-                    });
+                    let mut stdout_lines = self
+                        .stdout_reader
+                        .take()
+                        .and_then(|x| x.join().ok())
+                        .unwrap_or_default();
+                    let stdout = (!stdout_lines.is_empty()).then(|| stdout_lines.make_contiguous().join("\n"));
                     let mut diagnostics = self.reader.take().and_then(|x| x.join().ok()).unwrap_or_default();
                     let stderr = (!diagnostics.is_empty()).then(|| diagnostics.make_contiguous().join("\n"));
 
@@ -1554,6 +1573,14 @@ backups:
                 );
                 std::process::exit(1);
             }
+            "loud-stdout" => {
+                let mut stdout = std::io::stdout();
+                for i in 0..2048 {
+                    let _ = writeln!(stdout, "stdout-line-{i:04}-{}", "x".repeat(120));
+                }
+                let _ = stdout.flush();
+                std::process::exit(1);
+            }
             _ => panic!("Unknown mode: {mode}"),
         }
         std::thread::sleep(Duration::from_secs(60));
@@ -1579,6 +1606,23 @@ backups:
             // Killing waits for the process, so it has already exited and been cleaned up.
             let status = process.child.try_wait().unwrap();
             assert!(status.is_some_and(|x| !x.success()), "{mode}");
+        }
+    }
+
+    #[test]
+    fn rclone_process_drains_large_stdout_without_deadlocking() {
+        let mut process = launch_fake_rclone("loud-stdout");
+        let (events, outcome) = wait_for_fake_rclone(&mut process);
+        assert!(events.is_empty());
+        match outcome {
+            Err(CommandError::Exited { code: 1, stdout, .. }) => {
+                let stdout = stdout.expect("expected retained stdout lines");
+                let lines: Vec<_> = stdout.lines().collect();
+                assert_eq!(MAX_DIAGNOSTICS, lines.len());
+                assert!(lines.first().unwrap().starts_with("stdout-line-2028-"));
+                assert!(lines.last().unwrap().starts_with("stdout-line-2047-"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
         }
     }
 
