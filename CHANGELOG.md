@@ -101,6 +101,11 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/695))
   * Large files that Rclone transferred in several parts (256 MiB and up by default)
     were missing from the list of changes after a cloud sync.
+    ([Contributed by arturict](https://github.com/mtkennerly/ludusavi/pull/708))
+
+    Other Rclone copy variants (such as unknown-size transfers, server-side copies,
+    or transfers whose destination path differs due to casing or character encoding)
+    are now included as well.
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.

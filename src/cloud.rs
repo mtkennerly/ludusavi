@@ -228,26 +228,34 @@ impl RcloneProcess {
                     log::trace!("Unhandled Rclone 'skipped': {raw}");
                 }
             },
-            Ok(Log::Change { msg, object }) => match msg.as_str() {
-                "Copied (new)" | "Multi-thread Copied (new)" => events.push(RcloneProcessEvent::Change(CloudChange {
-                    path: object,
-                    change: ScanChange::New,
-                })),
-                "Copied (replaced existing)" | "Multi-thread Copied (replaced existing)" => {
-                    events.push(RcloneProcessEvent::Change(CloudChange {
+            Ok(Log::Change { msg, object }) => {
+                // Rclone appends ` to: <dst>` when the destination path differs
+                // (e.g., case differences or backend character encoding).
+                let action = msg.split_once(" to: ").map_or(msg.as_str(), |(action, _)| action);
+                match action {
+                    "Copied (new)" | "Multi-thread Copied (new)" | "Copied (Rcat, new)" => {
+                        events.push(RcloneProcessEvent::Change(CloudChange {
+                            path: object,
+                            change: ScanChange::New,
+                        }))
+                    }
+                    "Copied (replaced existing)"
+                    | "Multi-thread Copied (replaced existing)"
+                    | "Copied (Rcat, replaced existing)"
+                    | "Copied (server-side copy)" => events.push(RcloneProcessEvent::Change(CloudChange {
                         path: object,
                         change: ScanChange::Different,
-                    }))
+                    })),
+                    "Deleted" => events.push(RcloneProcessEvent::Change(CloudChange {
+                        path: object,
+                        change: ScanChange::Removed,
+                    })),
+                    _ => {
+                        log::trace!("Unhandled Rclone 'msg': {msg}");
+                        Self::retain_diagnostic(line, diagnostics);
+                    }
                 }
-                "Deleted" => events.push(RcloneProcessEvent::Change(CloudChange {
-                    path: object,
-                    change: ScanChange::Removed,
-                })),
-                raw => {
-                    log::trace!("Unhandled Rclone 'msg': {raw}");
-                    Self::retain_diagnostic(line, diagnostics);
-                }
-            },
+            }
             Ok(Log::Stats {
                 stats: Stats { bytes, total_bytes },
             }) => {
@@ -1358,6 +1366,11 @@ backups:
             r#"{"msg":"Copied (replaced existing)","object":"game2/mod.txt"}"#,
             r#"{"msg":"Multi-thread Copied (new)","object":"game2/big-new.zip"}"#,
             r#"{"msg":"Multi-thread Copied (replaced existing)","object":"game2/big-mod.zip"}"#,
+            r#"{"msg":"Copied (Rcat, new)","object":"game2/rcat-new.txt"}"#,
+            r#"{"msg":"Copied (Rcat, replaced existing)","object":"game2/rcat-mod.txt"}"#,
+            r#"{"msg":"Copied (server-side copy)","object":"game2/server-copy.txt"}"#,
+            r#"{"msg":"Copied (new) to: game2/ENCODED.txt","object":"game2/encoded.txt"}"#,
+            r#"{"msg":"Multi-thread Copied (replaced existing) to: game2/Big-Renamed.zip","object":"game2/big-renamed.zip"}"#,
             r#"{"msg":"Deleted","object":"game2/del.txt"}"#,
             r#"{"msg":"Unchanged skipping","object":"game2/same.txt"}"#,
             r#"{"stats":{"bytes":50.0,"totalBytes":200.0}}"#,
@@ -1393,6 +1406,26 @@ backups:
                 }),
                 RcloneProcessEvent::Change(CloudChange {
                     path: "game2/big-mod.zip".to_string(),
+                    change: ScanChange::Different,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game2/rcat-new.txt".to_string(),
+                    change: ScanChange::New,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game2/rcat-mod.txt".to_string(),
+                    change: ScanChange::Different,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game2/server-copy.txt".to_string(),
+                    change: ScanChange::Different,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game2/encoded.txt".to_string(),
+                    change: ScanChange::New,
+                }),
+                RcloneProcessEvent::Change(CloudChange {
+                    path: "game2/big-renamed.zip".to_string(),
                     change: ScanChange::Different,
                 }),
                 RcloneProcessEvent::Change(CloudChange {
