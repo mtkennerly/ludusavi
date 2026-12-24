@@ -253,7 +253,7 @@ mod tests {
             hash_map! {
                 "Exact Match".to_string(): hash_set![LauncherGame {
                     install_dir: Some(StrictPath::new("/exact".to_string())),
-                    prefix: Some(root.path.joined(format!("compat/compatdata/exact/pfx"))),
+                    prefix: Some(root.path.joined("compat/compatdata/exact/pfx")),
                     platform: Some(Os::Windows),
                 }],
                 "Fuzzy Match".to_string(): hash_set![LauncherGame {
