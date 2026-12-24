@@ -1514,7 +1514,7 @@ backups:
     }
 
     /// Run this test binary as a stand-in for Rclone, using `fake_rclone`.
-    fn launch_fake_rclone(mode: &str) -> RcloneProcess {
+    pub(super) fn launch_fake_rclone(mode: &str) -> RcloneProcess {
         RcloneProcess::launch(
             std::env::current_exe().unwrap().to_string_lossy().to_string(),
             vec![
@@ -1987,118 +1987,169 @@ pub mod rclone_monitor {
         Cancel(u64),
     }
 
+    struct ActiveProcess {
+        id: u64,
+        process: RcloneProcess,
+        interval: tokio::time::Interval,
+    }
+
     enum State {
         Starting,
         Ready {
             receiver: mpsc::Receiver<Input>,
-            process: Option<(u64, RcloneProcess)>,
-            interval: tokio::time::Interval,
+            process: Option<ActiveProcess>,
         },
     }
 
-    pub fn run() -> Subscription<Event> {
-        let unfold = || {
-            stream::unfold(State::Starting, |state| async move {
-                match state {
-                    State::Starting => {
-                        let (sender, receiver) = mpsc::channel(10_000);
+    fn event_stream() -> impl iced::futures::Stream<Item = Event> {
+        stream::unfold(State::Starting, |state| async move {
+            match state {
+                State::Starting => {
+                    let (sender, receiver) = mpsc::channel(10_000);
 
-                        Some((
-                            Event::Ready(sender),
-                            State::Ready {
-                                receiver,
-                                process: None,
-                                interval: tokio::time::interval(std::time::Duration::from_millis(1)),
-                            },
-                        ))
-                    }
-                    State::Ready {
-                        mut receiver,
-                        mut process,
-                        mut interval,
-                    } => loop {
-                        let input = tokio::select!(
+                    Some((
+                        Event::Ready(sender),
+                        State::Ready {
+                            receiver,
+                            process: None,
+                        },
+                    ))
+                }
+                State::Ready {
+                    mut receiver,
+                    mut process,
+                } => loop {
+                    let input = match process.as_mut() {
+                        Some(active) => tokio::select!(
                             // Handle cancellation before checking for more output.
                             biased;
-                            input = receiver.select_next_some() => {
-                                input
-                            }
-                            _ = interval.tick() => {
-                                Input::Tick
-                            }
-                        );
+                            input = receiver.next() => match input {
+                                Some(input) => input,
+                                None => return None,
+                            },
+                            _ = active.interval.tick() => Input::Tick,
+                        ),
+                        None => match receiver.next().await {
+                            Some(input) => input,
+                            None => return None,
+                        },
+                    };
 
-                        match input {
-                            Input::Process(id, new_process) => {
-                                if let Some((_, old)) = process.replace((id, new_process)) {
-                                    // Dropping the process stops Rclone and waits for it to exit.
-                                    let _ = tokio::task::spawn_blocking(move || drop(old)).await;
-                                }
+                    match input {
+                        Input::Process(id, new_process) => {
+                            let mut interval = tokio::time::interval(std::time::Duration::from_millis(1));
+                            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            if let Some(old) = process.replace(ActiveProcess {
+                                id,
+                                process: new_process,
+                                interval,
+                            }) {
+                                // Dropping the process stops Rclone and waits for it to exit.
+                                let _ = tokio::task::spawn_blocking(move || drop(old.process)).await;
                             }
-                            Input::Tick => {
-                                if let Some((id, proc)) = process.as_mut() {
-                                    let id = *id;
-                                    let events = proc.events(std::time::Duration::ZERO);
-                                    if !events.is_empty() {
-                                        return Some((
-                                            Event::Data(id, events),
-                                            State::Ready {
-                                                receiver,
-                                                process,
-                                                interval,
-                                            },
-                                        ));
-                                    }
-                                    if let Some(outcome) = proc.succeeded() {
-                                        match outcome {
-                                            Ok(_) => {
-                                                return Some((
-                                                    Event::Succeeded(id),
-                                                    State::Ready {
-                                                        receiver,
-                                                        process: None,
-                                                        interval,
-                                                    },
-                                                ));
-                                            }
-                                            Err(e) => {
-                                                return Some((
-                                                    Event::Failed(id, e),
-                                                    State::Ready {
-                                                        receiver,
-                                                        process: None,
-                                                        interval,
-                                                    },
-                                                ));
-                                            }
+                        }
+                        Input::Tick => {
+                            if let Some(active) = process.as_mut() {
+                                let id = active.id;
+                                let events = active.process.events(std::time::Duration::ZERO);
+                                if !events.is_empty() {
+                                    return Some((Event::Data(id, events), State::Ready { receiver, process }));
+                                }
+                                if let Some(outcome) = active.process.succeeded() {
+                                    match outcome {
+                                        Ok(_) => {
+                                            return Some((
+                                                Event::Succeeded(id),
+                                                State::Ready {
+                                                    receiver,
+                                                    process: None,
+                                                },
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            return Some((
+                                                Event::Failed(id, e),
+                                                State::Ready {
+                                                    receiver,
+                                                    process: None,
+                                                },
+                                            ));
                                         }
                                     }
                                 }
                             }
-                            Input::Cancel(cancel_id) => {
-                                let error = match process.take_if(|(id, _)| *id == cancel_id) {
-                                    // Stopping Rclone waits for it to exit, which can block.
-                                    Some((_, mut proc)) => tokio::task::spawn_blocking(move || proc.stop().err())
-                                        .await
-                                        .ok()
-                                        .flatten(),
-                                    None => None,
-                                };
-                                return Some((
-                                    Event::Cancelled(cancel_id, error),
-                                    State::Ready {
-                                        receiver,
-                                        process,
-                                        interval,
-                                    },
-                                ));
-                            }
                         }
-                    },
-                }
-            })
-        };
+                        Input::Cancel(cancel_id) => {
+                            let error = match process.take_if(|active| active.id == cancel_id) {
+                                // Stopping Rclone waits for it to exit, which can block.
+                                Some(mut active) => tokio::task::spawn_blocking(move || active.process.stop().err())
+                                    .await
+                                    .ok()
+                                    .flatten(),
+                                None => None,
+                            };
+                            return Some((Event::Cancelled(cancel_id, error), State::Ready { receiver, process }));
+                        }
+                    }
+                },
+            }
+        })
+    }
 
-        Subscription::run(unfold)
+    pub fn run() -> Subscription<Event> {
+        Subscription::run(event_stream)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::time::Duration;
+
+        use iced::futures::{SinkExt, StreamExt};
+
+        use super::*;
+
+        #[test]
+        fn monitor_stays_idle_without_process_and_streams_active_process_events() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            rt.block_on(async {
+                let mut stream = std::pin::pin!(event_stream());
+                let mut sender = match stream.next().await {
+                    Some(Event::Ready(sender)) => sender,
+                    other => panic!("expected Ready event, got {other:?}"),
+                };
+
+                // Idle with no process: stream stays pending without waking on a timer.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), stream.next())
+                        .await
+                        .is_err()
+                );
+
+                // Send a real child process and verify it streams Data and finishes with Succeeded.
+                let proc = crate::cloud::tests::launch_fake_rclone("success");
+                sender.send(Input::Process(42, proc)).await.unwrap();
+
+                let mut seen_events = 0;
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(30), stream.next())
+                        .await
+                        .expect("monitor timed out")
+                    {
+                        Some(Event::Data(42, batch)) => seen_events += batch.len(),
+                        Some(Event::Succeeded(42)) => break,
+                        other => panic!("unexpected event: {other:?}"),
+                    }
+                }
+                assert_eq!(1000, seen_events);
+
+                // Dropping the sender closes the monitor stream cleanly.
+                drop(sender);
+                assert!(stream.next().await.is_none());
+            });
+        }
     }
 }
