@@ -818,6 +818,9 @@ impl Rclone {
     fn conflicting_filter(args: &[String], env_var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<&str> {
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
+            if arg == "--" {
+                break;
+            }
             let (flag, inline_value) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
             match flag {
                 "--include" | "--include-from" | "--filter-from" | "--files-from" | "--files-from-raw"
@@ -828,16 +831,28 @@ impl Rclone {
                         return Some(flag);
                     }
                 }
-                // Consume the value of allowed filter flags so `--exclude -foo` isn't mistaken for `-f`.
+                // Consume the value of allowed filter flags so `--exclude -f` isn't mistaken for `-f`.
                 "--exclude" | "--exclude-from" | "--exclude-if-present" if inline_value.is_none() => {
                     let _ = iter.next();
                 }
-                // Short options can be grouped, e.g. -vf or -vvf'+ /Beta/**'.
-                _ if flag.starts_with('-') && !flag.starts_with("--") => {
-                    if let Some((_, after_f)) = flag[1..].split_once('f') {
-                        let rule = (!after_f.is_empty())
-                            .then_some(after_f)
-                            .or_else(|| iter.next().map(String::as_str));
+                // Short options can be grouped, e.g. -vf, -vvf'+ /Beta/**', or -f='- *.tmp'.
+                _ if arg.starts_with('-') && !arg.starts_with("--") => {
+                    if let Some((before_f, after_f)) = arg[1..].split_once('f')
+                        && before_f.bytes().all(|b| b.is_ascii_alphabetic())
+                    {
+                        let rule = if let Some(value) = after_f.strip_prefix('=') {
+                            Some(value)
+                        } else if after_f.is_empty() {
+                            iter.next().map(String::as_str)
+                        } else {
+                            let trimmed = after_f.trim_start();
+                            if trimmed.starts_with("+ ") || trimmed.starts_with("- ") || trimmed.starts_with('!') {
+                                Some(after_f)
+                            } else {
+                                // Not a valid Rclone filter rule (e.g. a value like `-final` after `--suffix`).
+                                continue;
+                            }
+                        };
                         if !rule.is_some_and(|r| r.starts_with("- ")) {
                             return Some("-f");
                         }
@@ -1074,10 +1089,16 @@ mod tests {
             "--exclude -foo",
             "--exclude-from -filters.txt",
             "--exclude-if-present -flag",
+            "--suffix -final",
+            "--backup-dir -foo",
             "--filter '- *.tmp'",
             "--filter='- *.tmp'",
             "-f '- *.tmp'",
+            "-f='- *.tmp'",
+            "-vf='- *.tmp'",
             "-vvf'- *.tmp'",
+            "-f'- foo=bar'",
+            "-v=false",
         ] {
             let rclone = Rclone::new(
                 App {
@@ -1123,6 +1144,28 @@ mod tests {
                 |key| (key == "RCLONE_FILTER").then(|| std::ffi::OsString::from("+ /Beta/**")),
             ),
             Err(CommandError::Launched { raw, .. }) if raw.contains("RCLONE_FILTER"),
+        ));
+
+        // `-f="+ /Beta/**"` must not consume a following argument as its rule.
+        let inline_include = Rclone::new(
+            App {
+                path: StrictPath::new("rclone"),
+                arguments: "-f='+ /Beta/**' '- *.tmp'".to_string(),
+            },
+            Remote::Custom {
+                id: "cloud".to_string(),
+            },
+        );
+        assert!(matches!(
+            inline_include.sync_args_with_env(
+                &StrictPath::new("local"),
+                "backups",
+                SyncDirection::Upload,
+                Finality::Final,
+                &["Alpha".to_string()],
+                |_| None,
+            ),
+            Err(CommandError::Launched { raw, .. }) if raw.contains("-f"),
         ));
     }
 
