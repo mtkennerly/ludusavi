@@ -18,7 +18,7 @@ use rayon::{
 
 use crate::{
     cli::parse::{Cli, CompletionShell, ConfigSubcommand, ManifestSubcommand, Subcommand},
-    cloud::{CloudChange, Rclone, Remote},
+    cloud::{CloudChange, Rclone, Remote, RemoteSetup},
     lang::{Language, TRANSLATOR},
     notification::DesktopNotification,
     prelude::{
@@ -1692,17 +1692,27 @@ fn run_inner(
 }
 
 fn configure_cloud(config: &mut Config, remote: Remote) -> Result<(), Error> {
-    if let Some(old_remote) = config.cloud.remote.as_ref() {
-        _ = Rclone::new(config.apps.rclone.clone(), old_remote.clone()).unconfigure_remote();
+    let setup = RemoteSetup::new(config, remote);
+    let interrupted = register_sigint();
+    let created = setup.create(&interrupted);
+    let outcome = setup.commit(config, &created, &interrupted);
+    let rollback = setup.finish(created, matches!(outcome, Ok(true)));
+    unregister_sigint();
+    // `process::exit` below would otherwise drop warnings from `finish` that are still buffered.
+    log::logger().flush();
+    if let Some(e) = &rollback {
+        eprintln!("{}", TRANSLATOR.handle_error(e));
     }
 
-    Rclone::new(config.apps.rclone.clone(), remote.clone())
-        .configure_remote()
-        .map_err(Error::UnableToConfigureCloud)?;
-
-    config.cloud.remote = Some(remote);
-    config.save();
-    Ok(())
+    match outcome {
+        Ok(true) => Ok(()),
+        Ok(false) => std::process::exit(1),
+        Err(e @ Error::UnableToConfigureCloud(crate::prelude::CommandError::Unstopped { .. })) => {
+            eprintln!("{}", TRANSLATOR.handle_error(&e));
+            std::process::exit(1);
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn scan_progress_bar(length: u64) -> ProgressBar {
@@ -1832,6 +1842,203 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn cloud_setup_cli() {
+        use crate::{
+            prelude::{CommandError, Privacy, run_command},
+            testing::*,
+        };
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let Some((case, mut config)) = setup_child() else {
+            let test = "cli::tests::cloud_setup_cli";
+            let both = format!("{OLD}{NEW}");
+            cloud_case(
+                test,
+                "collision",
+                "ludusavi-2-2",
+                SUFFIXED,
+                "ludusavi-1@ludusavi-2-2",
+                0,
+            );
+            cloud_case(
+                test,
+                "collision-refused",
+                "ludusavi-1",
+                OLD,
+                "ludusavi-2-2@ludusavi-1",
+                0,
+            );
+            cloud_case(
+                test,
+                "collision-interrupt",
+                "ludusavi-1",
+                OLD,
+                "ludusavi-2-2@ludusavi-1",
+                1,
+            );
+            cloud_case(test, "replace", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
+            cloud_case(test, "initial", "ludusavi-2", &both, "", 0);
+            cloud_case(test, "from-custom", "ludusavi-2", &both, "", 0);
+            cloud_case(test, "custom", "personal", "", "ludusavi-1@personal", 0);
+            cloud_case(
+                test,
+                "equal",
+                "ludusavi-1-2",
+                "[ludusavi-1-2]\ntype = box\n",
+                "ludusavi-1@ludusavi-1-2",
+                0,
+            );
+            cloud_case(test, "equal-refused", "ludusavi-1", OLD, "ludusavi-1-2@ludusavi-1", 0);
+            cloud_case(test, "list-failure", "ludusavi-1", OLD, "", 0);
+            // Rclone can't confirm what changed, so its config is left alone.
+            cloud_case(test, "verify-failure", "ludusavi-1", &both, "", 0);
+            cloud_case(test, "list-interrupt", "ludusavi-1", OLD, "", 1);
+            cloud_case(test, "obscure-interrupt", "ludusavi-1", OLD, "", 1);
+            cloud_case(test, "create-unsaved", "ludusavi-1", OLD, "", 0);
+            cloud_case(test, "readonly", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
+            cloud_case(
+                test,
+                "rollback-unsaved",
+                "ludusavi-1",
+                &both,
+                "ludusavi-2@ludusavi-1",
+                0,
+            );
+            cloud_case(test, "refused", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
+            cloud_case(test, "interrupt", "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 1);
+            cloud_case(test, "after-interrupt", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
+            for case in ["cleanup", "cleanup-unsaved"] {
+                cloud_case(test, case, "ludusavi-2", &both, "ludusavi-1@ludusavi-2", 0);
+            }
+            cloud_case(test, "cleanup-list", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
+            cloud_case(test, "concurrent", "ludusavi-1", &both, "", 0);
+            for case in ["vanished", "replaced"] {
+                cloud_case(test, case, "ludusavi-1", OLD, "", 1);
+            }
+            cloud_case(test, "command", "ludusavi-1", OLD, "", 0);
+            return;
+        };
+
+        let _logger = flexi_logger::Logger::try_with_str("warn").unwrap().start().unwrap();
+        let old = config.cloud.remote.clone();
+        let new = match case.as_str() {
+            "custom" => Remote::Custom { id: "personal".into() },
+            "equal" | "equal-refused" => old.clone().unwrap(),
+            "interrupt"
+            | "collision-interrupt"
+            | "after-interrupt"
+            | "list-interrupt"
+            | "obscure-interrupt"
+            | "vanished"
+            | "replaced" => {
+                let after = case == "after-interrupt";
+                std::thread::spawn(move || {
+                    wait_for_fake_file(if after { "deleted" } else { "ready" });
+                    signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
+                    if after {
+                        app_dir()
+                            .joined("fake-setup.interrupted")
+                            .write_with_content("")
+                            .unwrap();
+                    }
+                });
+                if case == "obscure-interrupt" {
+                    Remote::Ftp {
+                        id: "ludusavi-2".into(),
+                        host: "example.org".into(),
+                        port: 21,
+                        username: String::new(),
+                        password: String::new(),
+                    }
+                } else {
+                    replacement()
+                }
+            }
+            "concurrent" => {
+                let first = RemoteSetup::new(&config, replacement());
+                let cancel = Arc::new(AtomicBool::new(false));
+                let flag = cancel.clone();
+                let handle = std::thread::spawn(move || first.create(&flag));
+                wait_for_fake_file("ready");
+                let other = Remote::Box {
+                    id: "ludusavi-3".into(),
+                };
+                let error = configure_cloud(&mut config, other).unwrap_err();
+                assert!(
+                    matches!(error, Error::UnableToConfigureCloud(CommandError::Exited { stderr: Some(ref msg), .. }) if msg == "address already in use")
+                );
+                assert_eq!(old, config.cloud.remote);
+                cancel.store(true, Ordering::Relaxed);
+                assert!(matches!(
+                    handle.join().unwrap().result,
+                    Err(CommandError::Terminated { .. })
+                ));
+                return;
+            }
+            "command" => {
+                let flag = AtomicBool::new(false);
+                let start = Instant::now();
+                let run = |mode, cancel| {
+                    run_command(
+                        config.apps.rclone.path.raw(),
+                        &["--exact", "testing::fake_rclone", mode],
+                        &[0],
+                        Privacy::Private,
+                        cancel,
+                    )
+                };
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        wait_for_fake_file("ready");
+                        flag.store(true, Ordering::Relaxed);
+                    });
+                    assert!(
+                        matches!(run("fake-rclone=silent", Some(&flag)), Err(CommandError::Terminated { args, .. }) if args == ["**REDACTED**"])
+                    );
+                });
+                assert!(start.elapsed() < Duration::from_secs(10));
+                assert!(run("fake-rclone=success", None).unwrap().stderr.contains("999.txt"));
+                return;
+            }
+            _ => replacement(),
+        };
+        let outcome = configure_cloud(&mut config, new.clone());
+        match case.as_str() {
+            "refused" | "collision-refused" | "equal-refused" | "create-unsaved" | "list-failure"
+            | "verify-failure" => {
+                let (expected_code, expected_error) = match case.as_str() {
+                    "create-unsaved" => (0, "Failed to save config"),
+                    "list-failure" | "verify-failure" => (2, "Listing failed"),
+                    _ => (2, "Auth Error"),
+                };
+                let Err(Error::UnableToConfigureCloud(CommandError::Exited { stderr, code, .. })) = outcome else {
+                    panic!("{outcome:?}");
+                };
+                assert_eq!(expected_code, code);
+                assert_eq!(Some(expected_error), stderr.as_deref());
+                assert_eq!(old, config.cloud.remote);
+            }
+            "readonly" | "rollback-unsaved" => {
+                assert!(matches!(outcome, Err(Error::UnableToSaveCloudConfig { .. })));
+                assert_eq!(old, config.cloud.remote);
+            }
+            _ => {
+                outcome.unwrap();
+                let expected = match case.as_str() {
+                    "collision" => Remote::Dropbox {
+                        id: "ludusavi-2-2".into(),
+                    },
+                    "equal" => Remote::Box {
+                        id: "ludusavi-1-2".into(),
+                    },
+                    _ => new,
+                };
+                assert_eq!(Some(expected), config.cloud.remote);
+            }
+        }
+    }
 
     #[test]
     fn negatable_flag_follows_precedence() {

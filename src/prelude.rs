@@ -1,11 +1,17 @@
 use std::{
+    io::{self, Read},
     num::NonZeroUsize,
     path::PathBuf,
-    sync::{LazyLock, Mutex},
+    process::{Child, Command, Output},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 #[cfg(feature = "app")]
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 use itertools::Itertools;
 
@@ -150,6 +156,14 @@ pub enum Error {
     CloudNotConfigured,
     CloudPathInvalid,
     UnableToConfigureCloud(CommandError),
+    UnableToSaveCloudConfig {
+        path: StrictPath,
+        why: String,
+    },
+    /// Remotes that Rclone listed before setup were gone afterwards, so the setup wasn't rolled back.
+    CloudRollbackSkipped {
+        missing: Vec<String>,
+    },
     UnableToSynchronizeCloud(CommandError),
     CloudConflict,
     GameDidNotLaunch {
@@ -307,13 +321,93 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
+/// Rclone normally exits immediately when killed, but don't wait forever if it can't.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn stop_child(child: &mut Child) -> io::Result<()> {
+    match child.try_wait() {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => match child.kill() {
+            Ok(()) => wait_for_exit(child, KILL_TIMEOUT),
+            // The child may have exited between `try_wait` and `kill`.
+            Err(_) if matches!(child.try_wait(), Ok(Some(_))) => Ok(()),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> Result<(), std::io::Error> {
+    let deadline = std::time::Instant::now() + timeout;
+    while child.try_wait()?.is_none() {
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Rclone did not exit after being killed",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = vec![];
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+/// Like `Command::output`, but stop the child once `cancel` is set.
+/// `Err(None)` means it was stopped, and `Err(Some(_))` that stopping it failed.
+fn output_unless_cancelled(
+    command: &mut Command,
+    cancel: &AtomicBool,
+) -> Result<io::Result<Output>, Option<io::Error>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(None);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return Ok(Err(e)),
+    };
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            // Don't wait for the readers when stopping the child.
+            return Err(stop_child(&mut child).err());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let read = |reader: std::thread::JoinHandle<io::Result<Vec<u8>>>| reader.join().unwrap();
+                return Ok(read(stdout).and_then(|stdout| {
+                    Ok(Output {
+                        status,
+                        stdout,
+                        stderr: read(stderr)?,
+                    })
+                }));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = stop_child(&mut child);
+                return Ok(Err(e));
+            }
+        }
+    }
+}
+
 pub fn run_command(
     executable: &str,
     args: &[&str],
     success: &[i32],
     privacy: Privacy,
+    cancel: Option<&AtomicBool>,
 ) -> Result<CommandOutput, CommandError> {
     let mut command = std::process::Command::new(executable);
+    command.stdin(std::process::Stdio::null());
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
     command.args(args);
@@ -340,7 +434,29 @@ pub fn run_command(
     };
     log::debug!("Running command: {} {:?}", executable, collect_args());
 
-    match command.output() {
+    let output = match cancel {
+        None => command.output(),
+        Some(cancel) => match output_unless_cancelled(&mut command, cancel) {
+            Ok(output) => output,
+            Err(None) => {
+                log::warn!("Command terminated: {} {}", executable, format_args());
+                return Err(CommandError::Terminated {
+                    program: executable.to_string(),
+                    args: collect_args(),
+                });
+            }
+            Err(Some(error)) => {
+                log::warn!("Command could not be stopped: {} {}", executable, format_args());
+                return Err(CommandError::Unstopped {
+                    program: executable.to_string(),
+                    args: collect_args(),
+                    raw: error.to_string(),
+                });
+            }
+        },
+    };
+
+    match output {
         Ok(output) => match output.status.code() {
             Some(code) if success.contains(&code) => {
                 log::debug!("Command succeeded with {}: {} {}", code, executable, format_args());
@@ -627,13 +743,13 @@ mod tests {
         let (shell, flag) = ("sh", "-c");
 
         // Success with trimmed stdout.
-        let ok = run_command(shell, &[flag, "echo hello world"], &[0], Privacy::Public).unwrap();
+        let ok = run_command(shell, &[flag, "echo hello world"], &[0], Privacy::Public, None).unwrap();
         assert_eq!(0, ok.code);
         assert_eq!("hello world", ok.stdout);
         assert_eq!("", ok.stderr);
 
         // Non-zero exit with Privacy::Public preserves args and separates non-empty vs empty streams.
-        let err_public = run_command(shell, &[flag, "echo oops 1>&2 && exit 7"], &[0], Privacy::Public)
+        let err_public = run_command(shell, &[flag, "echo oops 1>&2 && exit 7"], &[0], Privacy::Public, None)
             .err()
             .unwrap();
         match err_public {
@@ -654,7 +770,7 @@ mod tests {
         }
 
         // Non-zero exit with Privacy::Private redacts args.
-        let err_private = run_command(shell, &[flag, "exit 3"], &[0], Privacy::Private)
+        let err_private = run_command(shell, &[flag, "exit 3"], &[0], Privacy::Private, None)
             .err()
             .unwrap();
         match err_private {
@@ -675,7 +791,7 @@ mod tests {
 
         // Nonexistent executable returns Launched and respects Privacy.
         let missing = "ludusavi-definitely-nonexistent-binary-xyz";
-        let launch_public = run_command(missing, &["secret-arg"], &[0], Privacy::Public)
+        let launch_public = run_command(missing, &["secret-arg"], &[0], Privacy::Public, None)
             .err()
             .unwrap();
         assert!(matches!(
@@ -683,7 +799,7 @@ mod tests {
             CommandError::Launched { ref args, .. } if args == &vec!["secret-arg".to_string()]
         ));
 
-        let launch_private = run_command(missing, &["secret-arg"], &[0], Privacy::Private)
+        let launch_private = run_command(missing, &["secret-arg"], &[0], Privacy::Private, None)
             .err()
             .unwrap();
         assert!(matches!(

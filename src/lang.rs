@@ -444,6 +444,17 @@ impl Translator {
                     self.handle_command_error(error)
                 )
             }
+            Error::UnableToSaveCloudConfig { path, why } => format!(
+                "{}\n\n{}: {}",
+                self.prefix_error(&self.unable_to_configure_cloud()),
+                path.render(),
+                why,
+            ),
+            Error::CloudRollbackSkipped { missing } => format!(
+                "{}\n\n{}",
+                self.prefix_error(&self.unable_to_configure_cloud()),
+                self.cloud_rollback_skipped(missing),
+            ),
             Error::UnableToSynchronizeCloud(error) => {
                 format!(
                     "{}\n\n{}",
@@ -982,6 +993,12 @@ impl Translator {
 
     pub fn unable_to_configure_cloud(&self) -> String {
         translate("unable-to-configure-cloud")
+    }
+
+    pub fn cloud_rollback_skipped(&self, remotes: &[String]) -> String {
+        let mut args = FluentArgs::new();
+        args.set("remotes", remotes.join(", "));
+        translate_args("cloud-rollback-skipped", &args)
     }
 
     pub fn unable_to_synchronize_with_cloud(&self) -> String {
@@ -1877,6 +1894,9 @@ extra-blank-lines =
             Error::CloudNotConfigured,
             Error::CloudPathInvalid,
             Error::UnableToConfigureCloud(cmd_err.clone()),
+            Error::CloudRollbackSkipped {
+                missing: vec!["personal".to_string()],
+            },
             Error::UnableToSynchronizeCloud(cmd_err),
             Error::CloudConflict,
             Error::GameDidNotLaunch {

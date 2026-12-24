@@ -8,7 +8,7 @@ use std::{
 use iced::{Alignment, Length, Subscription, Task, keyboard, widget::scrollable};
 
 use crate::{
-    cloud::{Rclone, Remote, rclone_monitor},
+    cloud::{Rclone, Remote, RemoteSetup, rclone_monitor},
     gui::{
         button,
         common::{
@@ -1693,13 +1693,17 @@ impl App {
             match self.operation {
                 Operation::Backup { .. } => Some(self.handle_backup(BackupPhase::Load)),
                 Operation::Restore { .. } => Some(self.handle_restore(RestorePhase::Load)),
-                Operation::Idle | Operation::ValidateBackups { .. } | Operation::Cloud { .. } => None,
+                Operation::Idle
+                | Operation::ConfigureCloud { .. }
+                | Operation::ValidateBackups { .. }
+                | Operation::Cloud { .. } => None,
             }
         } else if self.operation.integrated_syncing_cloud() {
             self.operation.transition_from_cloud_step(synced);
             match self.operation {
                 Operation::Backup { .. } => Some(self.handle_backup(BackupPhase::Done)),
                 Operation::Idle
+                | Operation::ConfigureCloud { .. }
                 | Operation::ValidateBackups { .. }
                 | Operation::Restore { .. }
                 | Operation::Cloud { .. } => None,
@@ -2027,24 +2031,30 @@ impl App {
             .insert(subject, scrollable::AbsoluteOffset::default());
     }
 
-    fn configure_remote(&self, remote: Remote) -> Task<Message> {
-        let rclone = self.config.apps.rclone.clone();
-        let old_remote = self.config.cloud.remote.clone();
-        let new_remote = remote.clone();
-        Task::future(async move {
-            let result = async {
-                if let Some(old_remote) = old_remote {
-                    _ = Rclone::new(rclone.clone(), old_remote).unconfigure_remote();
-                }
-                Rclone::new(rclone, new_remote).configure_remote()
-            }
-            .await;
+    fn configure_remote(&mut self, remote: Remote) -> Task<Message> {
+        if !self.operation.idle() {
+            return Task::none();
+        }
 
-            match result {
-                Ok(_) => Message::ConfigureCloudSuccess(remote),
-                Err(e) => Message::ConfigureCloudFailure(e),
+        self.rclone_monitor_generation = self.rclone_monitor_generation.wrapping_add(1);
+        let id = self.rclone_monitor_generation;
+        let setup = RemoteSetup::new(&self.config, remote);
+        self.operation = Operation::new_configure_cloud(id, setup.clone());
+        let cancel = self.operation_should_cancel.clone();
+        Task::future(async move {
+            let created = tokio::task::spawn_blocking(move || setup.create(&cancel))
+                .await
+                .unwrap();
+            Message::ConfigureCloudCreated {
+                id,
+                created: Box::new(created),
             }
         })
+    }
+
+    fn abort_exit(&mut self) -> Task<Message> {
+        self.exiting = false;
+        self.close_specific_modal(modal::Kind::Exiting)
     }
 
     fn should_load_manifest_on_startup(manifest_exists: bool, manifest_enabled: bool, update_manifest: bool) -> bool {
@@ -2257,6 +2267,8 @@ impl App {
                 tray::Event::Exit => self.exit(true),
             },
             Message::CloseModal => self.close_modal(),
+            // A tick queued before an aborted exit must not restart it.
+            Message::Exit { user: false } if !self.exiting => Task::none(),
             Message::Exit { user } => self.exit(user),
             Message::SystemThemeChanged(mode) => {
                 self.system_theme = mode;
@@ -2319,6 +2331,16 @@ impl App {
                 self.save_config();
 
                 iced::widget::operation::move_cursor_to(subject.input_id(), cursor_position)
+            }
+            // Setup keeps using the Rclone settings it started with, so they can't change until it ends.
+            Message::Config {
+                event: config::Event::RcloneExecutable(_) | config::Event::RcloneArguments(_),
+            }
+            | Message::SelectedFile(BrowseFileSubject::RcloneExecutable, _)
+            | Message::UndoRedo(_, UndoSubject::RcloneExecutable | UndoSubject::RcloneArguments)
+                if matches!(self.operation, Operation::ConfigureCloud { .. }) =>
+            {
+                Task::none()
             }
             Message::Config { event } => {
                 let mut task = None;
@@ -3657,6 +3679,7 @@ impl App {
             }
             Message::OpenUrl(url) => Self::open_url(url),
             Message::OpenUrlAndCloseModal(url) => Task::batch([Self::open_url(url), self.close_modal()]),
+            Message::EditedCloudRemote(_) if !self.operation.idle() => Task::none(),
             Message::EditedCloudRemote(choice) => {
                 if let Ok(remote) = Remote::try_from(choice) {
                     match &remote {
@@ -3718,19 +3741,61 @@ impl App {
                     Task::none()
                 }
             }
-            Message::ConfigureCloudSuccess(remote) => {
-                self.text_histories.clear_modal_fields();
+            Message::ConfigureCloudCreated { id, created } => {
+                let Operation::ConfigureCloud { id: active, setup, .. } = &self.operation else {
+                    log::debug!("Ignoring inactive Rclone setup {id}");
+                    return Task::none();
+                };
+                if id != *active {
+                    log::debug!("Ignoring stale Rclone setup {id}");
+                    return Task::none();
+                }
 
-                self.config.cloud.remote = Some(remote);
-                self.save_config();
-                self.close_modal()
+                let setup = setup.clone();
+                self.text_histories.clear_modal_fields();
+                let outcome = setup.commit(&mut self.config, &created, &self.operation_should_cancel);
+                let committed = matches!(outcome, Ok(true));
+                let mut tasks = vec![];
+                match outcome {
+                    Ok(_) => self.modals.retain(|modal| !modal.is_remote_setup()),
+                    Err(e) => {
+                        if self.exiting
+                            && matches!(
+                                e,
+                                Error::UnableToConfigureCloud(crate::prelude::CommandError::Unstopped { .. })
+                            )
+                        {
+                            tasks.push(self.abort_exit());
+                        }
+                        tasks.push(self.show_error(e));
+                    }
+                }
+                tasks.push(Task::future(async move {
+                    let rollback = tokio::task::spawn_blocking(move || setup.finish(*created, committed))
+                        .await
+                        .unwrap();
+                    Message::ConfigureCloudFinished {
+                        id,
+                        rollback: rollback.map(Box::new),
+                    }
+                }));
+                Task::batch(tasks)
             }
-            Message::ConfigureCloudFailure(error) => {
-                self.text_histories.clear_modal_fields();
-
-                self.config.cloud.remote = None;
-                self.save_config();
-                self.show_error(Error::UnableToConfigureCloud(error))
+            Message::ConfigureCloudFinished { id, rollback } => {
+                if !matches!(self.operation, Operation::ConfigureCloud { id: active, .. } if active == id) {
+                    log::debug!("Ignoring stale Rclone setup completion {id}");
+                    return Task::none();
+                }
+                let mut tasks = vec![];
+                if let Some(e) = rollback {
+                    // Stay open while exiting, so that this isn't missed.
+                    if self.exiting {
+                        tasks.push(self.abort_exit());
+                    }
+                    tasks.push(self.show_error(*e));
+                }
+                self.go_idle();
+                Task::batch(tasks)
             }
             Message::ConfirmSynchronizeCloud { direction } => {
                 let local = self.config.backup.path.clone();
@@ -3827,8 +3892,7 @@ impl App {
                             && self.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed);
                         if error.is_some() && self.exiting {
                             // Cancel the exit so the user sees that Rclone may still be running.
-                            self.exiting = false;
-                            tasks.push(self.close_specific_modal(modal::Kind::Exiting));
+                            tasks.push(self.abort_exit());
                         }
                         if active {
                             self.go_idle();
@@ -5812,6 +5876,213 @@ mod tests {
                 false,
             ),
         );
+    }
+
+    #[test]
+    fn cloud_setup_gui() {
+        use crate::{cloud::RemoteChoice, prelude::CommandError, testing::*};
+        use std::fs;
+
+        let Some((case, config)) = setup_child() else {
+            let test = "gui::app::tests::cloud_setup_gui";
+            for case in ["refused", "before", "exit"] {
+                cloud_case(test, case, "ludusavi-1", OLD, "ludusavi-2@ludusavi-1", 0);
+            }
+            // Rclone may still be running, so its entry is left alone rather than deleted.
+            cloud_case(test, "unstopped", "ludusavi-1", &format!("{OLD}{NEW}"), "", 0);
+            cloud_case(test, "save", "ludusavi-1", OLD, "ludusavi-2@-", 0);
+            cloud_case(test, "after", "ludusavi-2", NEW, "ludusavi-1@ludusavi-2", 0);
+            cloud_case(
+                test,
+                "collision",
+                "ludusavi-2-2",
+                SUFFIXED,
+                "ludusavi-1@ludusavi-2-2",
+                0,
+            );
+            // Rclone's config vanished mid-save: report it on cancel and on quit, and don't exit.
+            for case in ["vanished", "vanished-exit"] {
+                cloud_case(test, case, "ludusavi-1", OLD, "", 0);
+            }
+            return;
+        };
+        let mut app = App {
+            config,
+            ..Default::default()
+        };
+        let old = app.config.cloud.remote.clone();
+        if matches!(case.as_str(), "before" | "after") {
+            let _ = app.update(Message::EditedCloudRemote(RemoteChoice::Ftp));
+            assert!(app.modals.last().is_some_and(Modal::is_remote_setup));
+        }
+        let _ = app.update(Message::FinalizeRemote(replacement()));
+        let Operation::ConfigureCloud { id, setup, .. } = app.operation.clone() else {
+            panic!()
+        };
+        assert_eq!(1, id);
+        assert!(!app.operation.is_cloud_active());
+
+        let check_busy = |app: &mut App| {
+            let active = app.operation.clone();
+            let _ = app.update(Message::EditedCloudRemote(RemoteChoice::Box));
+            let _ = app.update(Message::EditedCloudRemote(RemoteChoice::None));
+            let _ = app.update(Message::FinalizeRemote(replacement()));
+            let stale = RemoteSetup::new(&app.config, Remote::Custom { id: "stale".into() });
+            let _ = app.update(Message::ConfigureCloudCreated {
+                id: 0,
+                created: Box::new(stale.create(&app.operation_should_cancel)),
+            });
+            let _ = app.update(Message::ConfigureCloudFinished { id: 0, rollback: None });
+            assert_eq!(active, app.operation);
+            assert_eq!(id, app.rclone_monitor_generation);
+
+            // The Rclone settings the setup started with can't change until it ends.
+            let rclone = app.config.apps.rclone.clone();
+            let _ = app.update(Message::Config {
+                event: config::Event::RcloneArguments("--config other.conf".into()),
+            });
+            let _ = app.update(Message::Config {
+                event: config::Event::RcloneExecutable("other-rclone".into()),
+            });
+            let _ = app.update(Message::SelectedFile(
+                BrowseFileSubject::RcloneExecutable,
+                StrictPath::new("other-rclone".to_string()),
+            ));
+            let _ = app.update(Message::UndoRedo(
+                crate::gui::undoable::Action::Undo,
+                UndoSubject::RcloneArguments,
+            ));
+            assert_eq!(rclone, app.config.apps.rclone);
+        };
+        check_busy(&mut app);
+        assert_eq!(old, app.config.cloud.remote);
+
+        // Drive the two background steps independently of Iced's event loop.
+        let path = Config::path().as_std_path_buf().unwrap();
+        let backup = path.with_extension("saved");
+        let created = if matches!(case.as_str(), "exit" | "vanished" | "vanished-exit") {
+            let flag = app.operation_should_cancel.clone();
+            let worker = setup.clone();
+            let handle = std::thread::spawn(move || worker.create(&flag));
+            wait_for_fake_file("ready");
+            if case == "vanished" {
+                let _ = app.update(Message::CancelOperation);
+            } else {
+                let _ = app.exit(true);
+                assert!(app.exiting);
+            }
+            let created = handle.join().unwrap();
+            assert!(matches!(created.result, Err(CommandError::Terminated { .. })));
+            created
+        } else {
+            let mut created = setup.create(&app.operation_should_cancel);
+            match case.as_str() {
+                "before" => {
+                    assert!(created.result.is_ok());
+                    let _ = app.update(Message::CancelOperation);
+                    assert!(matches!(
+                        app.operation,
+                        Operation::ConfigureCloud { cancelling: true, .. }
+                    ));
+                }
+                "unstopped" => {
+                    let _ = app.exit(true);
+                    assert!(app.exiting);
+                    created.result = Err(CommandError::Unstopped {
+                        program: "fake".into(),
+                        args: vec![],
+                        raw: "timeout".into(),
+                    });
+                }
+                "save" => {
+                    fs::rename(&path, &backup).unwrap();
+                    fs::create_dir(&path).unwrap();
+                }
+                _ => {}
+            }
+            created
+        };
+        let _ = app.update(Message::ConfigureCloudCreated {
+            id,
+            created: Box::new(created.clone()),
+        });
+        assert!(matches!(app.operation, Operation::ConfigureCloud { .. }));
+        check_busy(&mut app);
+        let committed = matches!(case.as_str(), "after" | "collision");
+        let expected = if case == "collision" {
+            Remote::Dropbox {
+                id: "ludusavi-2-2".into(),
+            }
+        } else {
+            replacement()
+        };
+        if committed {
+            assert_eq!(Some(expected.clone()), Config::load().unwrap().cloud.remote);
+            let _ = app.update(Message::CancelOperation);
+        }
+        assert_eq!(if committed { Some(expected) } else { old }, app.config.cloud.remote);
+        match case.as_str() {
+            "refused" => assert!(matches!(
+                app.modals.last(),
+                Some(Modal::Error {
+                    variant: Error::UnableToConfigureCloud(_)
+                })
+            )),
+            "save" => {
+                let Some(Modal::Error {
+                    variant: e @ Error::UnableToSaveCloudConfig { why, .. },
+                }) = app.modals.last()
+                else {
+                    panic!()
+                };
+                let message = TRANSLATOR.handle_error(e);
+                assert!(message.contains("config.yaml") && message.contains(why));
+            }
+            "unstopped" => {
+                assert!(!app.exiting);
+                // A tick queued before the abort must not restart the exit.
+                let _ = app.update(Message::Exit { user: false });
+                assert!(!app.exiting);
+                assert!(matches!(
+                    app.modals.as_slice(),
+                    [Modal::Error {
+                        variant: Error::UnableToConfigureCloud(CommandError::Unstopped { .. })
+                    }]
+                ));
+            }
+            "exit" | "vanished-exit" => assert!(matches!(app.modals.as_slice(), [Modal::Exiting])),
+            _ => assert!(app.modals.is_empty()),
+        }
+        let rollback = setup.finish(created, committed);
+        let vanished = case.starts_with("vanished");
+        assert_eq!(
+            vanished,
+            matches!(&rollback, Some(Error::CloudRollbackSkipped { missing }) if missing == &["ludusavi-1", "personal"]),
+            "{rollback:?}"
+        );
+        if case == "save" {
+            fs::remove_dir(&path).unwrap();
+            fs::rename(backup, path).unwrap();
+        }
+        let _ = app.update(Message::ConfigureCloudFinished {
+            id,
+            rollback: rollback.map(Box::new),
+        });
+        assert_ne!("exit", case);
+        assert!(app.operation.idle());
+        if vanished {
+            // The quit was cancelled, so the error stays visible.
+            assert!(!app.exiting);
+            let [Modal::Error { variant }] = app.modals.as_slice() else {
+                panic!("{:?}", app.modals)
+            };
+            let message = TRANSLATOR.handle_error(variant);
+            assert!(
+                message.contains("previously configured remotes: ludusavi-1, personal"),
+                "{message}"
+            );
+            assert!(message.contains("did not attempt to roll back") && message.contains("rclone.conf.old"));
+        }
     }
 
     #[test]

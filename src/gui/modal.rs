@@ -605,7 +605,14 @@ impl Modal {
             self.message(histories),
         );
 
-        let negative_button = button::negative(TRANSLATOR.cancel_button(), Some(Message::CloseModal));
+        let pending_setup = match operation {
+            Operation::ConfigureCloud { cancelling, .. } if self.is_remote_setup() => Some(*cancelling),
+            _ => None,
+        };
+        let negative_button = match pending_setup {
+            Some(cancelling) => button::cancel_cloud_setup(cancelling),
+            None => button::negative(TRANSLATOR.cancel_button(), Some(Message::CloseModal)),
+        };
 
         Container::new(
             Column::new()
@@ -625,7 +632,10 @@ impl Modal {
                             ModalVariant::Loading => Row::new(),
                             ModalVariant::Info => Row::with_children(self.extra_controls()).push(positive_button),
                             ModalVariant::Confirm => Row::with_children(self.extra_controls())
-                                .push_if(!matches!(self, Modal::BackupValidation { .. }), || positive_button)
+                                .push_if(
+                                    pending_setup.is_none() && !matches!(self, Modal::BackupValidation { .. }),
+                                    || positive_button,
+                                )
                                 .push(negative_button),
                         }
                         .padding([30, 0])
@@ -728,6 +738,13 @@ impl Modal {
             | Self::GameNotes { .. }
             | Self::ActiveScanGames => (),
         }
+    }
+
+    pub fn is_remote_setup(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfigureFtpRemote | Self::ConfigureSmbRemote | Self::ConfigureWebDavRemote { .. }
+        )
     }
 
     pub fn is_cloud_active(&self) -> bool {

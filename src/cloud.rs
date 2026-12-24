@@ -1,14 +1,22 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::{BufRead, BufReader},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
 use crate::{
     lang::TRANSLATOR,
-    prelude::{CommandError, CommandOutput, Error, Finality, Privacy, StrictPath, SyncDirection, run_command},
-    resource::config::{App, Config},
+    prelude::{
+        CommandError, CommandOutput, Error, Finality, Privacy, StrictPath, SyncDirection, run_command, stop_child,
+    },
+    resource::{
+        ResourceFile, SaveableResourceFile,
+        config::{App, Config},
+    },
     scan::{BackupId, BackupInfo, OperationStepDecision, ScanChange, ScanInfo, layout::BackupLayout},
 };
 
@@ -67,9 +75,6 @@ const MAX_DIAGNOSTICS: usize = 20;
 
 /// Handle a limited number of events at a time, so that the GUI stays responsive.
 const MAX_EVENTS_PER_CHECK: usize = 10;
-
-/// Rclone normally exits immediately when killed, but don't wait forever if it can't.
-const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct RcloneProcess {
@@ -357,16 +362,7 @@ impl RcloneProcess {
     /// Stop Rclone if it is still running, and wait for it to exit so that it is cleaned up.
     pub fn kill(&mut self) -> Result<(), std::io::Error> {
         self.kill_attempted = true;
-        let res = match self.child.try_wait() {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => match self.child.kill() {
-                Ok(()) => Self::wait_for_exit(&mut self.child, KILL_TIMEOUT),
-                // The child may have exited between `try_wait` and `kill`.
-                Err(_) if matches!(self.child.try_wait(), Ok(Some(_))) => Ok(()),
-                Err(e) => Err(e),
-            },
-            Err(e) => Err(e),
-        };
+        let res = stop_child(&mut self.child);
         if let Err(e) = &res {
             log::error!("Unable to kill child process for Rclone: {e:?}");
         }
@@ -380,20 +376,6 @@ impl RcloneProcess {
             args: self.args.clone(),
             raw: e.to_string(),
         })
-    }
-
-    fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> Result<(), std::io::Error> {
-        let deadline = std::time::Instant::now() + timeout;
-        while child.try_wait()?.is_none() {
-            if std::time::Instant::now() >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Rclone did not exit after being killed",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        Ok(())
     }
 }
 
@@ -507,6 +489,25 @@ impl Remote {
         }
     }
 
+    fn choose_id(&mut self, listed: &HashSet<String>, old: Option<&Remote>) {
+        let id = match self {
+            Self::Custom { .. } => return,
+            Self::Box { id }
+            | Self::Dropbox { id }
+            | Self::GoogleDrive { id }
+            | Self::OneDrive { id }
+            | Self::Ftp { id, .. }
+            | Self::Smb { id, .. }
+            | Self::WebDav { id, .. } => id,
+        };
+        let base = id.clone();
+        let mut suffix = 2;
+        while listed.contains(id.as_str()) || old.is_some_and(|old| old.id() == id) {
+            *id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+    }
+
     pub fn slug(&self) -> &str {
         match self {
             Self::Custom { .. } => "",
@@ -597,7 +598,10 @@ impl Remote {
     }
 
     pub fn generate_id() -> String {
-        format!("ludusavi-{}", chrono::Utc::now().timestamp())
+        use std::hash::{BuildHasher, RandomState};
+
+        let suffix = RandomState::new().hash_one(()) as u32;
+        format!("ludusavi-{}-{suffix:08x}", chrono::Utc::now().timestamp())
     }
 }
 
@@ -738,6 +742,110 @@ impl std::str::FromStr for WebDavProvider {
     }
 }
 
+/// Keep using the same Rclone executable and arguments for the whole attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSetup {
+    app: App,
+    old: Option<Remote>,
+    pub new: Remote,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteCreation {
+    remote: Remote,
+    /// The remotes that Rclone listed before this attempt chose its ID.
+    listed: Option<HashSet<String>>,
+    pub result: Result<(), CommandError>,
+}
+
+impl RemoteSetup {
+    pub fn new(config: &Config, new: Remote) -> Self {
+        Self {
+            app: config.apps.rclone.clone(),
+            old: config.cloud.remote.clone(),
+            new,
+        }
+    }
+
+    pub fn create(&self, cancel: &AtomicBool) -> RemoteCreation {
+        let mut rclone = Rclone::new(self.app.clone(), self.new.clone());
+        let mut listed = None;
+        let result = if self.new.needs_configuration() {
+            rclone.list_remotes(Some(cancel)).and_then(|before| {
+                rclone.remote.choose_id(&before, self.old.as_ref());
+                listed = Some(before);
+                rclone.configure_remote(cancel)
+            })
+        } else {
+            Ok(())
+        };
+        RemoteCreation {
+            remote: rclone.remote,
+            listed,
+            result,
+        }
+    }
+
+    /// A successful save commits the replacement. Return false for a cancellation.
+    pub fn commit(&self, config: &mut Config, created: &RemoteCreation, cancel: &AtomicBool) -> Result<bool, Error> {
+        // Prepare first, so that the last cancellation check comes right before the save.
+        let mut updated = config.clone();
+        updated.cloud.remote = Some(created.remote.clone());
+        if cancel.load(Ordering::Relaxed) && !matches!(created.result, Err(CommandError::Unstopped { .. })) {
+            return Ok(false);
+        }
+        created.result.clone().map_err(Error::UnableToConfigureCloud)?;
+
+        updated.save_atomically().map_err(|e| Error::UnableToSaveCloudConfig {
+            path: Config::path(),
+            why: e.to_string(),
+        })?;
+        *config = updated;
+        Ok(true)
+    }
+
+    /// Clean up the old remote after commit, or roll back only this attempt before commit.
+    /// Return an error to report when the rollback was skipped because remotes went missing.
+    pub fn finish(self, created: RemoteCreation, committed: bool) -> Option<Error> {
+        // A Custom remote can reuse the old remote's name.
+        if self.old.as_ref().is_some_and(|old| old.id() == created.remote.id()) {
+            return None;
+        }
+        if committed {
+            if let Some(old) = self.old.filter(Remote::needs_configuration) {
+                Rclone::new(self.app, old).delete_remote();
+            }
+            return None;
+        }
+
+        // Roll back only a remote that this attempt added, and only while Rclone's config looks intact.
+        let before = created.listed?;
+        let id = created.remote.id().to_string();
+        if matches!(created.result, Err(CommandError::Unstopped { .. })) {
+            log::warn!("Not removing Rclone remote {id} while Rclone may still be running");
+            return None;
+        }
+        let rclone = Rclone::new(self.app, created.remote);
+        match rclone.list_remotes(None) {
+            Ok(now) if !before.is_subset(&now) => {
+                // Rclone may have been stopped while saving its config, which it does by renaming it away
+                // first. Changing it now could replace the user's remotes, so leave it as it is.
+                let mut missing: Vec<_> = before.difference(&now).cloned().collect();
+                missing.sort();
+                log::warn!(
+                    "Not removing Rclone remote {id}, because Rclone no longer lists {missing:?}. \
+                     Its config may be missing or incomplete; a backup may be next to it as rclone.conf.old*"
+                );
+                return Some(Error::CloudRollbackSkipped { missing });
+            }
+            Ok(now) if now.contains(&id) => rclone.delete_remote(),
+            Ok(_) => {}
+            Err(e) => log::warn!("Not removing Rclone remote {id}, because Rclone couldn't list remotes: {e:?}"),
+        }
+        None
+    }
+}
+
 pub struct Rclone {
     app: App,
     remote: Remote,
@@ -767,18 +875,38 @@ impl Rclone {
         collected
     }
 
-    fn run(&self, args: &[String], success: &[i32], privacy: Privacy) -> Result<CommandOutput, CommandError> {
+    fn run(
+        &self,
+        args: &[String],
+        success: &[i32],
+        privacy: Privacy,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<CommandOutput, CommandError> {
         let args = self.args(args);
         let args: Vec<_> = args.iter().map(|x| x.as_str()).collect();
-        run_command(self.app.path.raw(), &args, success, privacy)
+        run_command(self.app.path.raw(), &args, success, privacy, cancel)
     }
 
-    fn obscure(&self, credential: &str) -> Result<String, CommandError> {
-        let out = self.run(&["obscure".to_string(), credential.to_string()], &[0], Privacy::Private)?;
+    fn list_remotes(&self, cancel: Option<&AtomicBool>) -> Result<HashSet<String>, CommandError> {
+        let out = self.run(&["listremotes".into()], &[0], Privacy::Public, cancel)?;
+        Ok(out
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_suffix(':').map(str::to_owned))
+            .collect())
+    }
+
+    fn obscure(&self, credential: &str, cancel: &AtomicBool) -> Result<String, CommandError> {
+        let out = self.run(
+            &["obscure".to_string(), credential.to_string()],
+            &[0],
+            Privacy::Private,
+            Some(cancel),
+        )?;
         Ok(out.stdout)
     }
 
-    pub fn configure_remote(&self) -> Result<(), CommandError> {
+    fn configure_remote(&self, cancel: &AtomicBool) -> Result<(), CommandError> {
         if !self.remote.needs_configuration() {
             return Ok(());
         }
@@ -794,15 +922,15 @@ impl Rclone {
             | Remote::OneDrive { .. } => {}
             Remote::Ftp { password, .. } => {
                 privacy = Privacy::Private;
-                *password = self.obscure(password)?;
+                *password = self.obscure(password, cancel)?;
             }
             Remote::Smb { password, .. } => {
                 privacy = Privacy::Private;
-                *password = self.obscure(password)?;
+                *password = self.obscure(password, cancel)?;
             }
             Remote::WebDav { password, .. } => {
                 privacy = Privacy::Private;
-                *password = self.obscure(password)?;
+                *password = self.obscure(password, cancel)?;
             }
         }
 
@@ -817,7 +945,17 @@ impl Rclone {
             args.extend(config_args);
         }
 
-        self.run(&args, &[0], privacy)?;
+        let output = self.run(&args, &[0], privacy, Some(cancel))?;
+        // Rclone may exit successfully and print the new section even when it couldn't save it.
+        if !self.list_remotes(Some(cancel))?.contains(remote.id()) {
+            return Err(CommandError::Exited {
+                program: self.app.path.raw().to_string(),
+                args: args[..4].to_vec(),
+                code: output.code,
+                stdout: None,
+                stderr: (!output.stderr.is_empty()).then_some(output.stderr),
+            });
+        }
         Ok(())
     }
 
@@ -828,8 +966,22 @@ impl Rclone {
 
         let args = vec!["config".to_string(), "delete".to_string(), self.remote.id().to_string()];
 
-        self.run(&args, &[0], Privacy::Public)?;
+        self.run(&args, &[0], Privacy::Public, None)?;
         Ok(())
+    }
+
+    /// Delete this remote, and warn if Rclone still lists it afterwards, since it exits 0 when it can't save.
+    fn delete_remote(&self) {
+        if let Err(e) = self.unconfigure_remote() {
+            log::warn!("Unable to remove Rclone remote: {e:?}");
+        }
+        match self.list_remotes(None) {
+            Ok(listed) if listed.contains(self.remote.id()) => {
+                log::warn!("Unable to remove Rclone remote: {} is still listed", self.remote.id());
+            }
+            Err(e) => log::warn!("Unable to remove Rclone remote: could not verify deletion: {e:?}"),
+            Ok(_) => {}
+        }
     }
 
     // Rclone combines include rules and lets filter rules reset earlier ones.
@@ -1519,7 +1671,7 @@ backups:
             std::env::current_exe().unwrap().to_string_lossy().to_string(),
             vec![
                 "--exact".to_string(),
-                "cloud::tests::fake_rclone".to_string(),
+                "testing::fake_rclone".to_string(),
                 format!("fake-rclone={mode}"),
             ],
         )
@@ -1539,51 +1691,6 @@ backups:
                 return (events, outcome);
             }
         }
-    }
-
-    /// Stand-in for Rclone in tests that need a real child process.
-    /// This does nothing unless `launch_fake_rclone` runs it.
-    #[test]
-    fn fake_rclone() {
-        use std::io::Write;
-
-        let Some(mode) = std::env::args().find_map(|x| x.strip_prefix("fake-rclone=").map(str::to_string)) else {
-            return;
-        };
-
-        // The test harness only captures the print macros, so this goes straight to stderr.
-        let mut stderr = std::io::stderr();
-        match mode.as_str() {
-            "silent" => {}
-            "partial" => {
-                let _ = write!(stderr, r#"{{"msg":"Copied (new)","#);
-            }
-            "success" => {
-                // Write everything at once and exit before it can all be read.
-                let output: String = (0..1000)
-                    .map(|i| format!("{{\"msg\":\"Copied (new)\",\"object\":\"{i}.txt\"}}\n"))
-                    .collect();
-                let _ = stderr.write_all(output.as_bytes());
-                std::process::exit(0);
-            }
-            "failure" => {
-                let _ = writeln!(
-                    stderr,
-                    r#"{{"level":"error","msg":"Failed to copy: permission denied","object":"a.txt"}}"#
-                );
-                std::process::exit(1);
-            }
-            "loud-stdout" => {
-                let mut stdout = std::io::stdout();
-                for i in 0..2048 {
-                    let _ = writeln!(stdout, "stdout-line-{i:04}-{}", "x".repeat(120));
-                }
-                let _ = stdout.flush();
-                std::process::exit(1);
-            }
-            _ => panic!("Unknown mode: {mode}"),
-        }
-        std::thread::sleep(Duration::from_secs(60));
     }
 
     #[test]
@@ -1651,7 +1758,7 @@ backups:
         // Stand in for a process that doesn't exit after being killed.
         let mut process = launch_fake_rclone("silent");
         let start = std::time::Instant::now();
-        let error = RcloneProcess::wait_for_exit(&mut process.child, Duration::from_millis(200)).unwrap_err();
+        let error = crate::prelude::wait_for_exit(&mut process.child, Duration::from_millis(200)).unwrap_err();
         assert_eq!(std::io::ErrorKind::TimedOut, error.kind());
         assert!(start.elapsed() < Duration::from_secs(10));
 
@@ -1817,8 +1924,30 @@ backups:
         );
 
         // Custom remote needs_configuration() == false, so configure/unconfigure are no-ops.
-        assert!(rclone.configure_remote().is_ok());
+        assert!(rclone.configure_remote(&AtomicBool::new(false)).is_ok());
         assert!(rclone.unconfigure_remote().is_ok());
+    }
+
+    #[test]
+    fn choosing_a_remote_id_skips_unlisted_old_id_and_taken_suffixes() {
+        let old = Remote::Box { id: "a".into() };
+        let mut new = old.clone();
+        new.choose_id(&HashSet::from(["a-2".into(), "a-3".into()]), Some(&old));
+        assert_eq!("a-4", new.id());
+    }
+
+    #[test]
+    fn generated_remote_ids_differ_in_the_same_second() {
+        let pattern = regex::Regex::new(r"^ludusavi-([0-9]+)-[0-9a-f]{8}$").unwrap();
+        let mut first = Remote::generate_id();
+        loop {
+            let second = Remote::generate_id();
+            if pattern.captures(&first).unwrap()[1] == pattern.captures(&second).unwrap()[1] {
+                assert_ne!(first, second);
+                break;
+            }
+            first = second;
+        }
     }
 
     #[test]

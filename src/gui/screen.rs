@@ -745,21 +745,30 @@ pub fn other<'a>(
                         )
                         .push(
                             Container::new({
-                                let mut column = Column::new().spacing(5).push(
-                                    Row::new()
-                                        .spacing(20)
-                                        .align_y(Alignment::Center)
-                                        .push(text(TRANSLATOR.rclone_label()).width(70))
-                                        .push(histories.input(UndoSubject::RcloneExecutable))
+                                let row = Row::new()
+                                    .spacing(20)
+                                    .align_y(Alignment::Center)
+                                    .push(text(TRANSLATOR.rclone_label()).width(70));
+                                // Setup keeps using the Rclone settings it started with, so freeze them until it ends.
+                                let row = if matches!(operation, Operation::ConfigureCloud { .. }) {
+                                    row.push(text(config.apps.rclone.path.render()).width(Length::Fill))
+                                        .push(text(config.apps.rclone.arguments.clone()).width(Length::Fill))
+                                } else {
+                                    row.push(histories.input(UndoSubject::RcloneExecutable))
                                         .push_if(!is_rclone_valid, || {
                                             Icon::Error.text().width(Length::Shrink).class(style::Text::Failure)
                                         })
                                         .push(button::choose_file(BrowseFileSubject::RcloneExecutable, modifiers))
-                                        .push(histories.input(UndoSubject::RcloneArguments)),
-                                );
+                                        .push(histories.input(UndoSubject::RcloneArguments))
+                                };
+                                let mut column = Column::new().spacing(5).push(row);
 
-                                if is_rclone_valid {
-                                    let choice: RemoteChoice = config.cloud.remote.as_ref().into();
+                                if is_rclone_valid || matches!(operation, Operation::ConfigureCloud { .. }) {
+                                    let remote = match operation {
+                                        Operation::ConfigureCloud { setup, .. } => Some(&setup.new),
+                                        _ => config.cloud.remote.as_ref(),
+                                    };
+                                    let choice: RemoteChoice = remote.into();
                                     column = column
                                         .push({
                                             let mut row = Row::new()
@@ -779,15 +788,17 @@ pub fn other<'a>(
                                                     )
                                                 });
 
-                                            if let Some(Remote::Custom { .. }) = &config.cloud.remote {
+                                            if let Operation::ConfigureCloud { cancelling, .. } = operation {
+                                                row = row.push(button::cancel_cloud_setup(*cancelling));
+                                            }
+
+                                            if let Some(Remote::Custom { .. }) = remote {
                                                 row = row
                                                     .push(text(TRANSLATOR.remote_name_label()))
                                                     .push(histories.input(UndoSubject::CloudRemoteId));
                                             }
 
-                                            if let Some(description) =
-                                                config.cloud.remote.as_ref().and_then(|x| x.description())
-                                            {
+                                            if let Some(description) = remote.and_then(|x| x.description()) {
                                                 row = row.push(text(description));
                                             }
 

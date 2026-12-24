@@ -74,6 +74,7 @@ unable-to-browse-file-system = Error: Unable to browse on your system.
 unable-to-open-directory = Error: Unable to open directory:
 unable-to-open-url = Error: Unable to open URL:
 unable-to-configure-cloud = Unable to configure cloud.
+cloud-rollback-skipped = Rclone no longer lists these previously configured remotes: {$remotes}. Ludusavi did not attempt to roll back the new remote, because Rclone's configuration may be missing or incomplete. The original configuration might be recoverable from a backup that Rclone may have left next to it, named like rclone.conf.old123456.
 unable-to-synchronize-with-cloud = Unable to synchronize with cloud.
 cloud-synchronize-conflict = Your local and cloud backups are in conflict. Perform an upload or download to resolve this.
 
