@@ -1,3 +1,8 @@
+## v0.32.1 (2026-12-24)
+
+* Fixed:
+  * Compilation failure on Linux when building with `Cargo.lock`.
+
 ## v0.32.0 (2026-12-24)
 
 * Added:

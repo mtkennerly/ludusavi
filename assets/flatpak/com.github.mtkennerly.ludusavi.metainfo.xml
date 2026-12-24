@@ -53,11 +53,12 @@
     </keywords>
     <screenshots>
         <screenshot type="default">
-            <image type="source">https://raw.githubusercontent.com/mtkennerly/ludusavi/v0.32.0/docs/sample-gui-linux.png</image>
+            <image type="source">https://raw.githubusercontent.com/mtkennerly/ludusavi/v0.32.1/docs/sample-gui-linux.png</image>
             <caption>Graphical user interface</caption>
         </screenshot>
     </screenshots>
     <releases>
+        <release version="0.32.1" date="2026-12-24"/>
         <release version="0.32.0" date="2026-12-24"/>
         <release version="0.31.0" date="2026-04-04"/>
         <release version="0.30.0" date="2025-11-09"/>
