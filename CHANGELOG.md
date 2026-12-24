@@ -52,6 +52,8 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/677))
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.
     ([Contributed by ChrisJr404](https://github.com/mtkennerly/ludusavi/pull/645))
+  * CLI: In `--api` mode, the `backup` and `restore` commands now output a `failed` field on failed games.
+  * CLI: Global `--no-interactive` option to disable interactive prompts and fail if one would be needed.
 * Fixed:
   * If any save file or registry key fails to back up while previous backups already exist,
     then Ludusavi now leaves the existing backups in place and discards the incomplete backup.
@@ -74,9 +76,10 @@
     Ludusavi now validates the backup before restoring and verifies the restored files afterward.
     Validating backups also now checks zip checksums.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/696))
-  * Validating a zip differential backup that only recorded file deletions would falsely report it as invalid.
+  * Validating a zip differential backup that only recorded file or registry deletions would falsely report it as invalid.
   * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
-  * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) as downgraded.
+  * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) and games with backup redirects as downgraded.
+  * Backups of games affected by a restore redirect could falsely report the redirected path as removed and create unnecessary differential backups.
   * Rclone sync did not work when the `RCLONE_PROGRESS` environment variable was set.
     ([Contributed by bm1016bm-svg](https://github.com/mtkennerly/ludusavi/pull/635))
   * Choosing to upload during a cloud conflict when backing up specific games
@@ -134,6 +137,7 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/692))
   * GUI: Updating games during a restore scan used the Backup screen's sort order instead of the Restore screen's.
   * GUI: Active games were not shown in the progress popup while validating backups.
+  * GUI: Backing up or restoring a subset of games could report an error if an unrelated game in the list had failed in an earlier run.
   * GUI: The scan elapsed timer could display negative values when crossing UTC midnight.
   * GUI: On Windows, a console window no longer briefly flashes when the application starts.
   * GUI: The window now appears more quickly when the application starts.
@@ -156,8 +160,13 @@
     including the `ludusavi gui` command.
   * When several backed up files would be restored to the same path, such as because of redirects,
     Ludusavi now restores only one of them and skips the others.
-  * Loading the primary manifest is faster after the first load.
-    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/661))
+  * Startup and CLI commands are faster due to caching the primary manifest,
+    skipping unused manifest/title-lookup work, and skipping teardown before CLI exit.
+    (Contributed by beallio in
+    [#661](https://github.com/mtkennerly/ludusavi/pull/661),
+    [#699](https://github.com/mtkennerly/ludusavi/pull/699),
+    [#703](https://github.com/mtkennerly/ludusavi/pull/703),
+    [#704](https://github.com/mtkennerly/ludusavi/pull/704))
   * By default, the primary manifest is now downloaded from
     `https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/refs/heads/data/data/manifest.yaml`
     instead of
@@ -166,6 +175,8 @@
   * When the config file is invalid, the application now asks whether to initialize default settings or exit.
     Previously, the GUI would automatically reset to default, and the CLI would automatically abort.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/684))
+  * Title normalization now treats `&` and `and` as equivalent when surrounded by spaces.
+    ([Contributed by eyJhb](https://github.com/mtkennerly/ludusavi/pull/702))
 
 ## v0.31.0 (2026-04-04)
 

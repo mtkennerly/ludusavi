@@ -1,7 +1,35 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::{
     lang::TRANSLATOR,
     prelude::{Error, SyncDirection},
 };
+
+static INTERACTIVE: AtomicBool = AtomicBool::new(true);
+
+pub fn set_interactive(value: bool) {
+    INTERACTIVE.store(value, Ordering::Relaxed);
+}
+
+pub fn is_interactive() -> bool {
+    INTERACTIVE.load(Ordering::Relaxed)
+}
+
+fn ensure_interactive(gui: bool) -> Result<(), Error> {
+    if !is_interactive() {
+        return Err(Error::CliUnableToRequestConfirmation);
+    }
+
+    if !gui {
+        use std::io::IsTerminal;
+
+        if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            return Err(Error::CliUnableToRequestConfirmation);
+        }
+    }
+
+    Ok(())
+}
 
 /// GUI looks nicer with an extra empty line as separator, but for terminals a single
 /// newline is sufficient
@@ -55,7 +83,21 @@ pub fn alert_with_error(games: &[String], gui: bool, force: bool, msg: &str, err
     )
 }
 
+fn confirm_reset_config_buttons(exit: String, defaults: String) -> rfd::MessageButtons {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        // Windows TaskDialog and macOS NSAlert treat the first button as the default (Enter),
+        // while Escape/close maps to Cancel rather than the second custom button.
+        rfd::MessageButtons::OkCancelCustom(exit, defaults)
+    } else {
+        // rfd's GTK3 backend assigns GTK_RESPONSE_CANCEL to the second button,
+        // which GTK triggers on Escape; keep the safe Exit action on Cancel.
+        rfd::MessageButtons::OkCancelCustom(defaults, exit)
+    }
+}
+
 pub fn confirm_reset_config(gui: bool, msg: &str) -> Result<bool, Error> {
+    ensure_interactive(gui)?;
+
     let defaults = TRANSLATOR.reset_all_settings_button();
     let exit = TRANSLATOR.exit_button();
 
@@ -65,7 +107,7 @@ pub fn confirm_reset_config(gui: bool, msg: &str) -> Result<bool, Error> {
                 .set_title(TRANSLATOR.app_name())
                 .set_description(msg)
                 .set_level(rfd::MessageLevel::Warning)
-                .set_buttons(rfd::MessageButtons::OkCancelCustom(exit, defaults.clone()))
+                .set_buttons(confirm_reset_config_buttons(exit, defaults.clone()))
                 .show(),
             rfd::MessageDialogResult::Custom(raw) if raw == defaults
         );
@@ -94,7 +136,7 @@ pub fn confirm_reset_config(gui: bool, msg: &str) -> Result<bool, Error> {
 
 pub fn alert(games: &[String], gui: bool, force: bool, msg: &str) -> Result<(), Error> {
     log::debug!("Showing alert to user (GUI={}, force={}): {}", gui, force, msg);
-    if gui {
+    if gui && is_interactive() {
         rfd::MessageDialog::new()
             .set_title(title(games))
             .set_description(msg)
@@ -102,10 +144,14 @@ pub fn alert(games: &[String], gui: bool, force: bool, msg: &str) -> Result<(), 
             .set_buttons(rfd::MessageButtons::Ok)
             .show();
         Ok(())
+    } else if gui {
+        eprintln!("{msg}");
+        Ok(())
     } else if !force {
         // TODO: Dialoguer doesn't have an alert type.
         // https://github.com/console-rs/dialoguer/issues/287
         println!("{msg}");
+        ensure_interactive(false)?;
         pause()
     } else {
         println!("{msg}");
@@ -147,6 +193,8 @@ pub fn confirm(games: &[String], gui: bool, force: bool, preview: bool, msg: &st
     if force || preview {
         return Ok(true);
     }
+
+    ensure_interactive(gui)?;
 
     if gui {
         let choice = match rfd::MessageDialog::new()
@@ -207,6 +255,8 @@ pub fn ask_cloud_conflict(
     if force || preview {
         return Ok(None);
     }
+
+    ensure_interactive(gui)?;
 
     if gui {
         let choice = match rfd::MessageDialog::new()
@@ -326,5 +376,66 @@ mod tests {
         assert_eq!(None, parse_response(&TRANSLATOR.ignore_button()));
         assert_eq!(None, parse_response("Something else"));
         assert_eq!(None, parse_response(""));
+    }
+
+    #[test]
+    fn no_interactive_blocks_prompts_and_suppresses_gui_alerts() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                set_interactive(true);
+            }
+        }
+
+        set_interactive(false);
+        let _guard = ResetGuard;
+
+        assert_eq!(
+            Err(Error::CliUnableToRequestConfirmation),
+            confirm_reset_config(false, "Reset?")
+        );
+        assert_eq!(
+            Err(Error::CliUnableToRequestConfirmation),
+            confirm_reset_config(true, "Reset?")
+        );
+        assert_eq!(
+            Err(Error::CliUnableToRequestConfirmation),
+            confirm(&[], false, false, false, "Proceed?")
+        );
+        assert_eq!(
+            Err(Error::CliUnableToRequestConfirmation),
+            confirm(&[], true, false, false, "Proceed?")
+        );
+        assert_eq!(
+            Err(Error::CliUnableToRequestConfirmation),
+            ask_cloud_conflict(&[], false, false, false)
+        );
+        assert_eq!(
+            Err(Error::CliUnableToRequestConfirmation),
+            ask_cloud_conflict(&[], true, false, false)
+        );
+        assert_eq!(
+            Err(Error::CliUnableToRequestConfirmation),
+            alert(&[], false, false, "Pause?")
+        );
+        assert_eq!(Ok(()), alert(&[], true, false, "Fallback to stderr"));
+        assert_eq!(Ok(true), confirm(&[], true, true, false, "Forced"));
+        assert_eq!(Ok(None), ask_cloud_conflict(&[], true, false, true));
+    }
+
+    #[test]
+    fn confirm_reset_config_buttons_keep_safe_exit_on_platform_default_or_cancel() {
+        let buttons = confirm_reset_config_buttons("Exit".to_string(), "Reset".to_string());
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            assert!(matches!(
+                buttons,
+                rfd::MessageButtons::OkCancelCustom(ok, cancel) if ok == "Exit" && cancel == "Reset"
+            ));
+        } else {
+            assert!(matches!(
+                buttons,
+                rfd::MessageButtons::OkCancelCustom(ok, cancel) if ok == "Reset" && cancel == "Exit"
+            ));
+        }
     }
 }

@@ -147,6 +147,14 @@ fn fake_rclone() {
             );
             std::process::exit(1);
         }
+        "loud-stdout" => {
+            let mut stdout = std::io::stdout();
+            for i in 0..2048 {
+                let _ = writeln!(stdout, "stdout-line-{i:04}-{}", "x".repeat(120));
+            }
+            let _ = stdout.flush();
+            std::process::exit(1);
+        }
         _ => panic!("Unknown mode: {mode}"),
     }
     std::thread::sleep(Duration::from_secs(60));

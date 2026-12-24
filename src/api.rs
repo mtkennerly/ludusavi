@@ -137,7 +137,7 @@ impl Ludusavi {
         }
 
         let games_specified = !games.is_empty();
-        let games = evaluate_games(self.manifest.primary_titles(), games, &self.title_finder)?;
+        let games = evaluate_games(|| self.manifest.primary_titles(), games, &self.title_finder)?;
 
         let mut duplicate_detector = DuplicateDetector::default();
         let launchers = Launchers::scan(&roots, &self.manifest, &games, &self.title_finder, None);
@@ -343,7 +343,7 @@ impl Ludusavi {
         let backup_id = backup.as_ref().map(|x| BackupId::Named(x.clone()));
 
         let games_specified = !games.is_empty();
-        let games = evaluate_games(self.layout.restorable_game_set(), games, &self.title_finder)?;
+        let games = evaluate_games(|| self.layout.restorable_game_set(), games, &self.title_finder)?;
 
         let prefix_candidates =
             semantic::PrefixCandidates::scan(&self.config, &self.manifest, &self.title_finder, &games);
@@ -480,7 +480,7 @@ impl Ludusavi {
         let mut reporter = report::Reporter::json();
         reporter.suppress_overall();
 
-        let games = evaluate_games(self.layout.restorable_game_set(), games, &self.title_finder)?;
+        let games = evaluate_games(|| self.layout.restorable_game_set(), games, &self.title_finder)?;
 
         let info: Vec<_> = games
             .par_iter()
@@ -611,35 +611,13 @@ pub mod parameters {
 }
 
 fn evaluate_games(
-    default: BTreeSet<String>,
+    default: impl FnOnce() -> BTreeSet<String>,
     requested: Vec<String>,
     title_finder: &TitleFinder,
 ) -> Result<Vec<String>, Error> {
-    if requested.is_empty() {
-        return Ok(default.into_iter().collect());
-    }
-
-    let mut valid = BTreeSet::new();
-    let mut invalid = BTreeSet::new();
-
-    for game in requested {
-        match title_finder.find_one_by_name(&game) {
-            Some(found) => {
-                valid.insert(found);
-            }
-            None => {
-                invalid.insert(game);
-            }
-        }
-    }
-
-    if !invalid.is_empty() {
-        return Err(Error::CliUnrecognizedGames {
-            games: invalid.into_iter().collect(),
-        });
-    }
-
-    Ok(valid.into_iter().collect())
+    title_finder
+        .evaluate_games(default, requested)
+        .map_err(|games| Error::CliUnrecognizedGames { games })
 }
 
 #[cfg(test)]
@@ -704,25 +682,23 @@ mod tests {
         let config = Config::default();
         let finder = TitleFinder::new(&config, &manifest, BTreeSet::new());
 
+        let unused = || -> BTreeSet<String> { panic!("named requests should not build the default set") };
+
         assert_eq!(
             Ok(vec![s("Alpha"), s("Beta")]),
-            evaluate_games(btree_set! { s("Beta"), s("Alpha") }, vec![], &finder),
+            evaluate_games(|| btree_set! { s("Beta"), s("Alpha") }, vec![], &finder),
         );
 
         assert_eq!(
             Ok(vec![s("Alpha"), s("Beta")]),
-            evaluate_games(BTreeSet::new(), vec![s("Alpha Alias"), s("Alpha"), s("Beta")], &finder,),
+            evaluate_games(unused, vec![s("Alpha Alias"), s("Alpha"), s("Beta")], &finder),
         );
 
         assert_eq!(
             Err(Error::CliUnrecognizedGames {
                 games: vec![s("Missing A"), s("Missing Z")],
             }),
-            evaluate_games(
-                BTreeSet::new(),
-                vec![s("Missing Z"), s("Alpha"), s("Missing A")],
-                &finder,
-            ),
+            evaluate_games(unused, vec![s("Missing Z"), s("Alpha"), s("Missing A")], &finder),
         );
     }
 

@@ -619,41 +619,41 @@ pub fn other<'a>(
                                 )))
                                 .push(Row::new().spacing(5).align_y(Alignment::Center).push(checkbox(
                                     TRANSLATOR.automatic_backup_enabled(),
-                                    config.backup.automatic.enabled,
-                                    Message::config(config::Event::AutomaticBackupEnabled),
+                                    config.backup.watch.enable,
+                                    Message::config(config::Event::WatchEnabled),
                                 )))
-                                .push_if(config.backup.automatic.enabled, || {
+                                .push_if(config.backup.watch.enable, || {
                                     Row::new()
                                         .padding(padding::left(29))
                                         .spacing(20)
                                         .height(30)
                                         .align_y(Alignment::Center)
                                         .push(number_input(
-                                            config.backup.automatic.poll_interval as i32,
+                                            config.backup.watch.poll_interval.get() as i32,
                                             TRANSLATOR.automatic_backup_poll_interval(),
-                                            config::AutomaticBackup::POLL_INTERVAL_RANGE,
-                                            Message::config(|x| config::Event::AutomaticBackupPollInterval(x as u64)),
+                                            config::Watch::POLL_INTERVAL_RANGE,
+                                            Message::config(|x| config::Event::WatchPollInterval(x as u64)),
                                         ))
                                         .push(number_input(
-                                            config.backup.automatic.exit_delay as i32,
+                                            config.backup.watch.exit_delay as i32,
                                             TRANSLATOR.automatic_backup_exit_delay(),
-                                            config::AutomaticBackup::EXIT_DELAY_RANGE,
-                                            Message::config(|x| config::Event::AutomaticBackupExitDelay(x as u64)),
+                                            config::Watch::EXIT_DELAY_RANGE,
+                                            Message::config(|x| config::Event::WatchExitDelay(x as u64)),
                                         ))
                                 })
-                                .push_if(config.backup.automatic.enabled, || {
+                                .push_if(config.backup.watch.enable, || {
                                     Row::new()
                                         .padding(padding::left(29))
                                         .spacing(5)
                                         .align_y(Alignment::Center)
                                         .push(checkbox(
                                             TRANSLATOR.automatic_backup_notifications(),
-                                            config.backup.automatic.notifications,
-                                            Message::config(config::Event::AutomaticBackupNotifications),
+                                            config.backup.watch.notifications,
+                                            Message::config(config::Event::WatchNotifications),
                                         ))
                                 })
                                 .push_if(
-                                    config.backup.automatic.enabled
+                                    config.backup.watch.enable
                                         && !*crate::prelude::FLATPAK
                                         && watch_status.has_display_info(),
                                     || {

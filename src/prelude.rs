@@ -44,9 +44,14 @@ pub const INVALID_FILE_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>
 
 pub static STEAM_DECK: LazyLock<bool> =
     LazyLock::new(|| Os::HOST == Os::Linux && StrictPath::new("/home/deck".to_string()).exists());
+pub static FLATPAK_ID: LazyLock<Option<String>> = LazyLock::new(|| {
+    (Os::HOST == Os::Linux)
+        .then(|| std::env::var("FLATPAK_ID").ok())
+        .flatten()
+        .filter(|id| !id.trim().is_empty())
+});
 pub static FLATPAK: LazyLock<bool> = LazyLock::new(|| {
-    Os::HOST == Os::Linux
-        && (std::env::var_os("FLATPAK_ID").is_some() || StrictPath::new("/.flatpak-info".to_string()).exists())
+    Os::HOST == Os::Linux && (FLATPAK_ID.is_some() || StrictPath::new("/.flatpak-info".to_string()).exists())
 });
 pub static OS_USERNAME: LazyLock<String> = LazyLock::new(whoami::username);
 
@@ -63,7 +68,11 @@ const ENV_THREADS: &str = "LUDUSAVI_THREADS";
 pub const ENV_LINUX_APP_ID: &str = "LUDUSAVI_LINUX_APP_ID";
 
 pub fn linux_app_id() -> String {
-    std::env::var(ENV_LINUX_APP_ID).unwrap_or_else(|_| LINUX_APP_ID.to_string())
+    std::env::var(ENV_LINUX_APP_ID)
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| FLATPAK_ID.clone())
+        .unwrap_or_else(|| LINUX_APP_ID.to_string())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -213,7 +222,7 @@ fn macos_app_bundle_parent(exe_dir: &StrictPath) -> Option<StrictPath> {
     exe_dir.parent()?.parent()?.parent()
 }
 
-fn portable_app_dir(exe: &StrictPath, check_macos_bundle: bool) -> Option<StrictPath> {
+fn portable_app_dir_direct(exe: &StrictPath, check_macos_bundle: bool) -> Option<StrictPath> {
     let exe_dir = exe.parent()?;
     if exe_dir.joined(PORTABLE_FLAG_FILE_NAME).exists() {
         return Some(exe_dir);
@@ -227,6 +236,19 @@ fn portable_app_dir(exe: &StrictPath, check_macos_bundle: bool) -> Option<Strict
     }
 
     None
+}
+
+fn portable_app_dir(exe: &StrictPath, check_macos_bundle: bool) -> Option<StrictPath> {
+    if let Some(dir) = portable_app_dir_direct(exe, check_macos_bundle) {
+        return Some(dir);
+    }
+
+    let resolved = StrictPath::new(exe.interpret().ok()?);
+    if resolved == *exe {
+        return None;
+    }
+
+    portable_app_dir_direct(&resolved, check_macos_bundle)
 }
 
 pub fn app_dir() -> StrictPath {
@@ -642,6 +664,34 @@ mod tests {
         root.joined(PORTABLE_FLAG_FILE_NAME).write_with_content("").unwrap();
 
         assert_eq!(portable_app_dir(&exe, true), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_app_dir_follows_symlink_to_macos_app_bundle() {
+        let (_tmp, root) = temp_root();
+        let portable_root = root.joined("portable");
+        let macos_dir = portable_root.joined("Ludusavi.app/Contents/MacOS");
+        macos_dir.create_dirs().unwrap();
+        let real_exe = macos_dir.joined("Ludusavi");
+        real_exe.write_with_content("").unwrap();
+        portable_root
+            .joined(PORTABLE_FLAG_FILE_NAME)
+            .write_with_content("")
+            .unwrap();
+
+        let bin_dir = root.joined("bin");
+        bin_dir.create_dirs().unwrap();
+        let link_exe = bin_dir.joined("ludusavi");
+        std::os::unix::fs::symlink(real_exe.as_std_path_buf().unwrap(), link_exe.as_std_path_buf().unwrap()).unwrap();
+
+        let expected = StrictPath::new(portable_root.interpret().unwrap());
+        assert_eq!(portable_app_dir(&link_exe, true), Some(expected));
+        assert_eq!(portable_app_dir(&link_exe, false), None);
+
+        // A portable flag next to the symlink itself takes precedence over the target.
+        bin_dir.joined(PORTABLE_FLAG_FILE_NAME).write_with_content("").unwrap();
+        assert_eq!(portable_app_dir(&link_exe, true), Some(bin_dir));
     }
 
     #[test]

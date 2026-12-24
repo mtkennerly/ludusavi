@@ -8,7 +8,7 @@ use crate::{
     path::CommonPath,
     prelude::StrictPath,
     resource::{
-        config::{AutomaticBackup, Config, Root},
+        config::{Config, Root, Watch},
         manifest::{Game, GameFileEntry, GameLaunchEntry, Manifest, Os, Store, placeholder},
     },
     scan::{Launchers, SteamShortcut, SteamShortcuts},
@@ -42,7 +42,7 @@ pub struct Monitor {
 
 impl Default for Monitor {
     fn default() -> Self {
-        Self::new(AutomaticBackup::default().exit_delay_duration())
+        Self::new(Watch::default().exit_delay_duration())
     }
 }
 
@@ -68,6 +68,16 @@ impl Monitor {
         self.revision = self.revision.wrapping_add(1);
         self.running.clear();
         self.pending.clear();
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        let prev_running = self.running.len();
+        let prev_pending = self.pending.len();
+        self.running.retain(|game| keep(game));
+        self.pending.retain(|game, _| keep(game));
+        if self.running.len() != prev_running || self.pending.len() != prev_pending {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub fn observe(&mut self, running: BTreeSet<String>, now: Instant) {
@@ -197,6 +207,67 @@ fn is_windows_exe_path(normalized_path: &str) -> bool {
     normalized_path.to_lowercase().ends_with(".exe")
 }
 
+/// Extract the executable path from a Linux Wine/Proton `cmdline` argument.
+/// Wine commonly packs the entire Windows command line (executable plus flags) into `argv[0]`.
+#[cfg(any(target_os = "linux", test))]
+fn extract_wine_cmd_path(arg: &str) -> &str {
+    let mut trimmed = arg.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return &rest[..end];
+        }
+        trimmed = rest;
+    }
+
+    let bytes = trimmed.as_bytes();
+    for i in 0..bytes.len().saturating_sub(3) {
+        if bytes[i] == b'.'
+            && bytes[i + 1].eq_ignore_ascii_case(&b'e')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'x')
+            && bytes[i + 3].eq_ignore_ascii_case(&b'e')
+        {
+            let end = i + 4;
+            if end == bytes.len() || bytes[end].is_ascii_whitespace() {
+                return &trimmed[..end];
+            }
+        }
+    }
+
+    trimmed
+}
+
+/// Determine the Wine `drive_c/` directory for a Linux process from its environment variables.
+/// Returns `None` when the process environment does not specify a Wine prefix (e.g. unreadable `/proc/<pid>/environ`).
+#[cfg(any(target_os = "linux", test))]
+fn linux_wine_drive_c_dir(environ: &[String]) -> Option<String> {
+    let mut compat_data_path = None;
+    let mut home = None;
+
+    for env_entry in environ {
+        if let Some(value) = env_entry.strip_prefix("WINEPREFIX=") {
+            let value = value.trim();
+            if value.starts_with('/') {
+                let key = path_key(&StrictPath::new(value).joined("drive_c"), Os::Linux)?;
+                return Some(as_dir_key(&key));
+            }
+        } else if let Some(value) = env_entry.strip_prefix("STEAM_COMPAT_DATA_PATH=") {
+            let value = value.trim();
+            if value.starts_with('/') {
+                compat_data_path = Some(StrictPath::new(value).joined("pfx"));
+            }
+        } else if let Some(value) = env_entry.strip_prefix("HOME=") {
+            let value = value.trim();
+            if value.starts_with('/') {
+                home = Some(StrictPath::new(value).joined(".wine"));
+            }
+        }
+    }
+
+    let prefix = compat_data_path.or(home)?;
+    let key = path_key(&prefix.joined("drive_c"), Os::Linux)?;
+    Some(as_dir_key(&key))
+}
+
 #[derive(Clone, Debug)]
 struct DirTarget {
     /// Normalized directory path ending with `/`.
@@ -220,8 +291,8 @@ pub struct Index {
     install_dirs: Vec<DirTarget>,
     /// Lowercased install directories -> canonical game name (used on Linux for Wine/Proton matching).
     install_dirs_ci: Vec<DirTarget>,
-    /// Lowercased `<wine-prefix>/drive_c/` directories -> canonical game name (used on Linux for `C:\` Wine paths).
-    wine_drive_c_dirs: Vec<DirTarget>,
+    /// `<wine-prefix>/drive_c/` directories (used on Linux as a fallback for `C:\` Wine paths when `WINEPREFIX` is unavailable).
+    wine_drive_c_dirs: Vec<String>,
     /// Steam App ID -> canonical game name.
     steam_ids: HashMap<u32, String>,
     /// Canonical names of all games that have at least one detection target.
@@ -341,7 +412,7 @@ impl Index {
 
         let mut seen_install_dirs: HashSet<(String, String)> = HashSet::new();
         let mut seen_app_bundles: HashSet<(String, String)> = HashSet::new();
-        let mut seen_wine_prefixes: HashSet<(String, String)> = HashSet::new();
+        let mut seen_wine_prefixes: HashSet<String> = HashSet::new();
 
         for (game_name, game) in manifest.processable_games() {
             if let Some(allowed) = only_games
@@ -480,13 +551,10 @@ impl Index {
                 for prefix in wine_prefixes {
                     let drive_c = prefix.joined("drive_c");
                     if let Some(key) = path_key(&drive_c, host_os) {
-                        let dir_key = as_dir_key(&key.to_lowercase());
-                        if seen_wine_prefixes.insert((dir_key.clone(), game_name.clone())) {
+                        let dir_key = as_dir_key(&key);
+                        if seen_wine_prefixes.insert(dir_key.clone()) {
                             log::trace!("[{game_name}] registered Wine drive_c watch dir: {dir_key}");
-                            index.wine_drive_c_dirs.push(DirTarget {
-                                dir: dir_key,
-                                game: game_name.clone(),
-                            });
+                            index.wine_drive_c_dirs.push(dir_key);
                         }
                     }
                 }
@@ -501,7 +569,7 @@ impl Index {
         index.app_bundles.sort_by_key(|t| std::cmp::Reverse(t.dir.len()));
         index.install_dirs.sort_by_key(|t| std::cmp::Reverse(t.dir.len()));
         index.install_dirs_ci.sort_by_key(|t| std::cmp::Reverse(t.dir.len()));
-        index.wine_drive_c_dirs.sort_by_key(|t| std::cmp::Reverse(t.dir.len()));
+        index.wine_drive_c_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
 
         log::debug!(
             "Built watch index: {} games ({} exact exes, {} app bundles, {} install dirs, {} steam IDs)",
@@ -521,6 +589,10 @@ impl Index {
 
     pub fn watched_game_count(&self) -> usize {
         self.watched_games.len()
+    }
+
+    pub fn contains(&self, game: &str) -> bool {
+        self.watched_games.contains(game)
     }
 
     #[cfg_attr(not(any(windows, target_os = "linux", test)), allow(unused))]
@@ -629,7 +701,7 @@ impl Index {
         }
 
         for arg in cmd {
-            let arg = arg.trim_matches('"');
+            let arg = extract_wine_cmd_path(arg);
             if let Some(rest) = arg
                 .strip_prefix(r"Z:\")
                 .or_else(|| arg.strip_prefix(r"z:\"))
@@ -653,19 +725,26 @@ impl Index {
                 .or_else(|| arg.strip_prefix("C:/"))
                 .or_else(|| arg.strip_prefix("c:/"))
             {
-                let rel = rest.replace('\\', "/").to_lowercase();
+                let rel = rest.replace('\\', "/");
                 let mut arg_matched = false;
-                for target in &self.wine_drive_c_dirs {
-                    let candidate = format!("{}{rel}", target.dir);
-                    for game in self.match_normalized_path(&candidate, true) {
-                        arg_matched = true;
-                        matched.insert(game);
+                let env_drive_c = linux_wine_drive_c_dir(environ);
+                let drive_c_dirs: &[String] = match &env_drive_c {
+                    Some(dir) => std::slice::from_ref(dir),
+                    None => &self.wine_drive_c_dirs,
+                };
+                for drive_c_dir in drive_c_dirs {
+                    let candidate = format!("{drive_c_dir}{rel}");
+                    if let Some(key) = path_key(&StrictPath::new(candidate), Os::Linux) {
+                        for game in self.match_normalized_path(&key, true) {
+                            arg_matched = true;
+                            matched.insert(game);
+                        }
                     }
                 }
                 if !arg_matched {
                     log::trace!("Unmatched Linux Wine C: cmd arg: {arg} (exe={exe:?})");
                 }
-            } else if arg.starts_with('/') && arg.to_lowercase().ends_with(".exe") {
+            } else if arg.starts_with('/') && is_windows_exe_path(arg) {
                 let mut arg_matched = false;
                 if let Some(key) = path_key(&StrictPath::new(arg), Os::Linux) {
                     for game in self.match_normalized_path(&key, true) {
@@ -1274,6 +1353,187 @@ mod tests {
         assert_eq!(
             index.match_linux_process(None, &[r#""c:\games\custom\Game.exe""#.to_string()], &[]),
             vec!["Custom Wine Game"],
+        );
+    }
+
+    #[test]
+    fn index_matches_linux_wine_cmd_with_embedded_args_and_ignores_helpers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let games_json = serde_json::json!([
+            {
+                "gameid": "space-game",
+                "title": "Space Game",
+                "path": "/games/My Game/Game.exe",
+                "prefix": "/prefixes/SpacePfx"
+            }
+        ]);
+        std::fs::write(tmp.path().join("games.json"), games_json.to_string()).unwrap();
+
+        let mut config = Config::default();
+        config.custom_games.push(CustomGame {
+            name: "Exact Exe Game".to_string(),
+            files: vec!["/home/user/save.dat".to_string()],
+            executables: vec!["/games/sub.exe.dir/Exact.exe".to_string()],
+            ..Default::default()
+        });
+        let mut manifest = Manifest::default().with_extensions(&config);
+        manifest.0.insert(
+            "Space Game".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                ..Default::default()
+            },
+        );
+
+        let title_finder = crate::scan::TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let launchers = Launchers::scan(
+            &[Root::new(StrictPath::from(tmp.path()), Store::Faugus)],
+            &manifest,
+            &[],
+            &title_finder,
+            None,
+        );
+        let index = Index::build_inner(
+            Os::Linux,
+            &config,
+            &manifest,
+            &[],
+            &launchers,
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+
+        // Unquoted and quoted Wine argv[0] with embedded flags and spaces in the path.
+        assert_eq!(
+            index.match_linux_process(
+                None,
+                &[r#"Z:\games\My Game\Game.exe -dx11 --other "C:\foo.exe""#.to_string()],
+                &[],
+            ),
+            vec!["Space Game"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &[r#""Z:\games\My Game\Game.exe" -dx11"#.to_string()], &[]),
+            vec!["Space Game"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &[r"Z:\games\sub.exe.dir\Exact.exe -fullscreen".to_string()], &[],),
+            vec!["Exact Exe Game"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &["/games/sub.exe.dir/Exact.exe -dx11".to_string()], &[]),
+            vec!["Exact Exe Game"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &[r#""/games/sub.exe.dir/Exact.exe" -dx11"#.to_string()], &[]),
+            vec!["Exact Exe Game"],
+        );
+
+        // Helper executable with embedded arguments (including `/` in flag values) is still ignored.
+        assert!(
+            index
+                .match_linux_process(
+                    None,
+                    &[r"Z:\games\My Game\UnityCrashHandler64.exe --database=/tmp/crash".to_string()],
+                    &[],
+                )
+                .is_empty()
+        );
+        assert!(
+            index
+                .match_linux_process(
+                    None,
+                    &[r#""Z:\games\My Game\UnityCrashHandler64.exe" --database=/tmp/crash"#.to_string()],
+                    &[],
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn index_scopes_linux_wine_drive_c_matching_by_wineprefix_env() {
+        let mut config = Config::default();
+        config.custom_games.push(CustomGame {
+            name: "Game A".to_string(),
+            files: vec!["/home/user/save_a.dat".to_string()],
+            wine_prefix: vec!["/prefixes/PfxA".to_string()],
+            executables: vec!["/prefixes/PfxA/drive_c/Games/Shared/Play.exe".to_string()],
+            ..Default::default()
+        });
+        config.custom_games.push(CustomGame {
+            name: "Game B".to_string(),
+            files: vec!["/home/user/save_b.dat".to_string()],
+            wine_prefix: vec!["/prefixes/PfxB".to_string()],
+            executables: vec!["/prefixes/PfxB/drive_c/Games/Shared/Play.exe".to_string()],
+            ..Default::default()
+        });
+        config.custom_games.push(CustomGame {
+            name: "Proton Game".to_string(),
+            files: vec!["/home/user/save_p.dat".to_string()],
+            executables: vec!["/compat/123/pfx/drive_c/Games/Shared/Play.exe".to_string()],
+            ..Default::default()
+        });
+        config.custom_games.push(CustomGame {
+            name: "Default Wine Game".to_string(),
+            files: vec!["/home/user/save_d.dat".to_string()],
+            executables: vec!["/home/user/.wine/drive_c/Games/Shared/Play.exe".to_string()],
+            ..Default::default()
+        });
+        let manifest = Manifest::default().with_extensions(&config);
+        let index = Index::build_inner(
+            Os::Linux,
+            &config,
+            &manifest,
+            &[],
+            &Launchers::default(),
+            &SteamShortcuts::default(),
+            &BTreeSet::new(),
+            None,
+            false,
+        );
+
+        let cmd = [r"C:\Games\Shared\Play.exe -windowed".to_string()];
+
+        // Explicit WINEPREFIX matches only that prefix, even when multiple games share the same C:\ relative path.
+        assert_eq!(
+            index.match_linux_process(None, &cmd, &["WINEPREFIX=/prefixes/PfxA".to_string()]),
+            vec!["Game A"],
+        );
+        assert_eq!(
+            index.match_linux_process(None, &cmd, &["WINEPREFIX=/prefixes/PfxB".to_string()]),
+            vec!["Game B"],
+        );
+        assert!(
+            index
+                .match_linux_process(None, &cmd, &["WINEPREFIX=/prefixes/Unrelated".to_string()])
+                .is_empty()
+        );
+
+        // STEAM_COMPAT_DATA_PATH scopes to `<path>/pfx/drive_c/` when WINEPREFIX is unset.
+        assert_eq!(
+            index.match_linux_process(
+                None,
+                &cmd,
+                &[
+                    "HOME=/home/user".to_string(),
+                    "STEAM_COMPAT_DATA_PATH=/compat/123".to_string(),
+                ],
+            ),
+            vec!["Proton Game"],
+        );
+
+        // HOME without WINEPREFIX or STEAM_COMPAT_DATA_PATH scopes to `$HOME/.wine/drive_c/`.
+        assert_eq!(
+            index.match_linux_process(None, &cmd, &["HOME=/home/user".to_string()]),
+            vec!["Default Wine Game"],
+        );
+
+        // Empty environ falls back to registered wine_drive_c_dirs.
+        assert_eq!(
+            index.match_linux_process(None, &cmd, &[]),
+            vec!["Game A".to_string(), "Game B".to_string()],
         );
     }
 

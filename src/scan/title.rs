@@ -1,6 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    sync::LazyLock,
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
+    sync::{LazyLock, OnceLock},
 };
 
 use itertools::Itertools;
@@ -32,19 +32,13 @@ pub fn normalize_title(title: &str) -> String {
     let normalized = RE_SYMBOLS_GAP.replace_all(&normalized, " ");
     let normalized = RE_SYMBOLS_NO_GAP.replace_all(&normalized, "");
     let normalized = RE_SPACES.replace_all(&normalized, " ");
-    normalized.trim().to_string()
+    normalized.trim().replace(" & ", " and ")
 }
 
 #[derive(Clone, Debug, Default)]
 struct TitleGameInfo {
     backup: TitleGameOperationInfo,
     restore: TitleGameOperationInfo,
-}
-
-#[derive(Clone, Debug, Default)]
-struct NormalizedTitleGameInfo {
-    canonical: String,
-    score: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -60,7 +54,7 @@ pub struct TitleFinder {
     steam_ids: HashMap<u32, String>,
     gog_ids: HashMap<u64, String>,
     lutris_ids: HashMap<String, String>,
-    normalized: HashMap<String, NormalizedTitleGameInfo>,
+    normalized: OnceLock<HashMap<String, String>>,
     aliases: HashMap<String, String>,
 }
 
@@ -89,33 +83,34 @@ impl TitleFinder {
         let lutris_ids = manifest.map_lutris_ids_to_names();
         let aliases = manifest.aliases();
 
-        let mut normalized: HashMap<String, NormalizedTitleGameInfo> = HashMap::new();
-        for title in games.keys() {
-            let norm = normalize_title(title);
-            let entry = normalized.entry(norm.clone()).or_default();
-            let new_score = strsim::jaro_winkler(title, &norm);
-            match entry.score {
-                Some(old_score) => {
-                    if new_score > old_score {
-                        entry.canonical = title.to_owned();
-                        entry.score = Some(new_score);
-                    }
-                }
-                None => {
-                    entry.canonical = title.to_owned();
-                    entry.score = Some(new_score);
-                }
-            }
-        }
-
         Self {
             games,
             steam_ids,
             gog_ids,
             lutris_ids,
-            normalized,
+            normalized: OnceLock::new(),
             aliases,
         }
+    }
+
+    fn normalized_titles(&self) -> &HashMap<String, String> {
+        self.normalized.get_or_init(|| {
+            let mut normalized: HashMap<String, String> = HashMap::with_capacity(self.games.len());
+            for title in self.games.keys() {
+                match normalized.entry(normalize_title(title)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(title.clone());
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let key = entry.key();
+                        if strsim::jaro_winkler(title, key) > strsim::jaro_winkler(entry.get(), key) {
+                            entry.get_mut().clone_from(title);
+                        }
+                    }
+                }
+            }
+            normalized
+        })
     }
 
     fn eligible(&self, game: &str, backup: bool, restore: bool) -> bool {
@@ -157,6 +152,36 @@ impl TitleFinder {
             normalized: true,
             ..Default::default()
         })
+    }
+
+    pub fn evaluate_games(
+        &self,
+        default: impl FnOnce() -> BTreeSet<String>,
+        requested: Vec<String>,
+    ) -> Result<Vec<String>, Vec<String>> {
+        if requested.is_empty() {
+            return Ok(default().into_iter().collect());
+        }
+
+        let mut valid = BTreeSet::new();
+        let mut invalid = BTreeSet::new();
+
+        for game in requested {
+            match self.find_one_by_name(&game) {
+                Some(found) => {
+                    valid.insert(found);
+                }
+                None => {
+                    invalid.insert(game);
+                }
+            }
+        }
+
+        if !invalid.is_empty() {
+            return Err(invalid.into_iter().collect());
+        }
+
+        Ok(valid.into_iter().collect())
     }
 
     /// Look up games based on certain criteria.
@@ -236,12 +261,15 @@ impl TitleFinder {
                     }
                 }
 
-                if normalized {
+                if normalized && !names.is_empty() {
+                    let normalized_titles = self.normalized_titles();
                     for name in &names {
-                        if let Some(found) = self.normalized.get(&normalize_title(name))
-                            && self.eligible(&found.canonical, backup, restore)
+                        let key = normalize_title(name);
+                        if let Some(found) = normalized_titles.get(&key)
+                            && self.eligible(found, backup, restore)
                         {
-                            update(found.canonical.to_owned(), TitleMatch { score: found.score });
+                            let score = strsim::jaro_winkler(found, &key);
+                            update(found.to_owned(), TitleMatch { score: Some(score) });
                             if !multiple {
                                 break 'outer;
                             }
@@ -437,6 +465,16 @@ mod tests {
 
         // spaces
         assert_eq!("foo bar", normalize_title("  Foo  Bar  "));
+
+        // ampersand
+        assert_eq!("foo and bar", normalize_title("Foo & Bar"));
+        assert_eq!("foo and bar and baz", normalize_title("Foo & Bar & Baz"));
+        assert_eq!("foo and bar", normalize_title("Foo  &  Bar"));
+        assert_eq!("foo&bar", normalize_title("Foo&Bar"));
+        assert_eq!("& foo", normalize_title("& Foo"));
+        assert_eq!("& foo", normalize_title(" & Foo"));
+        assert_eq!("foo &", normalize_title("Foo &"));
+        assert_eq!("foo &", normalize_title("Foo & "));
     }
 
     #[test]
@@ -724,6 +762,112 @@ mod tests {
                 normalized: true,
                 ..Default::default()
             })
+        );
+    }
+
+    #[test]
+    fn normalized_collision_can_favor_a_longer_title() {
+        let manifest = Manifest::load_from_string("FOO BAR: {}\nfoo bar (2020): {}\n").unwrap();
+        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+
+        let score = strsim::jaro_winkler("foo bar (2020)", "foo bar");
+        assert!(score > strsim::jaro_winkler("FOO BAR", "foo bar"));
+        assert_eq!(
+            btree_map! { "foo bar (2020)".to_string(): TitleMatch { score: Some(score) } },
+            finder.find(TitleQuery {
+                names: vec!["FOO BAR (2021)".to_string()],
+                normalized: true,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn normalized_index_is_built_lazily() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            "Foo Bar":
+                steam:
+                    id: 100
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        assert!(finder.normalized.get().is_none());
+
+        assert_eq!(Some("Foo Bar".to_string()), finder.find_one_by_name("Foo Bar"));
+        assert!(finder.normalized.get().is_none());
+
+        assert_eq!(
+            Some("Foo Bar".to_string()),
+            finder.find_one_by_normalized_name("Foo Bar")
+        );
+        assert!(finder.normalized.get().is_none());
+
+        assert_eq!(
+            btree_map! { "Foo Bar".to_string(): TitleMatch::perfect() },
+            finder.find(TitleQuery {
+                steam_id: Some(100),
+                normalized: true,
+                multiple: true,
+                ..Default::default()
+            })
+        );
+        assert!(finder.normalized.get().is_none());
+
+        assert_eq!(
+            Some("Foo Bar".to_string()),
+            finder.find_one_by_normalized_name("Foo Bar (2020)")
+        );
+        assert!(finder.normalized.get().is_some());
+    }
+
+    #[test]
+    fn evaluate_games_handles_defaults_aliases_and_unrecognized() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            Game A: {}
+            Game B: {}
+            Alias A:
+              alias: Game A
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Config::default(), &manifest, BTreeSet::new());
+        let defaults = BTreeSet::from(["Game B".to_string(), "Game A".to_string()]);
+        let unused = || -> BTreeSet<String> { panic!("named requests should not build the default set") };
+
+        // Empty request falls back to sorted defaults.
+        assert_eq!(
+            Ok(vec!["Game A".to_string(), "Game B".to_string()]),
+            finder.evaluate_games(|| defaults, vec![]),
+        );
+
+        // Aliases resolve to primary titles, deduplicate, and sort.
+        assert_eq!(
+            Ok(vec!["Game A".to_string(), "Game B".to_string()]),
+            finder.evaluate_games(
+                unused,
+                vec!["Game B".to_string(), "Alias A".to_string(), "Game A".to_string()],
+            ),
+        );
+        assert_eq!(
+            Ok(vec!["Game A".to_string()]),
+            finder.evaluate_games(unused, vec!["Alias A".to_string()]),
+        );
+
+        // Unrecognized games return a sorted, deduplicated error list.
+        assert_eq!(
+            Err(vec!["Unknown A".to_string(), "Unknown Z".to_string()]),
+            finder.evaluate_games(
+                unused,
+                vec![
+                    "Game A".to_string(),
+                    "Unknown Z".to_string(),
+                    "Unknown A".to_string(),
+                    "Unknown Z".to_string(),
+                ],
+            ),
         );
     }
 
