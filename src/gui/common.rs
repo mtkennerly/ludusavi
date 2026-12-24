@@ -185,6 +185,7 @@ impl WatchStatus {
 #[derive(Debug, Clone)]
 pub enum Message {
     Ignore,
+    SmartSync(crate::gui::smart_sync::Event),
     Activate(crate::gui::single_instance::Activation),
     CloseRequested,
     WindowOpened(iced::window::Id),

@@ -17,6 +17,12 @@
 
     For more information, see [the help documentation](/docs/help/transfer-between-operating-systems.md).
     As it is an experimental feature, it has some caveats outlined there.
+  * The "other" screen now has a "smart sync" button for cloud backups.
+    Instead of making the whole cloud folder match the local one (or the reverse),
+    it compares each game separately and only uploads or downloads the games that changed.
+    A game that only exists on one side is copied to the other side instead of being deleted,
+    and if a game was backed up on both sides since the last sync, you can choose which copy to keep.
+    For more information, see [the help documentation](/docs/help/cloud-backup.md#smart-sync).
   * Ludusavi can now detect saves and Wine prefixes for the Faugus game launcher.
     It will automatically detect the standard Faugus root locations as well.
   * Epic roots now support the new Epic launcher (which is in beta as of this writing).
