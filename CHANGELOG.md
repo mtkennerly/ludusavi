@@ -184,6 +184,9 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/684))
   * Title normalization now treats `&` and `and` as equivalent when surrounded by spaces.
     ([Contributed by eyJhb](https://github.com/mtkennerly/ludusavi/pull/702))
+  * Updated translations, including partial support for Afrikaans, Greek, and Hungarian,
+    plus experimental support for Hebrew (`he-IL`, via the config file due to RTL display limitations).
+    (Thanks to contributors on the [Crowdin project](https://crowdin.com/project/ludusavi))
 
 ## v0.31.0 (2026-04-04)
 
