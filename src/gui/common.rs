@@ -141,7 +141,7 @@ pub enum WatchEvent {
     Tick,
     RefreshIndex,
     IndexBuilt {
-        revision: u64,
+        generation: u64,
         index: Arc<crate::watch::Index>,
     },
     Scanned {
@@ -862,6 +862,36 @@ pub enum UndoSubject {
 impl UndoSubject {
     pub fn input_id(&self) -> iced::widget::Id {
         format!("text-input-{self:?}").into()
+    }
+
+    pub fn invalidates_watch(&self) -> bool {
+        match self {
+            UndoSubject::BackupTarget
+            | UndoSubject::RootPath(_)
+            | UndoSubject::RootLutrisDatabase(_)
+            | UndoSubject::SecondaryManifest(_)
+            | UndoSubject::CustomGameName(_)
+            | UndoSubject::CustomGameAlias(_)
+            | UndoSubject::CustomGameFile(_, _)
+            | UndoSubject::CustomGameRegistry(_, _)
+            | UndoSubject::CustomGameInstallDir(_, _)
+            | UndoSubject::CustomGameWinePrefix(_, _)
+            | UndoSubject::CustomGameExecutable(_, _) => true,
+            UndoSubject::RestoreSource
+            | UndoSubject::BackupSearchGameName
+            | UndoSubject::RestoreSearchGameName
+            | UndoSubject::CustomGamesSearchGameName
+            | UndoSubject::RedirectSource(_)
+            | UndoSubject::RedirectTarget(_)
+            | UndoSubject::BackupFilterIgnoredPath(_)
+            | UndoSubject::BackupFilterIgnoredRegistry(_)
+            | UndoSubject::RcloneExecutable
+            | UndoSubject::RcloneArguments
+            | UndoSubject::CloudRemoteId
+            | UndoSubject::CloudPath
+            | UndoSubject::ModalField(_)
+            | UndoSubject::BackupComment(_) => false,
+        }
     }
 
     pub fn privacy(&self) -> Privacy {

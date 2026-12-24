@@ -70,6 +70,16 @@ impl Monitor {
         self.pending.clear();
     }
 
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        let prev_running = self.running.len();
+        let prev_pending = self.pending.len();
+        self.running.retain(|game| keep(game));
+        self.pending.retain(|game, _| keep(game));
+        if self.running.len() != prev_running || self.pending.len() != prev_pending {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub fn observe(&mut self, running: BTreeSet<String>, now: Instant) {
         for game in self.running.difference(&running) {
             log::info!(
@@ -579,6 +589,10 @@ impl Index {
 
     pub fn watched_game_count(&self) -> usize {
         self.watched_games.len()
+    }
+
+    pub fn contains(&self, game: &str) -> bool {
+        self.watched_games.contains(game)
     }
 
     #[cfg_attr(not(any(windows, target_os = "linux", test)), allow(unused))]
