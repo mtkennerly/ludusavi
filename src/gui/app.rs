@@ -172,6 +172,12 @@ impl WindowState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowTask {
+    FindMissingRoots,
+    CheckAppRelease,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ActiveAutomaticBackup {
     requested_games: Vec<String>,
@@ -252,6 +258,7 @@ pub struct App {
     backups_to_restore: HashMap<String, BackupId>,
     updating_manifest: bool,
     finding_roots: bool,
+    pending_window_tasks: Vec<WindowTask>,
     pending_activations: Vec<single_instance::Activation>,
     notify_on_single_game_scanned: Option<(String, Screen)>,
     manifest_notification: Option<Notification>,
@@ -1738,6 +1745,47 @@ impl App {
         Task::batch(tasks)
     }
 
+    fn is_ready_for_window_tasks(&self) -> bool {
+        !self.window.is_closed() && !self.exiting
+    }
+
+    fn queue_or_run_window_task(&mut self, task: WindowTask) -> Task<Message> {
+        if self.is_ready_for_window_tasks() {
+            self.run_window_task(task)
+        } else {
+            if !self.pending_window_tasks.contains(&task) {
+                self.pending_window_tasks.push(task);
+            }
+            Task::none()
+        }
+    }
+
+    fn flush_pending_window_tasks(&mut self) -> Vec<Task<Message>> {
+        if !self.is_ready_for_window_tasks() {
+            return vec![];
+        }
+        let pending = std::mem::take(&mut self.pending_window_tasks);
+        pending.into_iter().map(|task| self.run_window_task(task)).collect()
+    }
+
+    fn run_window_task(&self, task: WindowTask) -> Task<Message> {
+        match task {
+            WindowTask::FindMissingRoots => Self::find_missing_roots(self.config.clone(), true),
+            WindowTask::CheckAppRelease => {
+                if !self.config.release.check || !self.cache.should_check_app_update() {
+                    return Task::none();
+                }
+
+                let security = self.config.runtime.network_security;
+                Task::future(async move {
+                    let result = crate::metadata::Release::fetch(security).await;
+
+                    Message::AppReleaseChecked(result.map_err(|x| x.to_string()))
+                })
+            }
+        }
+    }
+
     fn start_load_manifest(&mut self) -> Task<Message> {
         let generation = self.manifest.begin_load();
         let config = self.config.clone();
@@ -2022,14 +2070,6 @@ impl App {
 
         let text_histories = TextHistories::new(&config);
 
-        if config.release.check && cache.should_check_app_update() {
-            commands.push(Task::future(async move {
-                let result = crate::metadata::Release::fetch(config.runtime.network_security).await;
-
-                Message::AppReleaseChecked(result.map_err(|x| x.to_string()))
-            }))
-        }
-
         let watch = WatchState::new(&config.backup.watch);
         let start_in_tray = flags.start_in_tray;
         let activation = flags.to_activation();
@@ -2054,7 +2094,6 @@ impl App {
             commands.push(app.start_load_manifest());
         }
 
-        commands.push(Self::find_missing_roots(app.config.clone(), true));
         commands.push(iced::system::theme().map(Message::SystemThemeChanged));
 
         if app.flags.update_manifest {
@@ -2074,6 +2113,9 @@ impl App {
                 commands.push(Task::done(Message::InitTray { startup: false }));
             }
         }
+
+        commands.push(app.queue_or_run_window_task(WindowTask::FindMissingRoots));
+        commands.push(app.queue_or_run_window_task(WindowTask::CheckAppRelease));
 
         if activation.has_actions() {
             commands.push(app.queue_or_apply_activation_actions(activation));
@@ -2170,7 +2212,9 @@ impl App {
             Message::WindowOpened(id) => {
                 if self.window.id() == Some(id) {
                     self.window = WindowState::Open(id);
-                    return Task::batch(self.flush_pending_activations());
+                    let mut tasks = self.flush_pending_activations();
+                    tasks.extend(self.flush_pending_window_tasks());
+                    return Task::batch(tasks);
                 }
                 Task::none()
             }
@@ -2843,19 +2887,7 @@ impl App {
                 self.save_config();
                 task.unwrap_or_else(Task::none)
             }
-            Message::CheckAppRelease => {
-                if !self.cache.should_check_app_update() {
-                    return Task::none();
-                }
-
-                let security = self.config.runtime.network_security;
-
-                Task::future(async move {
-                    let result = crate::metadata::Release::fetch(security).await;
-
-                    Message::AppReleaseChecked(result.map_err(|x| x.to_string()))
-                })
-            }
+            Message::CheckAppRelease => self.queue_or_run_window_task(WindowTask::CheckAppRelease),
             Message::AppReleaseChecked(outcome) => {
                 self.save_cache();
                 self.cache.release.checked = chrono::offset::Utc::now();
@@ -6556,6 +6588,41 @@ mod tests {
         });
         assert!(!app.finding_roots);
         assert_eq!(app.modals, vec![Modal::ConfirmAddMissingRoots(vec![cached])]);
+    }
+
+    #[test]
+    fn window_tasks_defer_while_closed_deduplicate_and_flush_on_window_open() {
+        let mut app = App::default();
+        assert!(app.window.is_closed());
+
+        // Queuing while closed defers and deduplicates tasks.
+        let _ = app.queue_or_run_window_task(WindowTask::FindMissingRoots);
+        let _ = app.update(Message::CheckAppRelease);
+        let _ = app.update(Message::CheckAppRelease);
+        assert_eq!(
+            app.pending_window_tasks,
+            vec![WindowTask::FindMissingRoots, WindowTask::CheckAppRelease]
+        );
+
+        // Opening the window only to show Modal::Exiting does not flush pending tasks.
+        let window_id = iced::window::Id::unique();
+        app.exiting = true;
+        app.window = WindowState::Opening(window_id);
+        let _ = app.update(Message::WindowOpened(window_id));
+        assert_eq!(
+            app.pending_window_tasks,
+            vec![WindowTask::FindMissingRoots, WindowTask::CheckAppRelease]
+        );
+
+        // Normal window open flushes queued tasks once; subsequent tasks run immediately.
+        let window_id2 = iced::window::Id::unique();
+        app.exiting = false;
+        app.window = WindowState::Opening(window_id2);
+        let _ = app.update(Message::WindowOpened(window_id2));
+        assert!(app.pending_window_tasks.is_empty());
+
+        let _ = app.update(Message::CheckAppRelease);
+        assert!(app.pending_window_tasks.is_empty());
     }
 
     #[test]
