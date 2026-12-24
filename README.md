@@ -148,9 +148,6 @@ cross-platform and cross-store solution:
   * Database only covers 577 games (as of 2022-11-16), although it can also import
     the Ludusavi manifest starting in 1.3.1.
   * No command line interface.
-  * Can automatically back up saves for a game after you play it.
-    Ludusavi can only do that in conjunction with a launcher like Playnite.
-    <!-- Remove this bullet on release now that Ludusavi has built-in watch mode. -->
 * [Gaming Backup Multitool for Linux](https://supremesonicbrazil.gitlab.io/gbml-web) (as of v1.4.0.0):
   * Only supports Linux and Steam.
   * Database is not actively updated. As of 2022-11-16, the last update was 2018-06-05.

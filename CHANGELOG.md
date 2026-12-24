@@ -1,4 +1,4 @@
-## Unreleased
+## v0.32.0 (2026-12-24)
 
 * Added:
   * _Experimental_:

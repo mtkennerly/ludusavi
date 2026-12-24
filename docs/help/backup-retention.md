@@ -7,10 +7,8 @@ while a differential backup contains just the data that has changed since the la
 When Ludusavi makes a new backup for a game, it will also remove any excess backups for that specific game.
 When a full backup is deleted, its associated differential backups are deleted as well.
 
-<!--
 If any save file or registry key fails to back up while previous backups already exist,
 then Ludusavi leaves the existing backups in place and discards the incomplete backup.
--->
 
 For example, if you configure a retention limit of 2 full and 2 differential,
 then Ludusavi will create 2 differential backups for each full backup, like so:
@@ -31,7 +29,5 @@ then Ludusavi will keep the full backup and just delete the oldest differential 
 On the restore screen, you can use the three-dot menu next to a game to lock any of its backups.
 Locked backups do not count toward the retention limits and are retained indefinitely.
 
-<!--
 You can also override the retention limits for individual games
 via [custom game entries](/docs/help/custom-games.md).
--->

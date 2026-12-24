@@ -3,9 +3,8 @@ Normally, Ludusavi only runs when you launch it and manually request a backup.
 However, it is possible to set up automatic backups that run in the background.
 You can do this using any task automation app that can invoke Ludusavi's [command line](/docs/help/command-line.md).
 
-<!--
 ## Built-in game exit watcher
-Ludusavi can also watch for running games and automatically back them up shortly after they close:
+Ludusavi can watch for running games and automatically back them up shortly after they close:
 
 * GUI: `Other` -> `Backup` -> `Back up enabled games automatically when they close while Ludusavi is running`
   (you can also enable desktop notifications when automatic backups finish)
@@ -15,7 +14,9 @@ Ludusavi detects games using a mix of manifest data, launcher metadata, Steam ru
 as well as any manually defined executables from custom game entries.
 
 On Linux, this requires a non-Flatpak build, because the Flatpak sandbox isolates host processes.
--->
+
+It's still recommended to pair this with [scheduled backups](/docs/help/backup-automation.md),
+since not all games may be detected.
 
 ## Windows: Task Scheduler
 On Windows, you can use the built-in Task Scheduler app.
