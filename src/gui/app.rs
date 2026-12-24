@@ -1999,6 +1999,10 @@ impl App {
         })
     }
 
+    fn should_load_manifest_on_startup(manifest_exists: bool, manifest_enabled: bool, update_manifest: bool) -> bool {
+        manifest_exists || !manifest_enabled || !update_manifest
+    }
+
     pub fn new(flags: Flags, mut config: Config) -> (Self, Task<Message>) {
         let mut commands = vec![];
         let mut modals: Vec<Modal> = vec![];
@@ -2007,11 +2011,12 @@ impl App {
         TRANSLATOR.set_language(config.language);
 
         let manifest_exists = Manifest::path().exists();
-        let should_load_manifest = manifest_exists || !config.manifest.enable;
+        let should_load_manifest =
+            Self::should_load_manifest_on_startup(manifest_exists, config.manifest.enable, flags.update_manifest);
 
         if should_load_manifest {
             modals.push(Modal::Loading);
-        } else if flags.update_manifest {
+        } else {
             modals.push(Modal::UpdatingManifest);
         }
 
@@ -2914,8 +2919,7 @@ impl App {
                     self.save_cache();
                 }
 
-                let should_reload =
-                    any_modified || force || (!self.manifest.has_attempted_load() && Manifest::path().exists());
+                let should_reload = any_modified || force || !self.manifest.has_attempted_load();
 
                 let mut tasks = vec![];
                 if should_reload {
@@ -6295,6 +6299,41 @@ mod tests {
         assert!(!app.updating_manifest);
         assert!(app.manifest.is_loading());
         assert_eq!(app.manifest.generation, 3);
+
+        // Initial startup update failure when manifest was never loaded still triggers a load
+        // so secondary manifests and custom games are populated.
+        let mut offline_app = App {
+            updating_manifest: true,
+            modals: vec![Modal::UpdatingManifest],
+            ..Default::default()
+        };
+        assert!(!offline_app.manifest.has_attempted_load());
+        let _ = offline_app.update(Message::ManifestUpdated {
+            updates: vec![Err(Error::ManifestCannotBeUpdated { identifier: None })],
+            force: false,
+        });
+        assert!(!offline_app.updating_manifest);
+        assert!(offline_app.manifest.is_loading());
+        assert_eq!(offline_app.manifest.generation, 1);
+        assert_eq!(
+            offline_app.modals,
+            vec![
+                Modal::Errors {
+                    errors: vec![Error::ManifestCannotBeUpdated { identifier: None }],
+                },
+                Modal::UpdatingManifest,
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_manifest_load_runs_when_missing_without_update() {
+        assert!(App::should_load_manifest_on_startup(true, true, true));
+        assert!(App::should_load_manifest_on_startup(true, true, false));
+        assert!(App::should_load_manifest_on_startup(false, false, true));
+        assert!(App::should_load_manifest_on_startup(false, false, false));
+        assert!(App::should_load_manifest_on_startup(false, true, false));
+        assert!(!App::should_load_manifest_on_startup(false, true, true));
     }
 
     #[test]
