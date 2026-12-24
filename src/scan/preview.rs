@@ -277,7 +277,7 @@ impl ScanInfo {
             || self
                 .found_registry_keys
                 .iter()
-                .any(|(k, v)| !v.ignored && !backup_info.failed_registry.contains_key(k))
+                .any(|(k, v)| !v.all_ignored() && !backup_info.failed_registry.contains_key(k))
     }
 
     /// This is meant to be used for the GUI after a backup/restore,
@@ -761,6 +761,20 @@ mod tests {
             ..Default::default()
         };
         assert!(!unchanged.needs_cloud_sync(&BackupInfo::default()));
+
+        // A registry key marked ignored with an enabled value still needs cloud sync on success.
+        let reg_key = RegistryItem::from("HKEY_CURRENT_USER/Software/Game");
+        let reg_values_only = ScanInfo {
+            found_registry_keys: hash_map! {
+                reg_key.clone(): ScannedRegistry::new()
+                    .change_as(ScanChange::Same)
+                    .ignored()
+                    .with_value("slot", ScanChange::New, false),
+            },
+            ..Default::default()
+        };
+        assert!(reg_values_only.needs_cloud_sync(&BackupInfo::default()));
+        assert!(!reg_values_only.needs_cloud_sync(&BackupInfo::total_failure(&reg_values_only, BackupError::Test)));
     }
 
     #[test]
