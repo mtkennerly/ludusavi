@@ -2906,7 +2906,7 @@ impl BackupLayout {
     /// An empty directory list would tell Rclone to sync everything.
     pub fn cloud_game_folders<'a>(&self, games: impl Iterator<Item = &'a String>) -> Result<Vec<String>, Error> {
         games
-            .map(|game| self.game_folder(game).leaf())
+            .map(|game| self.game_folder(game).leaf_lexical())
             .collect::<Option<Vec<_>>>()
             .filter(|folders| !folders.is_empty())
             .ok_or(Error::NoSaveDataFound)
@@ -9081,6 +9081,32 @@ backups:
                 layout.find_invalid_game("Escaped: Name")
             );
             assert_eq!(None, layout.find_invalid_game("Unrelated"));
+        }
+
+        #[test]
+        fn cloud_game_folders_uses_lexical_folder_name() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = StrictPath::from(tmp.path().join("backups"));
+            base.create_dirs().unwrap();
+
+            #[cfg(unix)]
+            {
+                let target = tmp.path().join("external-target-name");
+                std::fs::create_dir_all(&target).unwrap();
+                std::os::unix::fs::symlink(&target, tmp.path().join("backups/Linked Game")).unwrap();
+            }
+
+            let layout = BackupLayout::new(base);
+            assert_eq!(
+                Err(Error::NoSaveDataFound),
+                layout.cloud_game_folders(std::iter::empty())
+            );
+
+            let games = [s("Linked Game"), s("Colon: Name")];
+            assert_eq!(
+                Ok(vec![s("Linked Game"), s("Colon_ Name")]),
+                layout.cloud_game_folders(games.iter()),
+            );
         }
     }
 }
