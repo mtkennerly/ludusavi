@@ -24,6 +24,7 @@ app = [
     "dep:image",
     "dep:indicatif",
     "dep:ksni",
+    "dep:notify",
     "dep:notify-rust",
     "dep:rfd",
     "dep:signal-hook",
@@ -51,6 +52,7 @@ indicatif = { version = "0.17.8", features = ["rayon"], optional = true }
 intl-memoizer = "0.5.2"
 itertools = "0.13.0"
 log = "0.4.22"
+notify = { version = "8.2", optional = true }
 notify-rust = { version = "4.19.0", optional = true }
 opener = "0.7.2"
 rayon = "1.10.0"

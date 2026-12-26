@@ -1,3 +1,6 @@
+#[cfg(feature = "app")]
+pub mod files;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
@@ -585,6 +588,11 @@ impl Index {
 
     pub fn is_empty(&self) -> bool {
         self.watched_games.is_empty()
+    }
+
+    /// A failed scan or a game without a detection target cannot establish that it is safe to proceed.
+    pub fn detected_as_closed(&self, game: &str, running: Option<&BTreeSet<String>>) -> bool {
+        self.watched_games.contains(game) && running.is_some_and(|games| !games.contains(game))
     }
 
     pub fn watched_game_count(&self) -> usize {
@@ -2099,6 +2107,20 @@ mod tests {
         monitor.consume("A");
         assert!(monitor.ready(t0 + Duration::from_secs(6)).is_empty());
         assert_eq!(vec!["B".to_string()], monitor.ready(t0 + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn file_backup_requires_a_known_target_and_a_successful_scan_when_waiting() {
+        let index = Index {
+            watched_games: ["A".into(), "B".into()].into(),
+            ..Default::default()
+        };
+        let running = ["A".into()].into();
+        assert!(!index.detected_as_closed("A", Some(&running)));
+        assert!(index.detected_as_closed("B", Some(&running)));
+        assert!(!index.detected_as_closed("B", None));
+        assert!(!index.detected_as_closed("Unknown", Some(&running)));
+        assert!(index.detected_as_closed("A", Some(&BTreeSet::new())));
     }
 
     #[test]

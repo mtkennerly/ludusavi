@@ -187,6 +187,8 @@ struct ActiveAutomaticBackup {
 
 #[derive(Default)]
 struct WatchState {
+    files: watch::files::Changes,
+    file_watcher: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
     monitor: watch::Monitor,
     scanner: Arc<Mutex<watch::Scanner>>,
     index: Option<Arc<watch::Index>>,
@@ -208,6 +210,12 @@ impl WatchState {
     fn invalidate_index(&mut self) {
         self.index_dirty = true;
         self.index_generation = self.index_generation.wrapping_add(1);
+    }
+
+    fn reset_files(&mut self) {
+        self.files = Default::default();
+        self.file_watcher = Default::default();
+        self.invalidate_index();
     }
 
     fn set_enabled(&mut self, enabled: bool) {
@@ -233,7 +241,14 @@ impl WatchState {
         WatchStatus {
             index_built: self.index.is_some(),
             running_games: self.monitor.running().iter().cloned().collect(),
-            pending_games: self.monitor.pending().map(str::to_string).collect(),
+            pending_games: self
+                .monitor
+                .pending()
+                .map(str::to_owned)
+                .chain(self.files.pending())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             last_backup: self.last_backup.clone(),
         }
     }
@@ -896,6 +911,10 @@ impl App {
                     self.cache.backup.recent_games.insert(entry.scan_info.game_name.clone());
                 }
 
+                if self.config.backup.watch.on_file_change && self.watch.active_backup.is_none() {
+                    self.watch.invalidate_index();
+                }
+
                 if !preview && full {
                     self.backup_screen.previewed_games.clear();
                 }
@@ -978,6 +997,10 @@ impl App {
                     }
                 }
 
+                if !preview && self.config.backup.watch.on_file_change {
+                    // Ignore writes made by the restore, including delayed callbacks.
+                    self.watch.reset_files();
+                }
                 self.operation =
                     Operation::new_restore(if preview { Finality::Preview } else { Finality::Final }, games);
 
@@ -1506,19 +1529,27 @@ impl App {
     }
 
     fn handle_watch(&mut self, event: WatchEvent) -> Task<Message> {
+        let files = self.config.backup.watch.on_file_change;
+        let on_exit = self.config.backup.watch.enable && !*crate::prelude::FLATPAK;
+        let wait = files && self.config.backup.watch.wait_for_exit;
+        let processes = on_exit || (wait && !*crate::prelude::FLATPAK);
         match event {
             WatchEvent::RefreshIndex => {
                 self.watch.invalidate_index();
                 Task::none()
             }
             WatchEvent::Tick => {
-                if !self.config.backup.watch.enable || *crate::prelude::FLATPAK || self.watch.scanning || self.exiting {
+                if !(processes || files)
+                    || (files && matches!(self.operation, Operation::Restore { .. }))
+                    || self.watch.scanning
+                    || self.exiting
+                {
                     return Task::none();
                 }
 
                 let revision = self.watch.monitor.revision();
 
-                if self.watch.needs_index_build() {
+                if self.watch.needs_index_build() || (files && self.watch.files.needs_rescan(Instant::now())) {
                     if self.is_manifest_pending() {
                         return Task::none();
                     }
@@ -1527,6 +1558,9 @@ impl App {
                     let generation = self.watch.index_generation;
                     let config = self.config.clone();
                     let mut manifest = self.manifest.get().primary.clone();
+                    let recent = files.then(|| self.cache.backup.recent_games.clone());
+                    let changes = self.watch.files.clone();
+                    let watcher = self.watch.file_watcher.clone();
                     return Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
@@ -1538,6 +1572,21 @@ impl App {
                                 let subjects: Vec<_> = manifest.processable_titles().cloned().collect();
                                 let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
                                 let shortcuts = SteamShortcuts::scan(&title_finder);
+                                if let Some(recent) = recent {
+                                    let next = changes.watch(
+                                        &config,
+                                        &manifest,
+                                        &roots,
+                                        &launchers,
+                                        &shortcuts,
+                                        &recent,
+                                        &existing_backups,
+                                    );
+                                    *watcher.lock().unwrap() = next;
+                                }
+                                if !processes {
+                                    return Arc::new(watch::Index::default());
+                                }
                                 Arc::new(watch::Index::build(
                                     &config,
                                     &manifest,
@@ -1564,7 +1613,16 @@ impl App {
                 };
                 if index.is_empty() {
                     self.watch.monitor.retain(|_| false);
+                }
+                // With only file watching enabled, scan processes only once writes have settled.
+                if wait && !on_exit && self.watch.files.ready(Instant::now()).is_empty() {
                     return Task::none();
+                }
+                if !processes || index.is_empty() {
+                    return self.handle_watch(WatchEvent::Scanned {
+                        revision,
+                        running: None,
+                    });
                 }
 
                 self.watch.scanning = true;
@@ -1589,7 +1647,7 @@ impl App {
             }
             WatchEvent::IndexBuilt { generation, index } => {
                 self.watch.scanning = false;
-                if !self.config.backup.watch.enable || self.exiting {
+                if !(processes || files) || self.exiting {
                     return Task::none();
                 }
                 if generation != self.watch.index_generation {
@@ -1611,16 +1669,33 @@ impl App {
                     log::trace!("Ignoring stale watch scan result (revision {revision})");
                     return Task::none();
                 }
-                if !self.config.backup.watch.enable || self.exiting {
+                if !(processes || files) || self.exiting {
                     return Task::none();
                 }
-                let Some(running) = running else {
-                    log::debug!("Skipping watch observation because process scan failed");
-                    return Task::none();
-                };
                 let now = Instant::now();
-                self.watch.monitor.observe(running, now);
-                let ready = self.watch.monitor.ready(now);
+                let mut ready = BTreeSet::new();
+                if files {
+                    ready.extend(self.watch.files.ready(now).into_iter().filter(|game| {
+                        !wait
+                            || (processes
+                                && self
+                                    .watch
+                                    .index
+                                    .as_ref()
+                                    .is_some_and(|index| index.detected_as_closed(game, running.as_ref())))
+                    }));
+                }
+                if on_exit && let Some(running) = running {
+                    self.watch.monitor.observe(running, now);
+                    // Let the existing exit delay finish if both triggers apply.
+                    if wait {
+                        for game in self.watch.monitor.pending() {
+                            ready.remove(game);
+                        }
+                    }
+                    ready.extend(self.watch.monitor.ready(now));
+                }
+                let ready: Vec<_> = ready.into_iter().collect();
                 if ready.is_empty() {
                     return Task::none();
                 }
@@ -1650,6 +1725,9 @@ impl App {
                 for game in ready {
                     if self.pending_save.contains_key(&SaveKind::Backup(game.clone())) {
                         log::debug!("Deferring automatic backup while backup metadata save is pending: {game}");
+                        continue;
+                    }
+                    if files && !self.watch.files.consume(&game, now) {
                         continue;
                     }
                     self.watch.monitor.consume(&game);
@@ -2323,6 +2401,19 @@ impl App {
             Message::Config { event } => {
                 let mut task = None;
                 let invalidates_watch = event.invalidates_watch();
+                if self.config.backup.watch.on_file_change
+                    && matches!(
+                        event,
+                        config::Event::BackupTarget(_)
+                            | config::Event::CustomGameFile(_, _)
+                            | config::Event::BackupFilterIgnoredPath(_)
+                            | config::Event::ToggleSpecificGamePathIgnored { .. }
+                            | config::Event::CloudFilter(_)
+                            | config::Event::ExcludeStoreScreenshots(_)
+                    )
+                {
+                    self.watch.reset_files();
+                }
 
                 match event {
                     config::Event::Theme(theme) => {
@@ -2865,6 +2956,14 @@ impl App {
                     config::Event::WatchEnabled(enabled) => {
                         self.config.backup.watch.enable = enabled;
                         self.watch.set_enabled(enabled);
+                    }
+                    config::Event::WatchFiles(enabled) => {
+                        self.config.backup.watch.on_file_change = enabled;
+                        self.watch.reset_files();
+                    }
+                    config::Event::WatchWaitForExit(wait) => {
+                        self.config.backup.watch.wait_for_exit = wait;
+                        self.watch.invalidate_index();
                     }
                     config::Event::WatchPollInterval(seconds) => {
                         if let Some(seconds) = NonZeroU64::new(seconds) {
@@ -3981,7 +4080,7 @@ impl App {
             subscriptions.push(iced::time::every(Duration::from_millis(200)).map(|_| Message::Save));
         }
 
-        if self.config.backup.watch.enable && !*crate::prelude::FLATPAK {
+        if self.config.backup.watch.on_file_change || (self.config.backup.watch.enable && !*crate::prelude::FLATPAK) {
             subscriptions.push(
                 iced::time::every(self.config.backup.watch.poll_interval_duration())
                     .map(|_| Message::Watch(WatchEvent::Tick)),
@@ -4476,6 +4575,41 @@ mod tests {
                 errors: vec![Error::SomeEntriesFailed]
             }]
         );
+    }
+
+    #[test]
+    fn file_watch_is_independent_and_detaches_during_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        app.config.restore.path = StrictPath::from(tmp.path());
+        app.config.cloud.synchronize = false;
+        let _ = app.update(Message::Config {
+            event: config::Event::WatchFiles(true),
+        });
+        assert!(!app.config.backup.watch.enable);
+        assert!(app.config.backup.watch.on_file_change);
+        assert!(!app.config.backup.watch.wait_for_exit);
+        let _ = app.update(Message::Config {
+            event: config::Event::WatchWaitForExit(true),
+        });
+        assert!(app.config.backup.watch.wait_for_exit);
+        assert!(!app.config.backup.watch.enable);
+        let before = app.watch.file_watcher.clone();
+        let _ = app.update(Message::Restore(RestorePhase::Start {
+            preview: false,
+            games: None,
+        }));
+        assert!(!Arc::ptr_eq(&before, &app.watch.file_watcher));
+        let _ = app.update(Message::Watch(WatchEvent::Tick));
+        assert!(!app.watch.scanning);
+        app.go_idle();
+        let _ = app.update(Message::Watch(WatchEvent::Tick));
+        assert!(app.watch.scanning);
+        let _ = app.update(Message::Config {
+            event: config::Event::WatchFiles(false),
+        });
+        assert!(!app.config.backup.watch.on_file_change);
+        assert!(app.watch.file_watcher.lock().unwrap().is_none());
     }
 
     #[test]

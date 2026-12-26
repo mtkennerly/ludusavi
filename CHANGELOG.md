@@ -1,3 +1,9 @@
+## Unreleased
+
+* Added:
+  * In the GUI, you can now [back up enabled games when their files change](/docs/help/backup-automation.md#file-changes).
+    This works independently of game exit detection.
+
 ## v0.32.1 (2026-12-24)
 
 * Fixed:

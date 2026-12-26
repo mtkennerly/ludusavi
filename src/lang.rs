@@ -1633,6 +1633,18 @@ impl Translator {
         translate("automatic-backup-enabled")
     }
 
+    pub fn automatic_backup_files(&self) -> String {
+        translate("automatic-backup-files")
+    }
+
+    pub fn automatic_backup_wait_for_exit(&self) -> String {
+        translate("automatic-backup-wait-for-exit")
+    }
+
+    pub fn automatic_backup_wait_for_exit_help(&self) -> String {
+        translate("automatic-backup-wait-for-exit-help")
+    }
+
     pub fn automatic_backup_exit_delay(&self) -> String {
         self.field(&translate("automatic-backup-exit-delay"))
     }

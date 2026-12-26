@@ -576,7 +576,27 @@ pub fn parse_paths(
         .collect()
 }
 
-pub fn scan_game_for_backup(
+pub(crate) struct BackupCandidates {
+    paths: HashSet<(StrictPath, Option<bool>)>,
+    tags: HashMap<StrictPath, BTreeSet<Tag>>,
+}
+
+impl BackupCandidates {
+    pub fn matches(self, filter: &BackupFilter) -> impl Iterator<Item = (Vec<StrictPath>, BTreeSet<Tag>)> {
+        self.paths.into_iter().filter_map(move |(path, case)| {
+            if filter.is_path_ignored(&path) {
+                return None;
+            }
+            let paths = match case {
+                None => path.glob(),
+                Some(cs) => path.glob_case_sensitive(cs),
+            };
+            Some((paths, self.tags.get(&path).cloned().unwrap_or_default()))
+        })
+    }
+}
+
+pub(crate) fn backup_candidates(
     game: &Game,
     name: &str,
     roots: &[Root],
@@ -584,23 +604,8 @@ pub fn scan_game_for_backup(
     launchers: &Launchers,
     filter: &BackupFilter,
     wine_prefix: Option<&StrictPath>,
-    ignored_paths: &ToggledPaths,
-    #[cfg_attr(not(target_os = "windows"), allow(unused))] ignored_registry: &ToggledRegistry,
-    previous: Option<&LatestBackup>,
-    redirects: &[RedirectConfig],
-    reverse_redirects_on_restore: bool,
-    steam_shortcuts: &SteamShortcuts,
-    only_constructive_backups: bool,
-) -> ScanInfo {
-    log::trace!("[{name}] beginning scan for backup");
-
-    let mut found_files: HashMap<StrictPath, ScannedFile> = HashMap::new();
-    #[cfg_attr(not(target_os = "windows"), allow(unused))]
-    let mut found_registry_keys = HashMap::new();
-    #[allow(unused)]
-    let mut dumped_registry = None;
-    let has_backups = previous.is_some();
-
+    steam_shortcut: Option<&SteamShortcut>,
+) -> BackupCandidates {
     let mut paths_to_check = HashSet::<(StrictPath, Option<bool>)>::new();
     // Manifest tags for each candidate path, so found files can report whether
     // they are saves, configs, and so on. Paths that overlap accumulate all of
@@ -613,7 +618,6 @@ pub fn scan_game_for_backup(
 
     let manifest_dir_globbable = manifest_dir.globbable();
     let all_ids = game.all_ids();
-    let steam_shortcut = steam_shortcuts.get(name);
 
     for wp in &game.wine_prefix {
         if wp.trim().is_empty() {
@@ -748,6 +752,49 @@ pub fn scan_game_for_backup(
         }
     }
 
+    BackupCandidates {
+        paths: paths_to_check,
+        tags: path_tags,
+    }
+}
+
+pub fn scan_game_for_backup(
+    game: &Game,
+    name: &str,
+    roots: &[Root],
+    manifest_dir: &StrictPath,
+    launchers: &Launchers,
+    filter: &BackupFilter,
+    wine_prefix: Option<&StrictPath>,
+    ignored_paths: &ToggledPaths,
+    #[cfg_attr(not(target_os = "windows"), allow(unused))] ignored_registry: &ToggledRegistry,
+    previous: Option<&LatestBackup>,
+    redirects: &[RedirectConfig],
+    reverse_redirects_on_restore: bool,
+    steam_shortcuts: &SteamShortcuts,
+    only_constructive_backups: bool,
+) -> ScanInfo {
+    log::trace!("[{name}] beginning scan for backup");
+
+    let mut found_files: HashMap<StrictPath, ScannedFile> = HashMap::new();
+    #[cfg_attr(not(target_os = "windows"), allow(unused))]
+    let mut found_registry_keys = HashMap::new();
+    #[allow(unused)]
+    let mut dumped_registry = None;
+    let has_backups = previous.is_some();
+
+    let steam_shortcut = steam_shortcuts.get(name);
+    let candidates = backup_candidates(
+        game,
+        name,
+        roots,
+        manifest_dir,
+        launchers,
+        filter,
+        wine_prefix,
+        steam_shortcut,
+    );
+
     let previous_files: HashMap<&StrictPath, &String> = previous
         .as_ref()
         .map(|previous| {
@@ -771,17 +818,7 @@ pub fn scan_game_for_backup(
         })
         .unwrap_or_default();
 
-    for (path, case_sensitive) in paths_to_check {
-        log::trace!("[{name}] checking: {path:?}");
-        if filter.is_path_ignored(&path) {
-            log::debug!("[{name}] excluded: {path:?}");
-            continue;
-        }
-        let tags = path_tags.get(&path).cloned().unwrap_or_default();
-        let paths = match case_sensitive {
-            None => path.glob(),
-            Some(cs) => path.glob_case_sensitive(cs),
-        };
+    for (paths, tags) in candidates.matches(filter) {
         for p in paths {
             if p.is_file() {
                 let Ok(scan_key) = p.interpreted().map(|x| x.rendered()) else {
