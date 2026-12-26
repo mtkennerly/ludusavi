@@ -15,6 +15,8 @@ Commands:
           Generate shell completion scripts
   backups
           Show backups
+  validate
+          Validate the latest backup for each game
   find
           Find game titles
   manifest
@@ -25,6 +27,8 @@ Commands:
           Cloud sync
   wrap
           Wrap restore/backup around game execution
+  watch
+          Watch for running games and automatically back them up when they exit
   api
           Execute bulk requests using JSON input
   schema
@@ -45,6 +49,8 @@ Options:
           Use max log level and open log folder after running. This will create a separate
           `ludusavi_debug.log` file, without any rotation or maximum size. Be mindful that the file
           size may increase rapidly during a full scan
+      --no-interactive
+          Disable interactive prompts and fail if one would be needed
   -h, --help
           Print help
   -V, --version
@@ -217,6 +223,27 @@ Options:
           Print help (see a summary with '-h')
 ```
 
+## `validate --help`
+```
+Validate the latest backup for each game
+
+Usage: ludusavi.exe validate [OPTIONS] [GAMES]...
+
+Arguments:
+  [GAMES]...
+          Only validate these specific games. Alternatively supports stdin (one value per line)
+
+Options:
+      --path <PATH>
+          Directory in which to find backups. When unset, this defaults to the restore path from the
+          config file
+      --api
+          Print information to stdout in machine-readable JSON. This replaces the default,
+          human-readable output
+  -h, --help
+          Print help
+```
+
 ## `complete --help`
 ```
 Generate shell completion scripts
@@ -355,6 +382,25 @@ Options:
           Print help
 ```
 
+## `config --help`
+```
+Options for Ludusavi's configuration
+
+Usage: ludusavi.exe config <COMMAND>
+
+Commands:
+  path
+          Print the path to the config file
+  show
+          Print the active configuration
+  help
+          Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+```
+
 ## `cloud --help`
 ```
 Cloud sync
@@ -442,6 +488,81 @@ Options:
           Print help
 ```
 
+## `watch --help`
+```
+Watch for running games and automatically back them up when they exit.
+
+This command automatically updates the manifest if necessary.
+
+Usage: ludusavi.exe watch [OPTIONS] [GAMES]...
+
+Arguments:
+  [GAMES]...
+          Only watch these specific games. Alternatively supports stdin (one value per line)
+
+Options:
+      --preview
+          List out what would be backed up, without actually performing backups
+
+      --path <PATH>
+          Directory in which to store backups. When not specified, this defers to the config file
+
+      --format <FORMAT>
+          Format in which to store new backups. When not specified, this defers to the config file
+
+          [possible values: simple, zip]
+
+      --compression <COMPRESSION>
+          Compression method to use for new zip backups. When not specified, this defers to the
+          config file
+
+          [possible values: none, deflate, bzip2, zstd]
+
+      --compression-level <COMPRESSION_LEVEL>
+          Compression level to use for new zip backups. When not specified, this defers to the
+          config file. Valid ranges: 1 to 9 for deflate/bzip2, -7 to 22 for zstd
+
+      --full-limit <FULL_LIMIT>
+          Maximum number of full backups to retain per game. Must be between 1 and 255 (inclusive).
+          When not specified, this defers to the config file
+
+      --differential-limit <DIFFERENTIAL_LIMIT>
+          Maximum number of differential backups to retain per full backup. Must be between 0 and
+          255 (inclusive). When not specified, this defers to the config file
+
+      --cloud-sync
+          Upload any changes to the cloud when a backup is complete. If the local and cloud backups
+          are not in sync to begin with, then nothing will be uploaded. This has no effect on
+          previews. When not specified, this defers to the config file
+
+      --no-cloud-sync
+          Don't perform any cloud checks or synchronization. When not specified, this defers to the
+          config file
+
+      --include-disabled
+          By default, disabled games are skipped unless you name them explicitly. You can use this
+          option to include all disabled games
+
+      --poll-interval <POLL_INTERVAL>
+          How often to check for running games, in seconds. When not specified, this defers to the
+          config file
+
+      --exit-delay <EXIT_DELAY>
+          How long to wait after a game exits before backing it up, in seconds. When not specified,
+          this defers to the config file
+
+      --notifications
+          Show desktop notifications when automatic backups finish. This has no effect on previews.
+          When not specified, this defers to the config file
+
+      --no-notifications
+          Don't show desktop notifications when automatic backups finish. When not specified, this
+          defers to the config file
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
 ## `api --help`
 ```
 Execute bulk requests using JSON input.
@@ -481,14 +602,31 @@ Commands:
   config
           Schema for config.yaml
   general-output
-          Schema for general command output in --api mode (`backup`, `restore`, `backups`, `find`,
-          `cloud upload`, `cloud download`)
+          Schema for general command output in --api mode (`backup`, `restore`, `validate`,
+          `backups`, `find`, `cloud upload`, `cloud download`)
   help
           Print this message or the help of the given subcommand(s)
 
 Options:
       --format <FORMAT>
           [possible values: json, yaml]
+  -h, --help
+          Print help
+```
+
+## `gui --help`
+```
+Open the GUI
+
+Usage: ludusavi.exe gui [OPTIONS]
+
+Options:
+      --custom-game <CUSTOM_GAME>
+          Open the custom game screen, then either create a new entry with this name or scroll to an
+          existing entry
+      --tray
+          Start in the system tray without opening the window. Falls back to opening the window if
+          the system tray is unavailable
   -h, --help
           Print help
 ```

@@ -1,6 +1,17 @@
 ## Unreleased
 
 * Added:
+  * In the GUI, you can now [back up enabled games when their files change](/docs/help/backup-automation.md#file-changes).
+    This works independently of game exit detection.
+
+## v0.32.1 (2026-12-24)
+
+* Fixed:
+  * Compilation failure on Linux when building with `Cargo.lock`.
+
+## v0.32.0 (2026-12-24)
+
+* Added:
   * _Experimental_:
     Ludusavi can now translate native Windows file paths into Wine prefixes and vice versa.
     During a scan, these will appear like any other redirected path.
@@ -23,8 +34,6 @@
     This behavior triggers when you configure the root as the folder containing `installations.jsonl`.
     Ludusavi will also scan any associated Wine prefixes on Linux.
     ([Prototyped by sehraf](https://github.com/mtkennerly/ludusavi/issues/656))
-  * In the GUI, you can now [back up enabled games when their files change](/docs/help/backup-automation.md#file-changes).
-    This works independently of game exit detection.
   * You can now enable an automatic backup watch mode,
     where Ludusavi will watch for games to run and then back up when you quit the game.
     This incorporates known game executables from the manifest and from launcher metadata,
@@ -78,9 +87,10 @@
     Ludusavi now validates the backup before restoring and verifies the restored files afterward.
     Validating backups also now checks zip checksums.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/696))
-  * Validating a zip differential backup that only recorded file deletions would falsely report it as invalid.
+  * Validating a zip differential backup that only recorded file or registry deletions would falsely report it as invalid.
   * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
-  * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) as downgraded.
+  * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) and games with backup redirects as downgraded.
+  * Backups of games affected by a restore redirect could falsely report the redirected path as removed and create unnecessary differential backups.
   * Rclone sync did not work when the `RCLONE_PROGRESS` environment variable was set.
     ([Contributed by bm1016bm-svg](https://github.com/mtkennerly/ludusavi/pull/635))
   * Choosing to upload during a cloud conflict when backing up specific games
@@ -100,6 +110,13 @@
     Ludusavi could miss some of them.
     This could hide a cloud conflict before a backup, which would then upload anyway.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/695))
+  * Large files that Rclone transferred in several parts (256 MiB and up by default)
+    were missing from the list of changes after a cloud sync.
+    ([Contributed by arturict](https://github.com/mtkennerly/ludusavi/pull/708))
+
+    Other Rclone copy variants (such as unknown-size transfers, server-side copies,
+    or transfers whose destination path differs due to casing or character encoding)
+    are now included as well.
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
@@ -138,6 +155,7 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/692))
   * GUI: Updating games during a restore scan used the Backup screen's sort order instead of the Restore screen's.
   * GUI: Active games were not shown in the progress popup while validating backups.
+  * GUI: Backing up or restoring a subset of games could report an error if an unrelated game in the list had failed in an earlier run.
   * GUI: The scan elapsed timer could display negative values when crossing UTC midnight.
   * GUI: On Windows, a console window no longer briefly flashes when the application starts.
   * GUI: The window now appears more quickly when the application starts.
@@ -177,6 +195,9 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/684))
   * Title normalization now treats `&` and `and` as equivalent when surrounded by spaces.
     ([Contributed by eyJhb](https://github.com/mtkennerly/ludusavi/pull/702))
+  * Updated translations, including partial support for Afrikaans, Greek, and Hungarian,
+    plus experimental support for Hebrew (`he-IL`, via the config file due to RTL display limitations).
+    (Thanks to contributors on the [Crowdin project](https://crowdin.com/project/ludusavi))
 
 ## v0.31.0 (2026-04-04)
 

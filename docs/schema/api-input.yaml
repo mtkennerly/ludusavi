@@ -1,23 +1,22 @@
 ---
-$schema: "http://json-schema.org/draft-07/schema#"
+$schema: "https://json-schema.org/draft/2020-12/schema"
 title: Input
 description: "The full input to the `api` command."
 type: object
-required:
-  - requests
 properties:
   config:
     description: Override configuration.
+    $ref: "#/$defs/ConfigOverride"
     default:
       backupPath: ~
-    allOf:
-      - $ref: "#/definitions/ConfigOverride"
   requests:
     description: The order of the requests here will match the order of responses in the output.
     type: array
     items:
-      $ref: "#/definitions/Request"
-definitions:
+      $ref: "#/$defs/Request"
+required:
+  - requests
+$defs:
   CheckAppUpdate:
     description: Check whether an application update is available.
     type: object
@@ -28,117 +27,117 @@ definitions:
       backupPath:
         description: Directory where Ludusavi stores backups.
         anyOf:
-          - $ref: "#/definitions/FilePath"
+          - $ref: "#/$defs/FilePath"
           - type: "null"
   EditBackup:
     description: "Edit a backup's metadata."
     type: object
     properties:
       backup:
-        description: "Edit a specific backup, using an ID returned by the `backups` command. When not specified, this defaults to the latest backup."
-        default: ~
+        description: "Edit a specific backup, using an ID returned by the `backups` command.\nWhen not specified, this defaults to the latest backup."
         type:
           - string
           - "null"
+        default: ~
       comment:
-        description: "If set, update the backup's comment. To delete an existing comment, set this to an empty string."
-        default: ~
+        description: "If set, update the backup's comment.\nTo delete an existing comment, set this to an empty string."
         type:
           - string
           - "null"
+        default: ~
       game:
         description: Which game to edit.
-        default: ""
         type: string
+        default: ""
       locked:
         description: "If set, indicates whether the backup should be locked."
-        default: ~
         type:
           - boolean
           - "null"
+        default: ~
   FilePath:
     type: string
   FindTitle:
-    description: "Find game titles\n\nPrecedence: Steam ID -> GOG ID -> Lutris ID -> exact names -> normalized names. Once a match is found for one of these options, Ludusavi will stop looking and return that match, unless you set `multiple: true`, in which case, the results will be sorted by how well they match.\n\nDepending on the options chosen, there may be multiple matches, but the default is a single match.\n\nAliases will be resolved to the target title."
+    description: "Find game titles\n\nPrecedence: Steam ID -> GOG ID -> Lutris ID -> exact names -> normalized names.\nOnce a match is found for one of these options,\nLudusavi will stop looking and return that match,\nunless you set `multiple: true`, in which case,\nthe results will be sorted by how well they match.\n\nDepending on the options chosen, there may be multiple matches, but the default is a single match.\n\nAliases will be resolved to the target title."
     type: object
     properties:
       backup:
         description: Ensure the game is recognized in a backup context.
-        default: false
         type: boolean
+        default: false
       disabled:
         description: Select games that are disabled.
-        default: false
         type: boolean
+        default: false
       fuzzy:
-        description: Look up games with fuzzy matching. This may find multiple games for a single input.
-        default: false
+        description: "Look up games with fuzzy matching.\nThis may find multiple games for a single input."
         type: boolean
+        default: false
       gogId:
         description: Look up game by a GOG ID.
-        default: ~
         type:
           - integer
           - "null"
         format: uint64
-        minimum: 0.0
+        default: ~
+        minimum: 0
       lutrisId:
         description: Look up game by a Lutris slug.
-        default: ~
         type:
           - string
           - "null"
+        default: ~
       multiple:
-        description: "Keep looking for all potential matches, instead of stopping at the first match."
-        default: false
+        description: "Keep looking for all potential matches,\ninstead of stopping at the first match."
         type: boolean
+        default: false
       names:
-        description: "Look up game by an exact title. With multiple values, they will be checked in the order given."
-        default: []
+        description: "Look up game by an exact title.\nWith multiple values, they will be checked in the order given."
         type: array
+        default: []
         items:
           type: string
       normalized:
-        description: "Look up game by an approximation of the title. Ignores capitalization, \"edition\" suffixes, year suffixes, and some special symbols. This may find multiple games for a single input."
-        default: false
+        description: "Look up game by an approximation of the title.\nIgnores capitalization, \"edition\" suffixes, year suffixes, and some special symbols.\nThis may find multiple games for a single input."
         type: boolean
+        default: false
       partial:
         description: Select games that have some saves disabled.
-        default: false
         type: boolean
+        default: false
       restore:
         description: Ensure the game is recognized in a restore context.
-        default: false
         type: boolean
+        default: false
       steamId:
         description: Look up game by a Steam ID.
-        default: ~
         type:
           - integer
           - "null"
         format: uint32
-        minimum: 0.0
+        default: ~
+        minimum: 0
   Request:
     description: An individual request.
     oneOf:
       - type: object
-        required:
-          - findTitle
         properties:
           findTitle:
-            $ref: "#/definitions/FindTitle"
+            $ref: "#/$defs/FindTitle"
         additionalProperties: false
-      - type: object
         required:
-          - checkAppUpdate
+          - findTitle
+      - type: object
         properties:
           checkAppUpdate:
-            $ref: "#/definitions/CheckAppUpdate"
+            $ref: "#/$defs/CheckAppUpdate"
         additionalProperties: false
-      - type: object
         required:
-          - editBackup
+          - checkAppUpdate
+      - type: object
         properties:
           editBackup:
-            $ref: "#/definitions/EditBackup"
+            $ref: "#/$defs/EditBackup"
         additionalProperties: false
+        required:
+          - editBackup

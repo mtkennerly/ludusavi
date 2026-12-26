@@ -136,6 +136,21 @@ fn check_nonwindows_path(path: &str) -> &str {
     }
 }
 
+fn replace_leading_drive_c(path: &str, replacement: &str) -> String {
+    if let Some(rest) = path
+        .strip_prefix("C:/")
+        .or_else(|| path.strip_prefix("c:/"))
+        .or_else(|| path.strip_prefix(r"C:\"))
+        .or_else(|| path.strip_prefix(r"c:\"))
+    {
+        format!("{replacement}/{rest}")
+    } else if path.eq_ignore_ascii_case("C:") {
+        replacement.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 /// Returns paths to check and whether they require case-sensitive matching.
 pub fn parse_paths(
     path: &str,
@@ -149,8 +164,6 @@ pub fn parse_paths(
     platform: Os,
 ) -> HashSet<(StrictPath, bool)> {
     use crate::resource::manifest::placeholder as p;
-
-    const DRIVE_C: &str = "C:";
 
     let mut paths = HashSet::new();
 
@@ -214,6 +227,23 @@ pub fn parse_paths(
     );
 
     match root.store() {
+        Store::Epic => {
+            if Os::HOST == Os::Linux && root_globbable.ends_with(root::Epic::FLATPAK_SUFFIX) {
+                // Epic is installed via Flatpak.
+                add_path!(
+                    path.replace(
+                        p::XDG_DATA,
+                        check_nonwindows_path(&format!("{}/../../data", root_globbable)),
+                    )
+                    .replace(
+                        p::XDG_CONFIG,
+                        check_nonwindows_path(&format!("{}/../../config", root_globbable)),
+                    )
+                    .replace(p::STORE_USER_ID, "*")
+                    .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
+                );
+            }
+        }
         Store::Faugus => {
             if Os::HOST == Os::Linux && root_globbable.ends_with(root::Faugus::FLATPAK_SUFFIX) {
                 // Faugus is installed via Flatpak.
@@ -297,8 +327,7 @@ pub fn parse_paths(
 
                 for id in ids.steam(steam_shortcut.map(|x| x.id)) {
                     let prefix = format!("{}/{}/drive_c", root_globbable, steam::compatdata_subpath(id));
-                    let path2 = path
-                        .replace(DRIVE_C, &prefix)
+                    let path2 = replace_leading_drive_c(&path, &prefix)
                         .replace(p::ROOT, &root_globbable)
                         .replace(p::GAME, &install_dir)
                         .replace(p::BASE, &full_install_dir)
@@ -336,7 +365,7 @@ pub fn parse_paths(
                     if data.when.iter().any(|x| x.store == Some(Store::Uplay)) {
                         let ubisoft = format!("{prefix}/Program Files (x86)/Ubisoft/Ubisoft Game Launcher");
                         add_path!(
-                            path.replace(DRIVE_C, &prefix)
+                            replace_leading_drive_c(&path, &prefix)
                                 .replace(p::ROOT, &ubisoft)
                                 .replace(p::GAME, &install_dir)
                                 .replace(p::BASE, &format!("{}/{}", ubisoft, install_dir))
@@ -368,7 +397,8 @@ pub fn parse_paths(
         }
         Store::OtherWine => {
             let prefix = format!("{}/drive_*", root_globbable);
-            let path2 = path
+            let drive_c = format!("{}/drive_c", root_globbable);
+            let path2 = replace_leading_drive_c(&path, &drive_c)
                 .replace(p::ROOT, &root_globbable)
                 .replace(p::GAME, &install_dir)
                 .replace(p::BASE, &format!("{}/{}", root_globbable, install_dir))
@@ -380,12 +410,6 @@ pub fn parse_paths(
                 .replace(p::WIN_DIR, &format!("{prefix}/windows"))
                 .replace(p::XDG_DATA, check_nonwindows_path(data_dir))
                 .replace(p::XDG_CONFIG, check_nonwindows_path(config_dir));
-
-            let path2 = if Os::HOST == Os::Linux {
-                path2.replace(DRIVE_C, &prefix)
-            } else {
-                path2
-            };
 
             add_path_insensitive!(
                 path2
@@ -446,7 +470,6 @@ pub fn parse_paths(
             );
         }
         Store::Ea
-        | Store::Epic
         | Store::GogGalaxy
         | Store::Legendary
         | Store::Microsoft
@@ -783,14 +806,14 @@ pub fn scan_game_for_backup(
             files
         })
         .unwrap_or_default();
-    let previous_files_for_removal: Vec<&StrictPath> = previous
+    let previous_files_for_removal: Vec<(&StrictPath, &StrictPath)> = previous
         .as_ref()
         .map(|previous| {
             previous
                 .scan
                 .found_files
                 .iter()
-                .map(|(scan_key, file)| file.effective(scan_key))
+                .map(|(scan_key, file)| (file.original_path(scan_key), file.effective(scan_key)))
                 .collect()
         })
         .unwrap_or_default();
@@ -903,20 +926,23 @@ pub fn scan_game_for_backup(
         .filter(|(_, x)| x.redirected.is_some())
         .map(|(scan_key, _)| scan_key.interpret())
         .collect();
-    for previous_file in previous_files_for_removal {
-        let previous_file_interpreted = previous_file.interpret();
-        if !current_files.contains(&previous_file_interpreted)
-            && !current_files_with_redirects.contains(&previous_file_interpreted)
+    for (previous_original, previous_effective) in previous_files_for_removal {
+        let original_interpreted = previous_original.interpret();
+        let effective_interpreted = previous_effective.interpret();
+        if !current_files.contains(&effective_interpreted)
+            && !current_files_with_redirects.contains(&effective_interpreted)
+            && !current_files.contains(&original_interpreted)
+            && !current_files_with_redirects.contains(&original_interpreted)
         {
             found_files.insert(
-                previous_file.to_owned(),
+                previous_effective.to_owned(),
                 ScannedFile {
                     change: ScanChange::Removed,
                     size: 0,
                     hash: "".to_string(),
                     redirected: None,
                     original_path: None,
-                    ignored: ignored_paths.is_ignored(name, previous_file),
+                    ignored: ignored_paths.is_ignored(name, previous_effective),
                     container: None,
                     tags: Default::default(),
                 },
@@ -3681,6 +3707,34 @@ mod tests {
             Os::Linux,
         ));
         assert!(local_low.contains(&(s("/wine/drive_*/users/*/AppData/LocalLow/MyGame/save.dat"), false)));
+
+        // Leading C: maps to drive_c without corrupting colons in root or install paths.
+        let colon_root = Root::new("/games/PC:Edition", Store::OtherWine);
+        let drive_c_path = parsed_raw(parse_paths(
+            "C:/Games/save.dat",
+            &entry,
+            &colon_root,
+            Some("AC: Valhalla"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(drive_c_path.contains(&(s("/games/PC:Edition/drive_c/Games/save.dat"), false)));
+
+        let colon_base = parsed_raw(parse_paths(
+            "<base>/DLC:1/save.dat",
+            &entry,
+            &colon_root,
+            Some("AC: Valhalla"),
+            None,
+            &ids,
+            &manifest_dir,
+            None,
+            Os::Linux,
+        ));
+        assert!(colon_base.contains(&(s("/games/PC:Edition/AC: Valhalla/DLC:1/save.dat"), false)));
     }
 
     #[test]
@@ -4012,6 +4066,52 @@ mod tests {
             Some(ScanChange::Removed),
             scan_redirected.found_files.get(&missing_key).map(|f| f.change)
         );
+
+        // When a previous backup has a restore/Wine redirect (original_path -> redirected),
+        // keeping the file at original_path does NOT produce a phantom Removed entry for the redirected path.
+        let restore_redirect_target = StrictPath::from(tmp.path().join("other-prefix/present.txt"));
+        let previous_with_restore_redirect = LatestBackup {
+            scan: ScanInfo {
+                found_files: hash_map! {
+                    StrictPath::new("/backup/mygame/present.txt"): ScannedFile {
+                        size: 1,
+                        hash: live_key.sha1(),
+                        original_path: Some(live_key.clone()),
+                        redirected: Some(restore_redirect_target.clone()),
+                        ..Default::default()
+                    },
+                },
+                ..Default::default()
+            },
+            when: chrono::Utc::now(),
+            registry_content: None,
+        };
+        let scan_restore_redirected = scan_game_for_backup(
+            &manifest.0["mygame"],
+            "mygame",
+            roots,
+            &StrictPath::from(tmp.path()),
+            &Launchers::default(),
+            &BackupFilter::default(),
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            Some(&previous_with_restore_redirect),
+            &[],
+            false,
+            &Default::default(),
+            ONLY_CONSTRUCTIVE,
+        );
+        assert_eq!(
+            Some(ScanChange::Same),
+            scan_restore_redirected.found_files.get(&live_key).map(|f| f.change)
+        );
+        assert!(
+            !scan_restore_redirected
+                .found_files
+                .contains_key(&restore_redirect_target)
+        );
+        assert_eq!(ScanChange::Same, scan_restore_redirected.overall_change());
     }
 
     #[test]

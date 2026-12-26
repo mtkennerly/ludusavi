@@ -35,9 +35,16 @@ impl LauncherGame {
     }
 
     pub fn replace_in_paths(&self, old: &StrictPath, new: &StrictPath) -> Self {
+        let replace = |path: &StrictPath| {
+            if new.is_prefix_of(path) || path == new {
+                path.clone()
+            } else {
+                path.replace(old, new)
+            }
+        };
         Self {
-            install_dir: self.install_dir.as_ref().map(|x| x.replace(old, new)),
-            prefix: self.prefix.as_ref().map(|x| x.replace(old, new)),
+            install_dir: self.install_dir.as_ref().map(replace),
+            prefix: self.prefix.as_ref().map(replace),
             platform: self.platform,
         }
     }
@@ -206,6 +213,28 @@ mod tests {
         assert_eq!(
             partial,
             partial.replace_in_paths(&StrictPath::new("/home/user"), &StrictPath::new("/translated")),
+        );
+
+        // Paths already rooted under `new` (e.g., host-resolved Flatpak prefixes) are not double-prefixed.
+        let already_flatpak = LauncherGame {
+            install_dir: Some(StrictPath::new("/home/user/games/foo")),
+            prefix: Some(StrictPath::new(
+                "/home/user/.var/app/com.epicgames.eglv2/data/com.epicgames.eglv2/compat/compatdata/art/pfx",
+            )),
+            platform: Some(Os::Windows),
+        };
+        assert_eq!(
+            LauncherGame {
+                install_dir: Some(StrictPath::new("/home/user/.var/app/com.epicgames.eglv2/games/foo")),
+                prefix: Some(StrictPath::new(
+                    "/home/user/.var/app/com.epicgames.eglv2/data/com.epicgames.eglv2/compat/compatdata/art/pfx",
+                )),
+                platform: Some(Os::Windows),
+            },
+            already_flatpak.replace_in_paths(
+                &StrictPath::new("/home/user"),
+                &StrictPath::new("/home/user/.var/app/com.epicgames.eglv2"),
+            ),
         );
     }
 
