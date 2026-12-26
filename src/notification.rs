@@ -156,22 +156,30 @@ mod platform {
     }
 }
 
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn linux_notification_icon(
+    app_id: &str,
+    flatpak: bool,
+    cached_icon: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> String {
+    if !flatpak && let Some(icon_path) = cached_icon() {
+        return icon_path.to_string_lossy().into_owned();
+    }
+    app_id.to_string()
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
-    use super::cached_icon_path;
+    use super::{cached_icon_path, linux_notification_icon};
     use crate::lang::TRANSLATOR;
 
     pub fn configure(notification: &mut notify_rust::Notification) {
         let app_id = crate::prelude::linux_app_id();
+        let icon = linux_notification_icon(&app_id, *crate::prelude::FLATPAK, cached_icon_path);
         notification
             .appname(&TRANSLATOR.app_name())
-            .hint(notify_rust::Hint::DesktopEntry(app_id.clone()));
-
-        if let Some(icon_path) = cached_icon_path() {
-            notification.icon(&icon_path.to_string_lossy());
-        } else {
-            notification.icon(&app_id);
-        }
+            .hint(notify_rust::Hint::DesktopEntry(app_id))
+            .icon(&icon);
     }
 }
 
@@ -285,5 +293,25 @@ mod tests {
         assert_eq!(image::Rgba([145, 17, 17, 255]), *img.get_pixel(32, 32));
         // Opaque green replaces the badge background completely.
         assert_eq!(image::Rgba([0, 255, 0, 255]), *img.get_pixel(32, 50));
+    }
+
+    #[test]
+    fn linux_notification_icon_uses_app_id_in_flatpak_and_cached_path_otherwise() {
+        let cached = std::path::PathBuf::from("/tmp/ludusavi/icon.png");
+
+        assert_eq!(
+            "com.github.mtkennerly.ludusavi",
+            linux_notification_icon("com.github.mtkennerly.ludusavi", true, || {
+                panic!("Flatpak should not compute a sandbox-private cached icon path");
+            })
+        );
+        assert_eq!(
+            cached.to_string_lossy(),
+            linux_notification_icon("com.mtkennerly.ludusavi", false, || Some(cached.clone()))
+        );
+        assert_eq!(
+            "com.mtkennerly.ludusavi",
+            linux_notification_icon("com.mtkennerly.ludusavi", false, || None)
+        );
     }
 }

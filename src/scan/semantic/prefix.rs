@@ -13,13 +13,7 @@ pub struct Prefix {
 }
 
 impl Prefix {
-    /// Validate a candidate Wine prefix path.
-    ///
-    /// `candidate/drive_c` must exist as a directory.
-    /// At least one of `candidate/system.reg`, `candidate/user.reg`, or
-    /// `candidate/dosdevices` must exist.
-    /// `candidate/drive_c/users` must exist as a directory.
-    pub fn validated(candidate: &StrictPath) -> Option<Self> {
+    fn users_dir(candidate: &StrictPath) -> Option<StrictPath> {
         let drive_c = candidate.joined("drive_c");
         if !drive_c.is_dir() {
             return None;
@@ -33,15 +27,34 @@ impl Prefix {
         }
 
         let users = drive_c.joined("users");
-        if !users.is_dir() {
-            return None;
-        }
+        users.is_dir().then_some(users)
+    }
 
+    /// Validate a candidate Wine prefix path.
+    ///
+    /// `candidate/drive_c` must exist as a directory.
+    /// At least one of `candidate/system.reg`, `candidate/user.reg`, or
+    /// `candidate/dosdevices` must exist.
+    /// `candidate/drive_c/users` must exist as a directory.
+    pub fn validated(candidate: &StrictPath) -> Option<Self> {
+        let users = Self::users_dir(candidate)?;
         let wine_user = detect_wine_user_from_live_path(&users)?;
         Some(Prefix {
             path: candidate.clone(),
             wine_user,
         })
+    }
+
+    /// Check whether `candidate` is a valid existing Wine prefix directory
+    /// that still contains `wine_user` (if specified).
+    pub fn has_valid_layout_for_user(candidate: &StrictPath, wine_user: Option<&str>) -> bool {
+        let Some(users) = Self::users_dir(candidate) else {
+            return false;
+        };
+        match wine_user {
+            None => true,
+            Some(user) => users.joined(user).is_dir(),
+        }
     }
 }
 

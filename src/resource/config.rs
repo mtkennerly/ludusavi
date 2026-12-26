@@ -126,6 +126,7 @@ impl Event {
                 ScanKind::Restore => false,
             },
             Self::GameSettings(_)
+            | Self::BackupTarget(_)
             | Self::Root(_)
             | Self::RootStore(_, _)
             | Self::RootLutrisDatabase(_, _)
@@ -138,28 +139,27 @@ impl Event {
             | Self::CustomGameKind(_, _)
             | Self::CustomGameIntegration(_, _)
             | Self::CustomGameAlias(_, _)
+            | Self::CustomGameFile(_, _)
+            | Self::CustomGameRegistry(_, _)
             | Self::CustomGameInstallDir(_, _)
             | Self::CustomGameWinePrefix(_, _)
             | Self::CustomGameExecutable(_, _)
-            | Self::CustomGameEnabled { .. } => true,
+            | Self::CustomGameEnabled { .. }
+            | Self::CloudFilter(_) => true,
             Self::Theme(_)
             | Self::Language(_)
             | Self::CheckRelease(_)
             | Self::CloseToTray(_)
-            | Self::BackupTarget(_)
             | Self::RestoreSource(_)
             | Self::RedirectKind(_, _)
             | Self::Redirect(_, _)
             | Self::ReverseRedirectsOnRestore(_)
             | Self::RedirectWine(_)
             | Self::CustomGaleAliasDisplay(_, _)
-            | Self::CustomGameFile(_, _)
-            | Self::CustomGameRegistry(_, _)
             | Self::CustomGameRetentionEnabled { .. }
             | Self::CustomGameFullRetention(_, _)
             | Self::CustomGameDiffRetention(_, _)
             | Self::ExcludeStoreScreenshots(_)
-            | Self::CloudFilter(_)
             | Self::BackupFilterIgnoredPath(_)
             | Self::BackupFilterIgnoredRegistry(_)
             | Self::ToggleSpecificGamePathIgnored { .. }
@@ -4243,6 +4243,7 @@ customGames:
                 scan_kind: ScanKind::Backup,
             },
             Event::GameSettings(GameSettings::Separate),
+            Event::BackupTarget(s("/backup")),
             Event::Root(EditAction::Add),
             Event::RootStore(0, Store::Steam),
             Event::RootLutrisDatabase(0, s("/pga.db")),
@@ -4258,6 +4259,8 @@ customGames:
             Event::CustomGameKind(0, CustomGameKind::Alias),
             Event::CustomGameIntegration(0, Integration::Extend),
             Event::CustomGameAlias(0, s("other")),
+            Event::CustomGameFile(0, EditAction::Add),
+            Event::CustomGameRegistry(0, EditAction::Add),
             Event::CustomGameInstallDir(0, EditAction::Add),
             Event::CustomGameWinePrefix(0, EditAction::Add),
             Event::CustomGameExecutable(0, EditAction::Add),
@@ -4265,6 +4268,7 @@ customGames:
                 index: 0,
                 enabled: false,
             },
+            Event::CloudFilter(CloudFilter::default()),
         ];
         for event in &invalidating {
             assert!(event.invalidates_watch(), "expected invalidation for {event:?}");
@@ -4278,17 +4282,13 @@ customGames:
             },
             Event::Theme(Theme::Dark),
             Event::Language(Language::Spanish),
-            Event::BackupTarget(s("/backup")),
             Event::CustomGaleAliasDisplay(0, true),
-            Event::CustomGameFile(0, EditAction::Add),
-            Event::CustomGameRegistry(0, EditAction::Add),
             Event::CustomGameRetentionEnabled {
                 index: 0,
                 enabled: true,
             },
             Event::CustomGameFullRetention(0, 3),
             Event::CustomGameDiffRetention(0, 2),
-            Event::CloudFilter(CloudFilter::default()),
             Event::WatchEnabled(true),
             Event::WatchPollInterval(5),
             Event::WatchExitDelay(2),

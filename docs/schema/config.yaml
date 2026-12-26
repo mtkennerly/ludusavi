@@ -1,17 +1,17 @@
 ---
-$schema: "http://json-schema.org/draft-07/schema#"
+$schema: "https://json-schema.org/draft/2020-12/schema"
 title: Config
 description: "Settings for `config.yaml`"
 type: object
 properties:
   apps:
+    $ref: "#/$defs/Apps"
     default:
       rclone:
         arguments: "--fast-list --ignore-checksum"
         path: "C:/opt/rclone.exe"
-    allOf:
-      - $ref: "#/definitions/Apps"
   backup:
+    $ref: "#/$defs/BackupConfig"
     default:
       filter:
         cloud:
@@ -46,40 +46,40 @@ properties:
         reversed: false
       toggledPaths: {}
       toggledRegistry: {}
-    allOf:
-      - $ref: "#/definitions/BackupConfig"
+      watch:
+        enable: false
+        exitDelay: 4
+        notifications: false
+        pollInterval: 2
   cloud:
+    $ref: "#/$defs/Cloud"
     default:
       path: ludusavi-backup
       remote: ~
       synchronize: true
-    allOf:
-      - $ref: "#/definitions/Cloud"
   customGames:
-    default: []
     type: array
+    default: []
     items:
-      $ref: "#/definitions/CustomGame"
+      $ref: "#/$defs/CustomGame"
   language:
+    $ref: "#/$defs/Language"
     default: en-US
-    allOf:
-      - $ref: "#/definitions/Language"
   manifest:
+    $ref: "#/$defs/ManifestConfig"
     default:
       enable: true
-    allOf:
-      - $ref: "#/definitions/ManifestConfig"
   redirects:
-    default: []
     type: array
+    default: []
     items:
-      $ref: "#/definitions/RedirectConfig"
+      $ref: "#/$defs/RedirectConfig"
   release:
+    $ref: "#/$defs/Release"
     default:
       check: true
-    allOf:
-      - $ref: "#/definitions/Release"
   restore:
+    $ref: "#/$defs/RestoreConfig"
     default:
       ignoredGames: []
       path: "C:/Users/mtken/ludusavi-backup"
@@ -89,58 +89,53 @@ properties:
         reversed: false
       toggledPaths: {}
       toggledRegistry: {}
-    allOf:
-      - $ref: "#/definitions/RestoreConfig"
   roots:
-    default: []
     type: array
+    default: []
     items:
-      $ref: "#/definitions/Root"
+      $ref: "#/$defs/Root"
   runtime:
+    $ref: "#/$defs/Runtime"
     default:
+      closeToTray: false
       networkSecurity: safe
       threads: ~
-    allOf:
-      - $ref: "#/definitions/Runtime"
   scan:
+    $ref: "#/$defs/Scan"
     default:
       redirectWine: false
       showDeselectedGames: true
       showUnchangedGames: true
       showUnscannedGames: true
-    allOf:
-      - $ref: "#/definitions/Scan"
   theme:
-    default: light
-    allOf:
-      - $ref: "#/definitions/Theme"
-definitions:
+    $ref: "#/$defs/Theme"
+    default: system
+$defs:
   App:
     type: object
     properties:
       arguments:
         description: Any global flags (space-separated) to include in Rclone commands.
-        default: ""
         type: string
+        default: ""
       path:
         description: "Path to `rclone.exe`."
+        $ref: "#/$defs/FilePath"
         default: ""
-        allOf:
-          - $ref: "#/definitions/FilePath"
   Apps:
     type: object
     properties:
       rclone:
         description: Settings for  Rclone.
+        $ref: "#/$defs/App"
         default:
           arguments: "--fast-list --ignore-checksum"
           path: "C:/opt/rclone.exe"
-        allOf:
-          - $ref: "#/definitions/App"
   BackupConfig:
     type: object
     properties:
       filter:
+        $ref: "#/$defs/BackupFilter"
         default:
           cloud:
             epic: false
@@ -152,9 +147,8 @@ definitions:
           excludeStoreScreenshots: false
           ignoredPaths: []
           ignoredRegistry: []
-        allOf:
-          - $ref: "#/definitions/BackupFilter"
       format:
+        $ref: "#/$defs/BackupFormats"
         default:
           chosen: simple
           compression:
@@ -166,48 +160,50 @@ definitions:
               level: 10
           zip:
             compression: deflate
-        allOf:
-          - $ref: "#/definitions/BackupFormats"
       ignoredGames:
         description: Names of games to skip when backing up.
-        default: []
         type: array
+        default: []
         items:
           type: string
         uniqueItems: true
       onlyConstructive:
         description: "Don't create a new backup if there are only removed saves and no new/edited ones."
-        default: false
         type: boolean
+        default: false
       path:
         description: Full path to a directory in which to save backups.
+        $ref: "#/$defs/FilePath"
         default: "C:/Users/mtken/ludusavi-backup"
-        allOf:
-          - $ref: "#/definitions/FilePath"
       retention:
+        $ref: "#/$defs/Retention"
         default:
           differential: 0
           full: 1
-        allOf:
-          - $ref: "#/definitions/Retention"
       sort:
+        $ref: "#/$defs/Sort"
         default:
           key: status
           reversed: false
-        allOf:
-          - $ref: "#/definitions/Sort"
       toggledPaths:
+        $ref: "#/$defs/ToggledPaths"
         default: {}
-        allOf:
-          - $ref: "#/definitions/ToggledPaths"
       toggledRegistry:
+        $ref: "#/$defs/ToggledRegistry"
         default: {}
-        allOf:
-          - $ref: "#/definitions/ToggledRegistry"
+      watch:
+        description: Settings for automatic backups when games exit.
+        $ref: "#/$defs/Watch"
+        default:
+          enable: false
+          exitDelay: 4
+          notifications: false
+          pollInterval: 2
   BackupFilter:
     type: object
     properties:
       cloud:
+        $ref: "#/$defs/CloudFilter"
         default:
           epic: false
           exclude: false
@@ -215,24 +211,22 @@ definitions:
           origin: false
           steam: false
           uplay: false
-        allOf:
-          - $ref: "#/definitions/CloudFilter"
       excludeStoreScreenshots:
         description: "If true, then the backup should exclude screenshots from stores like Steam."
-        default: false
         type: boolean
+        default: false
       ignoredPaths:
         description: Globally ignored paths.
-        default: []
         type: array
+        default: []
         items:
-          $ref: "#/definitions/FilePath"
+          $ref: "#/$defs/FilePath"
       ignoredRegistry:
         description: Globally ignored registry keys.
-        default: []
         type: array
+        default: []
         items:
-          $ref: "#/definitions/RegistryItem"
+          $ref: "#/$defs/RegistryItem"
   BackupFormat:
     type: string
     enum:
@@ -243,11 +237,11 @@ definitions:
     properties:
       chosen:
         description: Active format.
+        $ref: "#/$defs/BackupFormat"
         default: simple
-        allOf:
-          - $ref: "#/definitions/BackupFormat"
       compression:
-        description: "Settings for specific compression methods. In compression levels, higher numbers are slower, but save more space."
+        description: "Settings for specific compression methods.\nIn compression levels, higher numbers are slower, but save more space."
+        $ref: "#/$defs/Compression"
         default:
           bzip2:
             level: 6
@@ -255,99 +249,98 @@ definitions:
             level: 6
           zstd:
             level: 10
-        allOf:
-          - $ref: "#/definitions/Compression"
       zip:
         description: Settings for the zip format.
+        $ref: "#/$defs/ZipConfig"
         default:
           compression: deflate
-        allOf:
-          - $ref: "#/definitions/ZipConfig"
   Bzip2Compression:
     type: object
     properties:
       level:
         description: "Range: 1 to 9."
-        default: 6
         type: integer
         format: int32
+        default: 6
   Cloud:
     type: object
     properties:
       path:
         description: Cloud folder to use for backups.
-        default: ludusavi-backup
         type: string
+        default: ludusavi-backup
       remote:
-        description: "Rclone remote. You should use the GUI or the `cloud set` command to modify this, since any changes need to be synchronized with Rclone to take effect."
-        default: ~
+        description: "Rclone remote.\nYou should use the GUI or the `cloud set` command to modify this,\nsince any changes need to be synchronized with Rclone to take effect."
         anyOf:
-          - $ref: "#/definitions/camelCase"
+          - $ref: "#/$defs/camelCase"
           - type: "null"
+        default: ~
       synchronize:
-        description: "If true, upload changes automatically after backing up, as long as there aren't any conflicts."
-        default: true
+        description: "If true, upload changes automatically after backing up,\nas long as there aren't any conflicts."
         type: boolean
+        default: true
   CloudFilter:
     type: object
     properties:
       epic:
         description: "If this and `exclude` are true, don't back up games with cloud support on Epic."
-        default: false
         type: boolean
+        default: false
       exclude:
-        description: "If true, don't back up games with cloud support on the stores indicated in the other options here."
-        default: false
+        description: "If true, don't back up games with cloud support\non the stores indicated in the other options here."
         type: boolean
+        default: false
       gog:
         description: "If this and `exclude` are true, don't back up games with cloud support on GOG."
-        default: false
         type: boolean
+        default: false
       origin:
         description: "If this and `exclude` are true, don't back up games with cloud support on Origin / EA App."
-        default: false
         type: boolean
+        default: false
       steam:
         description: "If this and `exclude` are true, don't back up games with cloud support on Steam."
-        default: false
         type: boolean
+        default: false
       uplay:
         description: "If this and `exclude` are true, don't back up games with cloud support on Uplay / Ubisoft Connect."
-        default: false
         type: boolean
+        default: false
   Compression:
     type: object
     properties:
       bzip2:
         description: Preferences when using bzip2 compression.
+        $ref: "#/$defs/Bzip2Compression"
         default:
           level: 6
-        allOf:
-          - $ref: "#/definitions/Bzip2Compression"
       deflate:
         description: Preferences when using deflate compression.
+        $ref: "#/$defs/DeflateCompression"
         default:
           level: 6
-        allOf:
-          - $ref: "#/definitions/DeflateCompression"
       zstd:
         description: Preferences when using zstd compression.
+        $ref: "#/$defs/ZstdCompression"
         default:
           level: 10
-        allOf:
-          - $ref: "#/definitions/ZstdCompression"
   CustomGame:
     type: object
     properties:
       alias:
-        description: "If set to the title of another game, then when Ludusavi displays that other game, Ludusavi will display this custom game's `name` instead."
+        description: "If set to the title of another game,\nthen when Ludusavi displays that other game,\nLudusavi will display this custom game's `name` instead."
         type:
           - string
           - "null"
+      executables:
+        description: "Executable paths (or `<base>/...` relative paths) used to detect when this game is running."
+        type: array
+        items:
+          type: string
       files:
         description: Any files or directories you want to back up.
-        default: []
         type: array
+        default: []
         items:
           type: string
       ignore:
@@ -355,30 +348,34 @@ definitions:
         type: boolean
       installDir:
         description: Bare folder names where the game has been installed.
-        default: []
         type: array
+        default: []
         items:
           type: string
       integration:
+        $ref: "#/$defs/Integration"
         default: override
-        allOf:
-          - $ref: "#/definitions/Integration"
       name:
         description: Name of the game.
-        default: ""
         type: string
+        default: ""
       preferAlias:
         type: boolean
       registry:
         description: Any registry keys you want to back up.
-        default: []
         type: array
+        default: []
         items:
           type: string
+      retention:
+        description: "Custom backup retention limits for this game.\nIf not set, the global retention limits are used."
+        anyOf:
+          - $ref: "#/$defs/Retention"
+          - type: "null"
       winePrefix:
         description: "Any Wine prefixes that Ludusavi wouldn't be able to determine from your roots."
-        default: []
         type: array
+        default: []
         items:
           type: string
   DeflateCompression:
@@ -386,11 +383,53 @@ definitions:
     properties:
       level:
         description: "Range: 1 to 9."
-        default: 6
         type: integer
         format: int32
+        default: 6
+  Ea:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  Epic:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  Faugus:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
   FilePath:
     type: string
+  Gog:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  GogGalaxy:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  Heroic:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
   Integration:
     type: string
     enum:
@@ -399,135 +438,203 @@ definitions:
   Language:
     description: Display language.
     oneOf:
+      - description: Afrikaans
+        type: string
+        const: af-ZA
       - description: Arabic (experimental - currently has graphical display issues)
         type: string
-        enum:
-          - ar-SA
+        const: ar-SA
       - description: Simplified Chinese
         type: string
-        enum:
-          - zh-Hans
+        const: zh-Hans
       - description: Traditional Chinese
         type: string
-        enum:
-          - zh-Hant
+        const: zh-Hant
       - description: Czech
         type: string
-        enum:
-          - cs-CZ
+        const: cs-CZ
       - description: Dutch
         type: string
-        enum:
-          - nl-NL
+        const: nl-NL
       - description: English
         type: string
-        enum:
-          - en-US
+        const: en-US
       - description: Esperanto
         type: string
-        enum:
-          - eo
+        const: eo
       - description: Filipino
         type: string
-        enum:
-          - fil-PH
+        const: fil-PH
       - description: Finnish
         type: string
-        enum:
-          - fi-FI
+        const: fi-FI
       - description: French
         type: string
-        enum:
-          - fr-FR
+        const: fr-FR
       - description: German
         type: string
-        enum:
-          - de-DE
+        const: de-DE
+      - description: Greek
+        type: string
+        const: el-GR
+      - description: Hebrew (experimental - currently has graphical display issues)
+        type: string
+        const: he-IL
+      - description: Hungarian
+        type: string
+        const: hu-HU
       - description: Italian
         type: string
-        enum:
-          - it-IT
+        const: it-IT
       - description: Japanese
         type: string
-        enum:
-          - ja-JP
+        const: ja-JP
       - description: Korean
         type: string
-        enum:
-          - ko-KR
+        const: ko-KR
       - description: Norwegian
         type: string
-        enum:
-          - no-NO
+        const: no-NO
       - description: Polish
         type: string
-        enum:
-          - pl-PL
+        const: pl-PL
       - description: Brazilian Portuguese
         type: string
-        enum:
-          - pt-BR
+        const: pt-BR
       - description: Russian
         type: string
-        enum:
-          - ru-RU
+        const: ru-RU
       - description: Spanish
         type: string
-        enum:
-          - es-ES
+        const: es-ES
       - description: Swedish
         type: string
-        enum:
-          - sv-SE
+        const: sv-SE
       - description: Thai
         type: string
-        enum:
-          - th-TH
+        const: th-TH
       - description: Turkish
         type: string
-        enum:
-          - tr-TR
+        const: tr-TR
       - description: Ukrainian
         type: string
-        enum:
-          - uk-UA
+        const: uk-UA
       - description: Vietnamese
         type: string
-        enum:
-          - vi-VN
+        const: vi-VN
+  Legendary:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  Lutris:
+    type: object
+    properties:
+      database:
+        description: "Full path to the Lutris `pga.db` file, if not contained within the main `path`."
+        anyOf:
+          - $ref: "#/$defs/FilePath"
+          - type: "null"
+        default: ~
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
   ManifestConfig:
     type: object
     properties:
       enable:
-        default: true
         type: boolean
+        default: true
       secondary:
         type: array
         items:
-          $ref: "#/definitions/SecondaryManifestConfig"
+          $ref: "#/$defs/SecondaryManifestConfig"
       url:
-        description: "Where to download the primary manifest. Default: https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
+        description: "Where to download the primary manifest.\nDefault: https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/refs/heads/data/data/manifest.yaml"
         type:
           - string
           - "null"
+  Microsoft:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  Origin:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  Other:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  OtherHome:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  OtherLinux:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  OtherMac:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  OtherWindows:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  OtherWine:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  Prime:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
   RedirectConfig:
     type: object
     properties:
       kind:
         description: When and how to apply the redirect.
+        $ref: "#/$defs/RedirectKind"
         default: restore
-        allOf:
-          - $ref: "#/definitions/RedirectKind"
       source:
         description: The original location when the backup was performed.
+        $ref: "#/$defs/FilePath"
         default: ""
-        allOf:
-          - $ref: "#/definitions/FilePath"
       target:
         description: The new location.
+        $ref: "#/$defs/FilePath"
         default: ""
-        allOf:
-          - $ref: "#/definitions/FilePath"
   RedirectKind:
     type: string
     enum:
@@ -536,410 +643,337 @@ definitions:
       - bidirectional
   RegistryItem:
     type: object
-    required:
-      - raw
     properties:
       raw:
         type: string
+    required:
+      - raw
   Release:
     type: object
     properties:
       check:
-        description: "Whether to check for new releases. If enabled, Ludusavi will check at most once every 24 hours."
-        default: true
+        description: "Whether to check for new releases.\nIf enabled, Ludusavi will check at most once every 24 hours."
         type: boolean
+        default: true
   RestoreConfig:
     type: object
     properties:
       ignoredGames:
         description: Names of games to skip when restoring.
-        default: []
         type: array
+        default: []
         items:
           type: string
         uniqueItems: true
       path:
         description: Full path to a directory from which to restore data.
+        $ref: "#/$defs/FilePath"
         default: "C:/Users/mtken/ludusavi-backup"
-        allOf:
-          - $ref: "#/definitions/FilePath"
       reverseRedirects:
-        default: false
         type: boolean
+        default: false
       sort:
+        $ref: "#/$defs/Sort"
         default:
           key: status
           reversed: false
-        allOf:
-          - $ref: "#/definitions/Sort"
       toggledPaths:
+        $ref: "#/$defs/ToggledPaths"
         default: {}
-        allOf:
-          - $ref: "#/definitions/ToggledPaths"
       toggledRegistry:
+        $ref: "#/$defs/ToggledRegistry"
         default: {}
-        allOf:
-          - $ref: "#/definitions/ToggledRegistry"
   Retention:
     type: object
     properties:
       differential:
         description: "Differential backups to keep. Range: 0-255."
-        default: 0
         type: integer
         format: uint8
-        minimum: 0.0
+        default: 0
+        maximum: 255
+        minimum: 0
       full:
         description: "Full backups to keep. Range: 1-255."
-        default: 1
         type: integer
         format: uint8
-        minimum: 0.0
+        default: 1
+        maximum: 255
+        minimum: 1
   Root:
     oneOf:
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - ea
+            const: ea
+        $ref: "#/$defs/Ea"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - epic
+            const: epic
+        $ref: "#/$defs/Epic"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - gog
+            const: faugus
+        $ref: "#/$defs/Faugus"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - gogGalaxy
+            const: gog
+        $ref: "#/$defs/Gog"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - heroic
+            const: gogGalaxy
+        $ref: "#/$defs/GogGalaxy"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - legendary
+            const: heroic
+        $ref: "#/$defs/Heroic"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          database:
-            description: "Full path to the Lutris `pga.db` file, if not contained within the main `path`."
-            default: ~
-            anyOf:
-              - $ref: "#/definitions/FilePath"
-              - type: "null"
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - lutris
+            const: legendary
+        $ref: "#/$defs/Legendary"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - microsoft
+            const: lutris
+        $ref: "#/$defs/Lutris"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - origin
+            const: microsoft
+        $ref: "#/$defs/Microsoft"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - prime
+            const: origin
+        $ref: "#/$defs/Origin"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - steam
+            const: prime
+        $ref: "#/$defs/Prime"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - uplay
+            const: steam
+        $ref: "#/$defs/Steam"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - otherHome
+            const: uplay
+        $ref: "#/$defs/Uplay"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - otherWine
+            const: otherHome
+        $ref: "#/$defs/OtherHome"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - otherWindows
+            const: otherWine
+        $ref: "#/$defs/OtherWine"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - otherLinux
+            const: otherWindows
+        $ref: "#/$defs/OtherWindows"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - otherMac
+            const: otherLinux
+        $ref: "#/$defs/OtherLinux"
+        required:
+          - store
       - type: object
-        required:
-          - store
         properties:
-          path:
-            description: Where the root is located on your system.
-            default: ""
-            allOf:
-              - $ref: "#/definitions/FilePath"
           store:
             type: string
-            enum:
-              - other
+            const: otherMac
+        $ref: "#/$defs/OtherMac"
+        required:
+          - store
+      - type: object
+        properties:
+          store:
+            type: string
+            const: other
+        $ref: "#/$defs/Other"
+        required:
+          - store
   Runtime:
     type: object
     properties:
+      closeToTray:
+        description: Keep running in the system tray when the window is closed.
+        type: boolean
+        default: false
       networkSecurity:
         description: Control certificate and hostname validation when performing downloads.
+        $ref: "#/$defs/Security"
         default: safe
-        allOf:
-          - $ref: "#/definitions/Security"
       threads:
         description: How many threads to use for parallel scanning.
-        default: ~
         type:
           - integer
           - "null"
         format: uint
-        minimum: 1.0
+        default: ~
+        minimum: 1
   Scan:
     type: object
     properties:
       redirectWine:
         description: Generate best-effort Windows/Wine redirects during scans.
-        default: false
         type: boolean
+        default: false
       showDeselectedGames:
         description: "In the GUI, show games that have been deselected."
-        default: true
         type: boolean
+        default: true
       showUnchangedGames:
         description: "In the GUI, show games that have been scanned, but do not have any changed saves."
-        default: true
         type: boolean
+        default: true
       showUnscannedGames:
         description: "In the GUI, show recent games that have not been scanned yet."
-        default: true
         type: boolean
+        default: true
   SecondaryManifestConfig:
     anyOf:
       - type: object
+        properties:
+          enable:
+            type: boolean
+            default: true
+          integration:
+            $ref: "#/$defs/Integration"
+            default: extend
+          path:
+            $ref: "#/$defs/FilePath"
         required:
           - path
-        properties:
-          enable:
-            default: true
-            type: boolean
-          path:
-            $ref: "#/definitions/FilePath"
       - type: object
-        required:
-          - url
         properties:
           enable:
-            default: true
             type: boolean
+            default: true
+          integration:
+            $ref: "#/$defs/Integration"
+            default: extend
           url:
             type: string
+        required:
+          - url
   Security:
     oneOf:
       - description: Enable certificate and hostname validation when performing downloads.
         type: string
-        enum:
-          - safe
+        const: safe
       - description: Disable certificate and hostname validation when performing downloads.
         type: string
-        enum:
-          - unsafe
+        const: unsafe
   Sort:
     type: object
     properties:
       key:
         description: Main sorting criteria.
+        $ref: "#/$defs/SortKey"
         default: status
-        allOf:
-          - $ref: "#/definitions/SortKey"
       reversed:
         description: "If true, sort reverse alphabetical or from the largest size."
-        default: false
         type: boolean
+        default: false
   SortKey:
     type: string
     enum:
       - name
       - size
       - status
+  Steam:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
   Theme:
     description: Visual theme.
-    type: string
-    enum:
-      - light
-      - dark
+    oneOf:
+      - type: string
+        enum:
+          - light
+          - dark
+      - description: "Follow the system's light/dark setting."
+        type: string
+        const: system
   ToggledPaths:
-    description: "Allows including/excluding specific file paths. Each outer key is a game name, and each nested key is a file path. Boolean true means that a file should be included. Settings on child paths override settings on parent paths."
+    description: "Allows including/excluding specific file paths.\nEach outer key is a game name,\nand each nested key is a file path.\nBoolean true means that a file should be included.\nSettings on child paths override settings on parent paths."
     type: object
     additionalProperties:
       type: object
       additionalProperties:
         type: boolean
   ToggledRegistry:
-    description: "Allows including/excluding specific registry keys. Each outer key is a game name, and each nested key is a registry key path. Settings on child paths override settings on parent paths."
+    description: "Allows including/excluding specific registry keys.\nEach outer key is a game name,\nand each nested key is a registry key path.\nSettings on child paths override settings on parent paths."
     type: object
     additionalProperties:
       type: object
       additionalProperties:
-        $ref: "#/definitions/ToggledRegistryEntry"
+        $ref: "#/$defs/ToggledRegistryEntry"
   ToggledRegistryEntry:
     description: Whether an individual registry key and its values should be included/excluded.
     anyOf:
@@ -949,8 +983,6 @@ definitions:
         type: boolean
       - description: Control inclusion of specific values.
         type: object
-        required:
-          - values
         properties:
           key:
             type:
@@ -960,6 +992,38 @@ definitions:
             type: object
             additionalProperties:
               type: boolean
+        required:
+          - values
+  Uplay:
+    type: object
+    properties:
+      path:
+        description: Where the root is located on your system.
+        $ref: "#/$defs/FilePath"
+        default: ""
+  Watch:
+    type: object
+    properties:
+      enable:
+        description: Back up enabled games automatically when they close while Ludusavi is running.
+        type: boolean
+        default: false
+      exitDelay:
+        description: "How long to wait after a game exits before backing it up, in seconds."
+        type: integer
+        format: uint64
+        default: 4
+        minimum: 0
+      notifications:
+        description: Show desktop notifications when automatic backups finish.
+        type: boolean
+        default: false
+      pollInterval:
+        description: "How often to check for running games, in seconds."
+        type: integer
+        format: uint64
+        default: 2
+        minimum: 1
   WebDavProvider:
     type: string
     enum:
@@ -980,90 +1044,82 @@ definitions:
     properties:
       compression:
         description: Preferred compression method.
+        $ref: "#/$defs/ZipCompression"
         default: deflate
-        allOf:
-          - $ref: "#/definitions/ZipCompression"
   ZstdCompression:
     type: object
     properties:
       level:
         description: "Range: -7 to 22."
-        default: 10
         type: integer
         format: int32
+        default: 10
   camelCase:
     oneOf:
       - type: object
-        required:
-          - Custom
         properties:
           Custom:
             type: object
-            required:
-              - id
             properties:
               id:
                 type: string
+            required:
+              - id
         additionalProperties: false
-      - type: object
         required:
-          - Box
+          - Custom
+      - type: object
         properties:
           Box:
             type: object
-            required:
-              - id
             properties:
               id:
                 type: string
+            required:
+              - id
         additionalProperties: false
-      - type: object
         required:
-          - Dropbox
+          - Box
+      - type: object
         properties:
           Dropbox:
             type: object
-            required:
-              - id
             properties:
               id:
                 type: string
+            required:
+              - id
         additionalProperties: false
-      - type: object
         required:
-          - GoogleDrive
+          - Dropbox
+      - type: object
         properties:
           GoogleDrive:
             type: object
-            required:
-              - id
             properties:
               id:
                 type: string
+            required:
+              - id
         additionalProperties: false
-      - type: object
         required:
-          - OneDrive
+          - GoogleDrive
+      - type: object
         properties:
           OneDrive:
             type: object
-            required:
-              - id
             properties:
               id:
                 type: string
+            required:
+              - id
         additionalProperties: false
-      - type: object
         required:
-          - Ftp
+          - OneDrive
+      - type: object
         properties:
           Ftp:
             type: object
-            required:
-              - host
-              - id
-              - port
-              - username
             properties:
               host:
                 type: string
@@ -1074,18 +1130,18 @@ definitions:
                 format: int32
               username:
                 type: string
+            required:
+              - id
+              - host
+              - port
+              - username
         additionalProperties: false
-      - type: object
         required:
-          - Smb
+          - Ftp
+      - type: object
         properties:
           Smb:
             type: object
-            required:
-              - host
-              - id
-              - port
-              - username
             properties:
               host:
                 type: string
@@ -1096,25 +1152,32 @@ definitions:
                 format: int32
               username:
                 type: string
+            required:
+              - id
+              - host
+              - port
+              - username
         additionalProperties: false
-      - type: object
         required:
-          - WebDav
+          - Smb
+      - type: object
         properties:
           WebDav:
             type: object
-            required:
-              - id
-              - provider
-              - url
-              - username
             properties:
               id:
                 type: string
               provider:
-                $ref: "#/definitions/WebDavProvider"
+                $ref: "#/$defs/WebDavProvider"
               url:
                 type: string
               username:
                 type: string
+            required:
+              - id
+              - url
+              - username
+              - provider
         additionalProperties: false
+        required:
+          - WebDav
