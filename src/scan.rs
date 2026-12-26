@@ -1135,6 +1135,35 @@ fn scan_game_for_backup_add_prefix(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Partition {
+    All,
+    Saves,
+    Settings,
+}
+
+impl Partition {
+    pub fn settings_path(root: &StrictPath, machine: &str) -> StrictPath {
+        root.joined(format!("config/machine-{machine}"))
+    }
+
+    pub fn filter(self, scan: &mut crate::scan::ScanInfo) {
+        use crate::{resource::manifest::Tag, scan::ScanChange};
+        if self == Self::All {
+            return;
+        }
+        scan.found_files.retain(|_, file| {
+            // Deletions originate from this partition's own previous backup.
+            file.change == ScanChange::Removed
+                || (file.tags.len() == 1 && file.tags.contains(&Tag::Config)) == (self == Self::Settings)
+        });
+        if self == Self::Settings {
+            scan.found_registry_keys.clear();
+            scan.dumped_registry = None;
+        }
+    }
+}
+
 pub fn prepare_backup_target(target: &StrictPath) -> Result<(), Error> {
     if target.exists() && !target.is_dir() {
         log::error!("Backup target exists, but is not a directory: {target:?}");

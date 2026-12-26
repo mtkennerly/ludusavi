@@ -315,6 +315,15 @@ custom-game-will-extend = This custom game extends a manifest entry
 
 operation-will-only-include-listed-games = This will only process the games that are currently listed
 
+game-settings = Game settings
+game-settings-together = Back up with saves
+game-settings-separate = Back up separately per computer
+game-settings-exclude = Don’t back up
+shared-saves = Shared saves
+machine-settings = Settings for { $machine }
+machine-unavailable = Cannot determine this computer’s name. Separate backups require a computer name.
+manual-cloud-only = Manual sync only
+
 automatic-backup-enabled = Back up enabled games automatically when they close while Ludusavi is running
 automatic-backup-exit-delay = Delay after exit (seconds)
 automatic-backup-flatpak-warning = Automatic backup cannot detect games outside the Flatpak sandbox.

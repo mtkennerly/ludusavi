@@ -9,7 +9,7 @@ use unic_langid::LanguageIdentifier;
 use crate::{
     prelude::{CommandError, Error, StrictPath, VARIANT},
     resource::{
-        config::{BackupFormat, CustomGameKind, RedirectKind, Root, SortKey, Theme, ZipCompression},
+        config::{BackupFormat, CustomGameKind, GameSettings, RedirectKind, Root, SortKey, Theme, ZipCompression},
         manifest::Store,
     },
     scan::{BackupError, OperationStatus, OperationStepDecision, ScanChange, game_filter},
@@ -1627,6 +1627,36 @@ impl Translator {
 
     pub fn operation_will_only_include_listed_games(&self) -> String {
         translate("operation-will-only-include-listed-games")
+    }
+
+    pub fn game_settings_field(&self) -> String {
+        self.field(&translate("game-settings"))
+    }
+
+    pub fn game_settings_mode(&self, mode: GameSettings) -> String {
+        translate(match mode {
+            GameSettings::Together => "game-settings-together",
+            GameSettings::Separate => "game-settings-separate",
+            GameSettings::Exclude => "game-settings-exclude",
+        })
+    }
+
+    pub fn shared_saves(&self) -> String {
+        translate("shared-saves")
+    }
+
+    pub fn machine_settings(&self, machine: &str) -> String {
+        let mut args = FluentArgs::new();
+        args.set("machine", machine);
+        translate_args("machine-settings", &args)
+    }
+
+    pub fn machine_unavailable(&self) -> String {
+        translate("machine-unavailable")
+    }
+
+    pub fn manual_cloud_only(&self) -> String {
+        translate("manual-cloud-only")
     }
 
     pub fn automatic_backup_enabled(&self) -> String {

@@ -18,6 +18,14 @@ macro_rules! possible_values {
     }};
 }
 
+fn parse_machine(label: &str) -> Result<String, String> {
+    if crate::resource::config::valid_machine_label(label) {
+        Ok(label.to_ascii_lowercase())
+    } else {
+        Err("Use 1-64 letters (ASCII), digits, underscores or hyphens".into())
+    }
+}
+
 fn parse_strict_path(path: &str) -> Result<StrictPath, std::io::Error> {
     let cwd = StrictPath::cwd();
     Ok(StrictPath::relative(path.to_owned(), Some(cwd.raw())))
@@ -147,6 +155,10 @@ pub enum Subcommand {
         /// When not specified, this defers to the config file.
         #[clap(long, value_parser = parse_strict_path)]
         path: Option<StrictPath>,
+        /// Back up config-only files to config/machine-NAME and other data to saves
+        /// under a dedicated --path. Cloud sync applies to saves only.
+        #[clap(long, value_name="NAME", requires="path", value_parser=parse_machine, conflicts_with="api")]
+        split_config: Option<String>,
 
         /// Don't ask for confirmation.
         #[clap(long)]
@@ -559,6 +571,10 @@ pub enum Subcommand {
         /// When not specified, this defers to the config file.
         #[clap(long, value_parser = parse_strict_path)]
         path: Option<StrictPath>,
+        /// Back up config-only files to config/machine-NAME and other data to saves
+        /// under a dedicated --path. Cloud sync applies to saves only.
+        #[clap(long, value_name="NAME", requires="path", value_parser=parse_machine)]
+        split_config: Option<String>,
 
         /// Format in which to store new backups.
         /// When not specified, this defers to the config file.
@@ -1048,6 +1064,20 @@ mod tests {
     }
 
     #[test]
+    fn split_config_uses_a_single_safe_folder_component() {
+        for command in ["backup", "watch"] {
+            let args = ["ludusavi", command, "--path", "out", "--split-config"];
+            let parse = |extra: &[&str]| Cli::try_parse_from(args.iter().chain(extra));
+            for label in ["../other", "a/b", r"a\b", "C:", ".", "", "a b"] {
+                assert!(parse(&[label]).is_err());
+            }
+            assert!(Cli::try_parse_from(["ludusavi", command, "--split-config", "deck"]).is_err());
+            assert!(parse(&["deck", "--cloud-sync"]).is_ok());
+            assert!(parse(&["My_Deck-1"]).is_ok());
+        }
+    }
+
+    #[test]
     fn accepts_cli_backup_with_minimal_arguments() {
         check_args(
             &["ludusavi", "backup"],
@@ -1058,6 +1088,7 @@ mod tests {
                 debug: false,
                 no_interactive: false,
                 sub: Some(Subcommand::Backup {
+                    split_config: None,
                     preview: false,
                     path: None,
                     force: false,
@@ -1123,6 +1154,7 @@ mod tests {
                 debug: false,
                 no_interactive: false,
                 sub: Some(Subcommand::Backup {
+                    split_config: None,
                     preview: true,
                     path: Some(StrictPath::relative(s("tests/backup"), Some(repo_raw()))),
                     force: true,
@@ -1158,6 +1190,7 @@ mod tests {
                 debug: false,
                 no_interactive: false,
                 sub: Some(Subcommand::Backup {
+                    split_config: None,
                     preview: false,
                     path: Some(StrictPath::relative(s("tests/fake"), Some(repo_raw()))),
                     force: false,
@@ -1201,6 +1234,7 @@ mod tests {
                     debug: false,
                     no_interactive: false,
                     sub: Some(Subcommand::Backup {
+                        split_config: None,
                         preview: false,
                         path: None,
                         force: false,
@@ -1237,6 +1271,7 @@ mod tests {
                 debug: false,
                 no_interactive: false,
                 sub: Some(Subcommand::Backup {
+                    split_config: None,
                     preview: false,
                     path: None,
                     force: false,
@@ -1868,6 +1903,7 @@ mod tests {
             debug: false,
             no_interactive: false,
             sub: Some(Subcommand::Watch {
+                split_config: None,
                 preview: false,
                 path: None,
                 format: None,
@@ -1913,6 +1949,7 @@ mod tests {
             debug: false,
             no_interactive: false,
             sub: Some(Subcommand::Watch {
+                split_config: None,
                 preview: true,
                 path: None,
                 format: None,

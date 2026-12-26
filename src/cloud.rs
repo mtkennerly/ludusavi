@@ -12,6 +12,67 @@ use crate::{
     scan::{BackupId, BackupInfo, OperationStepDecision, ScanChange, ScanInfo, layout::BackupLayout},
 };
 
+/// Keep split mirrors outside the combined remote tree: rclone sync can delete
+/// everything in its destination that is absent from the source.
+pub fn split_remote(root: &str, machine: Option<&str>) -> Result<String, Error> {
+    let path = root.replace('\\', "/");
+    let base = path.trim_end_matches('/');
+    if base.trim().is_empty() || matches!(base.rsplit('/').next(), Some("." | "..")) {
+        return Err(Error::CloudPathInvalid);
+    }
+    match machine {
+        None => Ok(format!("{base}-saves")),
+        Some(name) if crate::resource::config::valid_machine_label(name) => {
+            Ok(format!("{base}-settings/machine-{name}"))
+        }
+        Some(_) => Err(Error::CloudPathInvalid),
+    }
+}
+
+pub fn target(config: &Config, settings: bool) -> Result<(StrictPath, String), Error> {
+    use crate::{resource::config::MACHINE, scan::Partition};
+    if config.backup.path.raw().trim().is_empty() {
+        return Err(Error::CannotPrepareBackupTarget {
+            path: config.backup.path.clone(),
+        });
+    }
+    let (part, local) = config
+        .backup
+        .targets()
+        .into_iter()
+        .find(|(part, _)| (*part == Partition::Settings) == settings)
+        .ok_or(Error::CloudPathInvalid)?;
+    let base = &config.cloud.path;
+    let cloud = match part {
+        Partition::All => base.clone(),
+        Partition::Saves => split_remote(base, None)?,
+        Partition::Settings => split_remote(base, Some(MACHINE.as_deref().ok_or(Error::CloudPathInvalid)?))?,
+    };
+    Ok((local, cloud))
+}
+
+/// A previously selected split folder must never be compared to the combined remote.
+pub fn restore_remote(config: &Config, local: &StrictPath) -> Option<String> {
+    let root = &config.backup.path;
+    if is_machine_folder(local) {
+        return None;
+    }
+    if local == &root.joined("saves") {
+        return split_remote(&config.cloud.path, None).ok();
+    }
+    // The command line still uses the combined folder in the other modes.
+    if local == root {
+        return Some(config.cloud.path.clone());
+    }
+    (config.backup.game_settings.together() && !root.joined("config").is_prefix_of(local))
+        .then(|| config.cloud.path.clone())
+}
+
+fn is_machine_folder(path: &StrictPath) -> bool {
+    path.leaf().is_some_and(|s| s.starts_with("machine-"))
+        && path.parent().and_then(|p| p.leaf()).as_deref() == Some("config")
+}
+
 pub fn validate_cloud_config(config: &Config, cloud_path: &str) -> Result<Remote, Error> {
     if !config.apps.rclone.is_valid() {
         return Err(Error::RcloneUnavailable);
@@ -939,7 +1000,31 @@ impl Rclone {
             args.push("--dry-run".to_string());
         }
 
-        if !game_dirs.is_empty() {
+        // A combined mirror must not upload or delete nested split histories
+        // after changing modes. A real game named saves/config has a mapping.
+        let protected = ["saves", "config"]
+            .into_iter()
+            .filter(|name| {
+                let path = local.joined(name);
+                path.is_dir() && !path.joined("mapping.yaml").is_file()
+            })
+            .collect::<Vec<_>>();
+        // Someone may already use an ordinary folder with this name.
+        let split = is_machine_folder(local)
+            || (local.leaf().as_deref() == Some("saves") && remote_path.trim_end_matches('/').ends_with("-saves"));
+        if (!protected.is_empty() || split)
+            && game_dirs.is_empty()
+            && direction == SyncDirection::Upload
+            && !finality.preview()
+            && BackupLayout::new(local.clone()).restorable_game_set().is_empty()
+        {
+            return Err(CommandError::Launched {
+                program: self.app.path.raw().into(),
+                args: vec![],
+                raw: "Refusing to mirror an empty backup over the remote".into(),
+            });
+        }
+        if !game_dirs.is_empty() || !protected.is_empty() {
             if let Some(flag) = Self::conflicting_filter(&args, env_var) {
                 return Err(CommandError::Launched {
                     program: self.app.path.raw().into(),
@@ -952,6 +1037,10 @@ impl Rclone {
             // aren't deleted and case variants don't match the selected folders.
             args.push("--delete-excluded=false".to_string());
             args.push("--ignore-case=false".to_string());
+        }
+
+        for name in protected {
+            args.push(format!("--exclude=/{name}/**"));
         }
 
         for game_dir in game_dirs {
@@ -1735,6 +1824,63 @@ backups:
                 );
             }
             other => panic!("Unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_upload_is_only_refused_for_split_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rclone = Rclone::new(
+            App {
+                path: StrictPath::new("rclone"),
+                arguments: "".to_string(),
+            },
+            Remote::Custom {
+                id: "cloud".to_string(),
+            },
+        );
+        for (local, remote, ok) in [
+            ("saves", "library-saves", false),
+            ("saves", "library", true),
+            ("config/machine-pc", "library-settings/machine-pc", false),
+            ("other", "library", true),
+        ] {
+            let local = StrictPath::from(tmp.path()).joined(local);
+            let args = rclone.sync_args_with_env(&local, remote, SyncDirection::Upload, Finality::Final, &[], |_| None);
+            assert_eq!(ok, args.is_ok(), "{local:?} -> {remote}");
+        }
+    }
+
+    #[test]
+    fn split_cloud_destinations_are_disjoint() {
+        use crate::resource::config::GameSettings;
+        let mut config = Config::default();
+        config.cloud.path = "nested/library/".into();
+        let root = config.backup.path.clone();
+        assert_eq!(
+            (root.clone(), config.cloud.path.clone()),
+            target(&config, false).unwrap()
+        );
+        for mode in [GameSettings::Separate, GameSettings::Exclude] {
+            config.backup.game_settings = mode;
+            let (saves, cloud) = target(&config, false).unwrap();
+            assert_eq!(root.joined("saves"), saves);
+            assert_eq!("nested/library-saves", cloud);
+            assert_eq!(Some(cloud), restore_remote(&config, &saves));
+            assert_eq!(None, restore_remote(&config, &root.joined("config/machine-other")));
+            assert_eq!(Some(config.cloud.path.clone()), restore_remote(&config, &root));
+            assert_eq!(mode == GameSettings::Separate, target(&config, true).is_ok());
+        }
+        assert_eq!(
+            "nested/library-settings/machine-pc",
+            split_remote("nested\\library/", Some("pc")).unwrap()
+        );
+        assert_ne!(
+            split_remote("library", Some("pc")),
+            split_remote("library", Some("deck"))
+        );
+        for bad in ["", "/", "dir/..", "./"] {
+            assert!(split_remote(bad, None).is_err());
         }
     }
 

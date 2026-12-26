@@ -366,6 +366,18 @@ pub fn nav<'a>(screen: Screen, current_screen: Screen) -> Button<'a> {
         })
 }
 
+pub fn settings_cloud<'a>(operation: &Operation, direction: SyncDirection) -> Element<'a> {
+    let icon = match direction {
+        SyncDirection::Upload => Icon::Upload,
+        SyncDirection::Download => Icon::Download,
+    };
+    template(
+        icon.text(),
+        operation.idle().then_some(Message::ConfirmSettingsCloud(direction)),
+        None,
+    )
+}
+
 pub fn upload<'a>(operation: &Operation) -> Element<'a> {
     template(
         Icon::Upload.text(),

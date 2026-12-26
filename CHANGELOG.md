@@ -1,3 +1,8 @@
+## Unreleased
+
+* Added:
+  * CLI: `backup` and `watch` can separate config-only files by machine with `--split-config` (#218).
+
 ## v0.32.1 (2026-12-24)
 
 * Fixed:
