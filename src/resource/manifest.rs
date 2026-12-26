@@ -1527,8 +1527,10 @@ game:
             expanded: false,
         };
 
-        let mut config = Config::default();
-        config.custom_games = vec![custom];
+        let config = Config {
+            custom_games: vec![custom],
+            ..Default::default()
+        };
 
         let mut manifest = Manifest::default();
         manifest.add_custom_games(&config);
@@ -1589,8 +1591,10 @@ game:
             expanded: false,
         };
 
-        let mut config = Config::default();
-        config.custom_games = vec![custom, ignored];
+        let config = Config {
+            custom_games: vec![custom, ignored],
+            ..Default::default()
+        };
 
         let mut manifest = Manifest::load_from_string(
             r#"

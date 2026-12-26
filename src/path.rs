@@ -842,11 +842,22 @@ impl StrictPath {
         let template = windows_staging_path(&template, RANDOM_NAME_LEN)?;
         #[cfg(windows)]
         let parent = template.parent().unwrap_or(parent);
-        let temp = tempfile::Builder::new()
-            .prefix(Self::TEMP_FILE_PREFIX)
-            .rand_bytes(RANDOM_NAME_LEN)
-            .tempfile_in(parent)?
-            .into_temp_path();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(Self::TEMP_FILE_PREFIX).rand_bytes(RANDOM_NAME_LEN);
+        #[cfg(unix)]
+        let temp = if target_path.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            // Keep replacements private while writing; `commit` restores the target's permissions.
+            builder.tempfile_in(parent)?.into_temp_path()
+        } else {
+            // Respect the process umask for newly created files, matching `File::create`.
+            builder
+                .make_in(parent, |path| {
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+                })?
+                .into_temp_path()
+        };
+        #[cfg(not(unix))]
+        let temp = builder.tempfile_in(parent)?.into_temp_path();
         Ok(StagedFile {
             temp,
             target: self.clone(),
@@ -2803,14 +2814,19 @@ mod tests {
             let link = tmp.path().join("link.dat");
             symlink(&target, &link).unwrap();
 
+            let reference = tmp.path().join("reference.dat");
+            std::fs::File::create(&reference).unwrap();
+            let default_mode = reference.metadata().unwrap().permissions().mode() & 0o777;
+
             let staged = StrictPath::from(target.as_path()).stage().unwrap();
             staged.path().write_with_content("original").unwrap();
             staged.commit().unwrap();
-            assert_eq!(0, target.metadata().unwrap().permissions().mode() & 0o077);
+            assert_eq!(default_mode, target.metadata().unwrap().permissions().mode() & 0o777);
 
             for (file, content) in [(&target, "regular"), (&link, "symlink")] {
                 std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o4640)).unwrap();
                 let staged = StrictPath::from(file.as_path()).stage().unwrap();
+                assert_eq!(0, staged.path().metadata().unwrap().permissions().mode() & 0o077);
                 staged.path().write_with_content(content).unwrap();
                 staged.commit().unwrap();
                 assert_eq!(0o640, target.metadata().unwrap().permissions().mode() & 0o7777);

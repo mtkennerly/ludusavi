@@ -182,6 +182,28 @@ pub fn acquire_for(app_dir: &StrictPath, activation: &Activation) -> Acquire {
     }
 }
 
+#[cfg(any(unix, test))]
+fn unix_socket_dir(
+    xdg_runtime_dir: Option<std::path::PathBuf>,
+    flatpak_id: Option<&str>,
+    temp_dir: std::path::PathBuf,
+) -> std::path::PathBuf {
+    let Some(runtime_dir) = xdg_runtime_dir.filter(|p| p.is_dir()) else {
+        return temp_dir;
+    };
+
+    if let Some(flatpak_id) = flatpak_id.filter(|id| !id.trim().is_empty()) {
+        // Inside Flatpak, `$XDG_RUNTIME_DIR` is private per sandbox instance,
+        // whereas `$XDG_RUNTIME_DIR/app/$FLATPAK_ID` is shared across instances.
+        let flatpak_dir = runtime_dir.join("app").join(flatpak_id);
+        if flatpak_dir.is_dir() {
+            return flatpak_dir;
+        }
+    }
+
+    runtime_dir
+}
+
 #[cfg(windows)]
 mod platform {
     use std::{io::Write, time::Duration};
@@ -332,10 +354,11 @@ mod platform {
     use crate::prelude::StrictPath;
 
     fn socket_path(app_dir: &StrictPath) -> PathBuf {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
+        let base = super::unix_socket_dir(
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            crate::prelude::FLATPAK_ID.as_deref(),
+            std::env::temp_dir(),
+        );
         base.join(format!("ludusavi-gui-{}.sock", instance_id(app_dir)))
     }
 
@@ -594,5 +617,48 @@ mod tests {
         };
         assert!(instance.take_receiver().is_some());
         assert!(instance.take_receiver().is_none());
+    }
+
+    #[test]
+    fn unix_socket_dir_prefers_shared_flatpak_runtime_dir_when_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = tmp.path().join("runtime");
+        let temp_dir = tmp.path().join("temp");
+        let flatpak_id = "com.github.mtkennerly.ludusavi";
+        let flatpak_dir = runtime_dir.join("app").join(flatpak_id);
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // Non-Flatpak uses XDG_RUNTIME_DIR directly.
+        assert_eq!(
+            runtime_dir,
+            unix_socket_dir(Some(runtime_dir.clone()), None, temp_dir.clone()),
+        );
+
+        // Missing Flatpak app subdir falls back to XDG_RUNTIME_DIR.
+        assert_eq!(
+            runtime_dir,
+            unix_socket_dir(Some(runtime_dir.clone()), Some(flatpak_id), temp_dir.clone()),
+        );
+
+        // Existing `$XDG_RUNTIME_DIR/app/$FLATPAK_ID` is used for Flatpak IPC.
+        std::fs::create_dir_all(&flatpak_dir).unwrap();
+        assert_eq!(
+            flatpak_dir,
+            unix_socket_dir(Some(runtime_dir.clone()), Some(flatpak_id), temp_dir.clone()),
+        );
+
+        // Empty FLATPAK_ID ignores the Flatpak branch.
+        assert_eq!(
+            runtime_dir,
+            unix_socket_dir(Some(runtime_dir.clone()), Some(""), temp_dir.clone()),
+        );
+
+        // Missing or nonexistent XDG_RUNTIME_DIR falls back to temp_dir.
+        assert_eq!(temp_dir, unix_socket_dir(None, Some(flatpak_id), temp_dir.clone()),);
+        assert_eq!(
+            temp_dir,
+            unix_socket_dir(Some(tmp.path().join("nonexistent")), Some(flatpak_id), temp_dir.clone(),),
+        );
     }
 }

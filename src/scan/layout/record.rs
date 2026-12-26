@@ -22,7 +22,9 @@ use std::{
 
 use sha1::Digest;
 
-use super::{Backup, FullBackup, GameLayout, IndividualMapping, IndividualMappingFile, MappingState, SOLO};
+use super::{
+    Backup, FullBackup, GameLayout, IndividualMapping, IndividualMappingFile, MappingState, PlannedRegistry, SOLO,
+};
 use crate::{
     path::StrictPath,
     prelude::{AnyError, Error},
@@ -386,6 +388,15 @@ impl GameLayout {
         prepare_backup_target(&self.path)
             .map_err(|_| format!("unable to prepare backup target: {}", self.path.render()))?;
 
+        let registry = PlannedRegistry::read(scan);
+        if registry.is_failed() {
+            return Ok(Some(BackupInfo {
+                discarded: true,
+                failed_registry: registry.failed,
+                ..Default::default()
+            }));
+        }
+
         // Work in a folder that isn't recognized as a record, and rename it once it's complete.
         // Until then, it's deleted automatically if anything goes wrong.
         let parent = self.path.as_std_path_buf()?;
@@ -421,14 +432,14 @@ impl GameLayout {
                 BackupFormat::Simple => SOLO.to_string(),
                 BackupFormat::Zip => ARCHIVE.to_string(),
             },
-            ..layout.plan_full_backup(scan, now, format, Retention::default())
+            ..layout.plan_full_backup(scan, now, format, Retention::default(), &registry)
         };
         let backup = Backup::Full(full.clone());
         if !backup.needed() {
             return Ok(None);
         }
 
-        let (info, _) = layout.execute_backup(&backup, scan, format);
+        let (info, _) = layout.execute_backup(&backup, scan, format, &registry);
         if !info.successful() {
             return Ok(Some(BackupInfo {
                 discarded: true,

@@ -219,15 +219,17 @@ pub fn generate_restore_redirect(
         if let Some(prefix) = &context.preferred_prefix {
             let prefix_sp = StrictPath::new(prefix_path);
             let wine_user = prefix::detect_wine_user_from_raw_path(stored_raw, prefix_path);
-            // If the original prefix still exists, stay in it unless the user
-            // explicitly configured a different prefix for this game.
-            let target_prefix = if context.detected
-                && let Some(existing) = Prefix::validated(&prefix_sp)
-            {
-                if wine_user.is_none() || wine_user.as_deref() == Some(existing.wine_user.as_str()) {
+            // If the original prefix still exists (along with the stored user folder, if any),
+            // stay in it unless the user explicitly configured a different prefix for this game.
+            let target_prefix = if context.detected {
+                if Prefix::has_valid_layout_for_user(&prefix_sp, wine_user.as_deref()) {
                     return None;
                 }
-                existing
+                if let Some(existing) = Prefix::validated(&prefix_sp) {
+                    existing
+                } else {
+                    prefix.clone()
+                }
             } else {
                 prefix.clone()
             };
@@ -283,7 +285,7 @@ fn materialize_to_wine(semantic: &Path, prefix: &Prefix) -> Option<StrictPath> {
         Base::WinSavedGames => format!("drive_c/users/{}/Saved Games", prefix.wine_user),
         Base::WinPublic => "drive_c/users/Public".to_string(),
         Base::WinProgramData => "drive_c/ProgramData".to_string(),
-        Base::WinDir => "drive_c/Windows".to_string(),
+        Base::WinDir => "drive_c/windows".to_string(),
         Base::WinHome => format!("drive_c/users/{}", prefix.wine_user),
         Base::WinDrive(c) => {
             let drive = prefix.path.joined(format!("drive_{c}"));
@@ -386,6 +388,17 @@ mod tests {
                 &wine,
             )
         );
+        assert_eq!(
+            Some(StrictPath::new(format!(
+                "{}/drive_c/windows/game.ini",
+                prefix.joined("pfx").raw()
+            ))),
+            generate_restore_redirect(
+                &StrictPath::new("C:/Windows/game.ini"),
+                &BackupSemantics::default(),
+                &wine,
+            )
+        );
     }
 
     #[test]
@@ -405,6 +418,21 @@ mod tests {
             )]
             .into(),
         };
+        assert_eq!(
+            None,
+            generate_restore_redirect(
+                &StrictPath::new(format!(
+                    "{}/drive_c/users/deck/AppData/Roaming/game/save.dat",
+                    prefix.render()
+                )),
+                &semantics,
+                &wine,
+            )
+        );
+
+        // Even when the original prefix also contains `steamuser` (so `Prefix::validated` picks `steamuser`),
+        // a backup from an existing `deck` user folder stays in `deck`.
+        std::fs::create_dir_all(tmp.path().join("drive_c/users/steamuser")).unwrap();
         assert_eq!(
             None,
             generate_restore_redirect(

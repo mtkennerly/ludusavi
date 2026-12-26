@@ -372,7 +372,6 @@ where
                                 .downcast_mut::<text_input::State<Renderer::Paragraph>>()
                                 .move_cursor_to_end();
                             shell.invalidate_layout();
-                            shell.request_redraw();
                         }
 
                         if let Some(draft) = state.draft.as_deref()
@@ -391,8 +390,10 @@ where
                             .downcast_mut::<text_input::State<Renderer::Paragraph>>();
                         restore_cursor(text_input_state, cursor_before);
                         shell.invalidate_layout();
-                        shell.request_redraw();
                     }
+                    // `TextInput::update` relies on its published message to trigger a redraw;
+                    // since we intercept `InternalEvent::Input`, always request one here.
+                    shell.request_redraw();
                 }
                 InternalEvent::Submit => {
                     if let Some(target) = self.commit_draft(state, shell)
