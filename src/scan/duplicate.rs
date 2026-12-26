@@ -31,6 +31,9 @@ impl Duplication {
             if item.enabled && item.change != ScanChange::Removed {
                 active += 1;
             }
+            if total >= 2 && active >= 2 {
+                return Duplication::Duplicate;
+            }
         }
 
         if total < 2 {
@@ -47,12 +50,6 @@ impl Duplication {
 pub struct DuplicateDetectorEntry {
     enabled: bool,
     change: ScanChange,
-}
-
-impl DuplicateDetectorEntry {
-    pub fn is_inert(&self) -> bool {
-        !self.enabled || self.change.is_inert()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -96,13 +93,6 @@ impl DuplicateDetector {
 
         for (scan_key, item) in &scan_info.found_files {
             let path = self.pick_path(scan_key, item);
-            if let Some(existing) = self.files.get(&path).map(|x| x.keys()) {
-                // Len 0: No games to update counts for.
-                // Len 2+: These games already include the item in their duplicate counts.
-                if existing.len() == 1 {
-                    stale.extend(existing.cloned());
-                }
-            }
             self.files.entry(path.clone()).or_default().insert(
                 scan_info.game_name.clone(),
                 DuplicateDetectorEntry {
@@ -118,11 +108,6 @@ impl DuplicateDetector {
 
         for (scan_key, item) in &scan_info.found_registry_keys {
             let path = scan_key.clone();
-            if let Some(existing) = self.registry.get(&path).map(|x| x.keys())
-                && existing.len() == 1
-            {
-                stale.extend(existing.cloned());
-            }
             self.registry.entry(path.clone()).or_default().insert(
                 scan_info.game_name.clone(),
                 DuplicateDetectorEntry {
@@ -157,12 +142,13 @@ impl DuplicateDetector {
             }
         }
 
+        stale.extend(self.duplicate_games(&scan_info.game_name));
+
         for game in &stale {
             self.game_duplicated_items
                 .insert(game.clone(), self.count_duplicated_items_for(game));
         }
 
-        stale.extend(self.duplicate_games(&scan_info.game_name));
         stale.remove(&scan_info.game_name);
         stale
     }
@@ -229,7 +215,7 @@ impl DuplicateDetector {
 
     fn pick_path(&self, scan_key: &StrictPath, file: &ScannedFile) -> StrictPath {
         match &file.original_path {
-            Some(op) => op.clone(),
+            Some(op) => file.redirected.as_ref().unwrap_or(op).clone(),
             None => scan_key.clone(),
         }
     }
@@ -289,32 +275,44 @@ impl DuplicateDetector {
 
     fn count_duplicated_items_for(&self, game: &str) -> DuplicateDetectorCount {
         let mut tally = DuplicateDetectorCount::default();
-        for item in self.files.values() {
-            if item.contains_key(game) && item.len() > 1 {
-                tally.non_unique += 1;
-                if item.values().filter(|x| !x.is_inert()).count() <= 1 {
-                    tally.resolved += 1;
-                }
-            }
-        }
-        for item in self.registry.values() {
-            if item.contains_key(game) && item.len() > 1 {
-                tally.non_unique += 1;
-                if item.values().filter(|x| !x.is_inert()).count() <= 1 {
-                    tally.resolved += 1;
-                }
-            }
-        }
-        for item in self.registry_values.values() {
-            for item in item.values() {
-                if item.contains_key(game) && item.len() > 1 {
+        let mut count_item =
+            |games: &HashMap<String, DuplicateDetectorEntry>| match Duplication::evaluate(games.values()) {
+                Duplication::Unique => {}
+                Duplication::Resolved => {
                     tally.non_unique += 1;
-                    if item.values().filter(|x| !x.is_inert()).count() <= 1 {
-                        tally.resolved += 1;
+                    tally.resolved += 1;
+                }
+                Duplication::Duplicate => {
+                    tally.non_unique += 1;
+                }
+            };
+
+        if let Some(files) = self.game_files.get(game) {
+            for file in files {
+                if let Some(games) = self.files.get(file) {
+                    count_item(games);
+                }
+            }
+        }
+        if let Some(registry_keys) = self.game_registry.get(game) {
+            for registry in registry_keys {
+                if let Some(games) = self.registry.get(registry) {
+                    count_item(games);
+                }
+            }
+        }
+        if let Some(registry_keys) = self.game_registry_values.get(game) {
+            for (registry_key, registry_values) in registry_keys {
+                if let Some(values) = self.registry_values.get(registry_key) {
+                    for registry_value in registry_values {
+                        if let Some(games) = values.get(registry_value) {
+                            count_item(games);
+                        }
                     }
                 }
             }
         }
+
         tally
     }
 
@@ -1043,5 +1041,158 @@ mod tests {
         );
         assert_eq!(Duplication::Resolved, detector.is_game_duplicated("g1"));
         assert_eq!(Duplication::Resolved, detector.overall());
+    }
+
+    #[test]
+    fn adding_third_game_refreshes_existing_games_from_resolved_to_duplicate() {
+        let mut detector = DuplicateDetector::default();
+        let reg = RegistryItem::from("HKEY_CURRENT_USER/Software/Game");
+
+        // g1 (enabled) and g2 (disabled) share a file, registry key, and registry value -> Resolved.
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g1"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_new() },
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("v1"),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g2"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_new() },
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("v1"),
+                },
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(Duplication::Resolved, detector.is_game_duplicated("g1"));
+        assert_eq!(Duplication::Resolved, detector.is_game_duplicated("g2"));
+
+        // Adding g3 (enabled) turns those resolved duplicates into active duplicates for all games.
+        let stale = detector.add_game(
+            &ScanInfo {
+                game_name: s("g3"),
+                found_files: hash_map! { "f1".into(): ScannedFile::new(1, "h1").change_new() },
+                found_registry_keys: hash_map! {
+                    reg.clone(): ScannedRegistry::new()
+                        .change_as(ScanChange::New)
+                        .with_value_new("v1"),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(hash_set![s("g1"), s("g2")], stale);
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("g1"));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("g2"));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("g3"));
+        assert_eq!(Duplication::Duplicate, detector.overall());
+    }
+
+    #[test]
+    fn restore_mode_uses_redirected_target_path_for_duplication() {
+        let mut detector = DuplicateDetector::default();
+
+        // Two games with the same original_path restored to different Wine prefixes are unique.
+        let key_a = StrictPath::from("backup-a/save.dat");
+        let file_a = ScannedFile {
+            original_path: Some(StrictPath::new(s("C:/users/steamuser/save.dat"))),
+            redirected: Some(StrictPath::new(s("/prefixes/111/drive_c/users/steamuser/save.dat"))),
+            change: ScanChange::New,
+            ..Default::default()
+        };
+        let key_b = StrictPath::from("backup-b/save.dat");
+        let file_b = ScannedFile {
+            original_path: Some(StrictPath::new(s("C:/users/steamuser/save.dat"))),
+            redirected: Some(StrictPath::new(s("/prefixes/222/drive_c/users/steamuser/save.dat"))),
+            change: ScanChange::New,
+            ..Default::default()
+        };
+
+        // Two games with different original_paths restored to the same redirected target collide.
+        let key_c = StrictPath::from("backup-c/shared.dat");
+        let file_c = ScannedFile {
+            original_path: Some(StrictPath::new(s("C:/Users/Alice/shared.dat"))),
+            redirected: Some(StrictPath::new(s("/shared/target/shared.dat"))),
+            change: ScanChange::New,
+            ..Default::default()
+        };
+        let key_d = StrictPath::from("backup-d/shared.dat");
+        let file_d = ScannedFile {
+            original_path: Some(StrictPath::new(s("C:/Users/Bob/shared.dat"))),
+            redirected: Some(StrictPath::new(s("/shared/target/shared.dat"))),
+            change: ScanChange::New,
+            ..Default::default()
+        };
+
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game1"),
+                found_files: hash_map! {
+                    key_a.clone(): file_a.clone(),
+                    key_c.clone(): file_c.clone(),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("game2"),
+                found_files: hash_map! {
+                    key_b.clone(): file_b.clone(),
+                    key_d.clone(): file_d.clone(),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+
+        assert_eq!(Duplication::Unique, detector.is_file_duplicated(&key_a, &file_a));
+        assert_eq!(Duplication::Unique, detector.is_file_duplicated(&key_b, &file_b));
+        assert_eq!(Duplication::Duplicate, detector.is_file_duplicated(&key_c, &file_c));
+        assert_eq!(Duplication::Duplicate, detector.is_file_duplicated(&key_d, &file_d));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("game1"));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("game2"));
+        assert_eq!(Duplication::Duplicate, detector.overall());
+    }
+
+    #[test]
+    fn evaluate_and_overall_agree_for_unknown_change() {
+        let mut detector = DuplicateDetector::default();
+        let file = ScannedFile::new(1, "h1");
+        assert_eq!(ScanChange::Unknown, file.change());
+
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g1"),
+                found_files: hash_map! { "f1".into(): file.clone() },
+                ..Default::default()
+            },
+            true,
+        );
+        detector.add_game(
+            &ScanInfo {
+                game_name: s("g2"),
+                found_files: hash_map! { "f1".into(): file.clone() },
+                ..Default::default()
+            },
+            true,
+        );
+
+        assert_eq!(Duplication::Duplicate, detector.is_file_duplicated(&"f1".into(), &file));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("g1"));
+        assert_eq!(Duplication::Duplicate, detector.is_game_duplicated("g2"));
+        assert_eq!(Duplication::Duplicate, detector.overall());
     }
 }

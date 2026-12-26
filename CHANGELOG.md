@@ -1,4 +1,9 @@
-## Unreleased
+## v0.32.1 (2026-12-24)
+
+* Fixed:
+  * Compilation failure on Linux when building with `Cargo.lock`.
+
+## v0.32.0 (2026-12-24)
 
 * Added:
   * _Experimental_:
@@ -10,6 +15,10 @@
     When restoring into a Wine prefix, Ludusavi can also use prefixes detected from launchers and Steam,
     including non-Steam shortcuts, instead of only prefixes from custom game entries.
     ([Contributed by matheusfaustino](https://github.com/mtkennerly/ludusavi/pull/654))
+
+    Windows public and system paths (such as `C:/Users/Public`, `C:/ProgramData`, and `C:/Windows`)
+    are also mapped to their matching Wine locations instead of the personal Wine user's profile.
+    ([Contributed by Manoj7ar](https://github.com/mtkennerly/ludusavi/pull/688))
 
     For more information, see [the help documentation](/docs/help/transfer-between-operating-systems.md).
     As it is an experimental feature, it has some caveats outlined there.
@@ -48,6 +57,8 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/677))
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.
     ([Contributed by ChrisJr404](https://github.com/mtkennerly/ludusavi/pull/645))
+  * CLI: In `--api` mode, the `backup` and `restore` commands now output a `failed` field on failed games.
+  * CLI: Global `--no-interactive` option to disable interactive prompts and fail if one would be needed.
 * Fixed:
   * If any save file or registry key fails to back up while previous backups already exist,
     then Ludusavi now leaves the existing backups in place and discards the incomplete backup.
@@ -66,9 +77,14 @@
     Colliding folder names are now disambiguated with a numeric suffix.
     ([Contributed by dkxmercury](https://github.com/mtkennerly/ludusavi/pull/631))
   * Restoring from a zip backup with a missing entry would create or truncate the target file before checking whether the entry existed in the archive.
-  * Validating a zip differential backup that only recorded file deletions would falsely report it as invalid.
+  * Restoring a damaged backup could overwrite existing save data before reporting the problem.
+    Ludusavi now validates the backup before restoring and verifies the restored files afterward.
+    Validating backups also now checks zip checksums.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/696))
+  * Validating a zip differential backup that only recorded file or registry deletions would falsely report it as invalid.
   * Validating backups now also verifies that recorded registry backup files exist, checks unmigrated legacy backups, and rejects unknown backup IDs.
-  * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) as downgraded.
+  * Downgrade detection on backup (`--skip-downgrade` / `--ask-downgrade`) falsely treated registry-only games (with no file saves) and games with backup redirects as downgraded.
+  * Backups of games affected by a restore redirect could falsely report the redirected path as removed and create unnecessary differential backups.
   * Rclone sync did not work when the `RCLONE_PROGRESS` environment variable was set.
     ([Contributed by bm1016bm-svg](https://github.com/mtkennerly/ludusavi/pull/635))
   * Choosing to upload during a cloud conflict when backing up specific games
@@ -76,6 +92,25 @@
     Scoped cloud syncs also now escape glob characters in game folder names
     and guard against conflicting custom Rclone filter flags.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/686))
+  * When a cloud sync fails, any underlying error message from Rclone is now shown.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/693))
+  * Cancelling a cloud sync, including with Ctrl-C in the CLI,
+    could wait until Rclone printed more output,
+    which might not happen until the sync finished.
+    Rclone is now stopped right away.
+    If Rclone cannot be stopped, Ludusavi now reports that it may still be running.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/695))
+  * If Rclone printed several changes just before finishing,
+    Ludusavi could miss some of them.
+    This could hide a cloud conflict before a backup, which would then upload anyway.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/695))
+  * Large files that Rclone transferred in several parts (256 MiB and up by default)
+    were missing from the list of changes after a cloud sync.
+    ([Contributed by arturict](https://github.com/mtkennerly/ludusavi/pull/708))
+
+    Other Rclone copy variants (such as unknown-size transfers, server-side copies,
+    or transfers whose destination path differs due to casing or character encoding)
+    are now included as well.
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
@@ -85,6 +120,9 @@
   * Heroic roots with Legendary games could record duplicate entries (one without an install folder) when an installed game also appeared in `legendary_library.json`.
   * When searching for titles with multiple/fuzzy matches, an alias could overwrite a higher-scoring match for its primary game title.
   * Duplicate save detection could disagree between individual items and the overall game status when 3 or more games shared a save and included both disabled and removed entries.
+  * Duplicate save detection could leave existing games' status as resolved instead of duplicate
+    when a third (or subsequent) game was added sharing the same save location.
+    ([Contributed by Manoj7ar](https://github.com/mtkennerly/ludusavi/pull/687))
   * Creating multiple new backups of the same game within the same second
     would merge the backups into a single folder,
     despite having separate entries in the backup list.
@@ -106,8 +144,12 @@
   * GUI: Shift-clicking a browse button to open a path now works when the path contains glob-escaped characters,
     and browsing for an ignored backup path now escapes special glob characters.
   * GUI: Creating a new backup for a game now invalidates its cached entry on the Restore screen.
+  * GUI: If locking a backup or editing its comment failed,
+    a new backup could negate the intended edit.
+    ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/692))
   * GUI: Updating games during a restore scan used the Backup screen's sort order instead of the Restore screen's.
   * GUI: Active games were not shown in the progress popup while validating backups.
+  * GUI: Backing up or restoring a subset of games could report an error if an unrelated game in the list had failed in an earlier run.
   * GUI: The scan elapsed timer could display negative values when crossing UTC midnight.
   * GUI: On Windows, a console window no longer briefly flashes when the application starts.
   * GUI: The window now appears more quickly when the application starts.
@@ -130,8 +172,13 @@
     including the `ludusavi gui` command.
   * When several backed up files would be restored to the same path, such as because of redirects,
     Ludusavi now restores only one of them and skips the others.
-  * Loading the primary manifest is faster after the first load.
-    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/661))
+  * Startup and CLI commands are faster due to caching the primary manifest,
+    skipping unused manifest/title-lookup work, and skipping teardown before CLI exit.
+    (Contributed by beallio in
+    [#661](https://github.com/mtkennerly/ludusavi/pull/661),
+    [#699](https://github.com/mtkennerly/ludusavi/pull/699),
+    [#703](https://github.com/mtkennerly/ludusavi/pull/703),
+    [#704](https://github.com/mtkennerly/ludusavi/pull/704))
   * By default, the primary manifest is now downloaded from
     `https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/refs/heads/data/data/manifest.yaml`
     instead of
@@ -140,6 +187,11 @@
   * When the config file is invalid, the application now asks whether to initialize default settings or exit.
     Previously, the GUI would automatically reset to default, and the CLI would automatically abort.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/684))
+  * Title normalization now treats `&` and `and` as equivalent when surrounded by spaces.
+    ([Contributed by eyJhb](https://github.com/mtkennerly/ludusavi/pull/702))
+  * Updated translations, including partial support for Afrikaans, Greek, and Hungarian,
+    plus experimental support for Hebrew (`he-IL`, via the config file due to RTL display limitations).
+    (Thanks to contributors on the [Crowdin project](https://crowdin.com/project/ludusavi))
 
 ## v0.31.0 (2026-04-04)
 

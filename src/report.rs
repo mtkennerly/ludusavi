@@ -166,6 +166,9 @@ pub enum ApiGame {
         /// How this game compares to its previous backup (if doing a new backup)
         /// or how its previous backup compares to the current system state (if doing a restore).
         change: ScanChange,
+        /// Whether this game failed to process.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        failed: bool,
         /// Each key is a file path.
         files: BTreeMap<String, ApiFile>,
         /// Each key is a registry path.
@@ -322,21 +325,24 @@ impl Reporter {
         duplicate_detector: &DuplicateDetector,
         dump_registry: bool,
     ) -> bool {
-        if !scan_info.can_report_game() {
+        let scan_kind = scan_info.scan_kind();
+        let aborted = scan_kind.is_restore() && backup_info.is_some_and(|info| info.discarded);
+        if !scan_info.can_report_game_with_result(backup_info) {
             return true;
         }
 
-        let mut successful = true;
-        let scan_kind = scan_info.scan_kind();
-
+        let mut successful = !aborted;
         match self {
             Self::Standard { parts, status, .. } => {
+                let header_failed = aborted
+                    && backup_info.is_some_and(|info| info.failed_files.is_empty() && info.failed_registry.is_empty());
                 parts.push(TRANSLATOR.cli_game_header(
                     name,
                     scan_info.sum_bytes(backup_info),
                     decision,
                     !duplicate_detector.is_game_duplicated(&scan_info.game_name).resolved(),
                     scan_info.overall_change(),
+                    header_failed,
                 ));
                 for (scan_key, entry) in itertools::sorted(&scan_info.found_files) {
                     let entry_successful = backup_info
@@ -536,6 +542,7 @@ impl Reporter {
                     ApiGame::Operative {
                         decision,
                         change: scan_info.overall_change(),
+                        failed: !successful,
                         files,
                         registry,
                         dump,
@@ -1188,6 +1195,7 @@ Overall:
     "foo": {
       "decision": "Processed",
       "change": "Same",
+      "failed": true,
       "files": {
         "/file1": {
           "change": "Unknown",
@@ -2390,6 +2398,82 @@ Overall:
             "#
             .trim(),
             json.render(&StrictPath::new("/dev/null")),
+        );
+    }
+
+    #[test]
+    fn can_render_aborted_restore_without_scanned_items() {
+        let scan_info = ScanInfo {
+            game_name: s("foo"),
+            backup: Some(Backup::Full(Default::default())),
+            ..Default::default()
+        };
+        let backup_info = BackupInfo {
+            discarded: true,
+            ..Default::default()
+        };
+
+        let mut standard = Reporter::standard();
+        assert!(!standard.add_game(
+            "foo",
+            &scan_info,
+            Some(&backup_info),
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        ));
+        assert_eq!(
+            r#"
+foo [0 B] [FAILED]:
+
+Overall:
+  Games: 1
+  Size: 0 B
+  Location: /dev/null
+            "#
+            .trim(),
+            standard.render(&StrictPath::new(s("/dev/null"))),
+        );
+
+        let mut json = Reporter::json();
+        assert!(!json.add_game(
+            "foo",
+            &scan_info,
+            Some(&backup_info),
+            &OperationStepDecision::Processed,
+            &DuplicateDetector::default(),
+            false,
+        ));
+        assert_eq!(
+            r#"
+{
+  "errors": {
+    "someGamesFailed": true
+  },
+  "overall": {
+    "totalGames": 1,
+    "totalBytes": 0,
+    "processedGames": 1,
+    "processedBytes": 0,
+    "changedGames": {
+      "new": 0,
+      "different": 0,
+      "same": 0
+    }
+  },
+  "games": {
+    "foo": {
+      "decision": "Processed",
+      "change": "Unknown",
+      "failed": true,
+      "files": {},
+      "registry": {}
+    }
+  }
+}
+            "#
+            .trim(),
+            json.render(&StrictPath::new(s("/dev/null"))),
         );
     }
 }

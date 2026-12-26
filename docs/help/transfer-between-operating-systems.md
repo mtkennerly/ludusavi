@@ -14,12 +14,6 @@ to translate between specific Windows and Linux paths,
 but this would generally require multiple redirects tailored to each game.
 In more complex cases, this is not practical or feasible.
 
-A subset of cross-OS transfer is under consideration for Windows and Wine prefixes,
-but there is no timeline for this.
-You can follow this ticket for any future updates:
-https://github.com/mtkennerly/ludusavi/issues/194
-
-<!--
 ## Windows and Wine
 Ludusavi supports an experimental feature to translate between Windows paths and Wine prefixes.
 This currently only supports files, not registry values.
@@ -36,4 +30,3 @@ There are some exclusions where the automatic Wine redirects will not apply:
 * Wine prefix does not already exist
 * Wine prefix has multiple non-system user folders (unless one is `steamuser`)
 * Windows path is on a complex UNC drive instead of a simple drive letter
--->

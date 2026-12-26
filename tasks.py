@@ -227,6 +227,7 @@ def release_flatpak(ctx, target="/git/com.github.mtkennerly.ludusavi"):
     target = Path(target)
     spec = target / "com.github.mtkennerly.ludusavi.yaml"
     version = get_version()
+    commit = ctx.run(f"git rev-list -n 1 v{version}", hide=True).stdout.strip()
 
     with ctx.cd(target):
         ctx.run("git checkout master")
@@ -236,6 +237,7 @@ def release_flatpak(ctx, target="/git/com.github.mtkennerly.ludusavi"):
         shutil.copy(DIST / "generated-sources.json", target / "generated-sources.json")
         spec_content = spec.read_bytes().decode("utf-8")
         spec_content = re.sub(r"(        tag:) (.*)", fr"\1 v{version}", spec_content)
+        spec_content = re.sub(r"(        commit:) (.*)", fr"\1 {commit}", spec_content)
         spec.write_bytes(spec_content.encode("utf-8"))
 
         ctx.run("git add .")

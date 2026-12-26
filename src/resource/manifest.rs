@@ -62,6 +62,8 @@ pub mod placeholder {
     serde::Serialize,
     serde::Deserialize,
     schemars::JsonSchema,
+    bitcode::Encode,
+    bitcode::Decode,
 )]
 #[serde(rename_all = "camelCase")]
 pub enum Os {
@@ -119,6 +121,8 @@ impl From<&str> for Os {
     serde::Serialize,
     serde::Deserialize,
     schemars::JsonSchema,
+    bitcode::Encode,
+    bitcode::Decode,
     strum::VariantArray,
 )]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +172,8 @@ impl ToString for Store {
     serde::Serialize,
     serde::Deserialize,
     schemars::JsonSchema,
+    bitcode::Encode,
+    bitcode::Decode,
 )]
 #[serde(rename_all = "camelCase")]
 pub enum Tag {
@@ -194,10 +200,14 @@ pub enum Source {
     Secondary(String),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 pub struct Manifest(pub BTreeMap<String, Game>);
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Game {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,8 +231,10 @@ pub struct Game {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
     #[serde(skip)]
+    #[bitcode(skip)]
     pub sources: BTreeSet<Source>,
     #[serde(skip)]
+    #[bitcode(skip)]
     pub wine_prefix: Vec<String>,
 }
 
@@ -268,7 +280,9 @@ impl Game {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GameFileEntry {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -277,24 +291,43 @@ pub struct GameFileEntry {
     pub when: BTreeSet<GameFileConstraint>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 pub struct GameInstallDirEntry {}
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GameLaunchEntry {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub when: BTreeSet<GameLaunchConstraint>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    bitcode::Encode,
+    bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GameLaunchConstraint {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os: Option<Os>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GameRegistryEntry {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -303,7 +336,20 @@ pub struct GameRegistryEntry {
     pub when: BTreeSet<GameRegistryConstraint>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    bitcode::Encode,
+    bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GameFileConstraint {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -312,14 +358,29 @@ pub struct GameFileConstraint {
     pub store: Option<Store>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    bitcode::Encode,
+    bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GameRegistryConstraint {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store: Option<Store>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SteamMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -332,7 +393,9 @@ impl SteamMetadata {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GogMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -345,7 +408,9 @@ impl GogMetadata {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct IdMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,7 +463,9 @@ impl<'a> IdSet<'a> {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CloudMetadata {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -427,11 +494,14 @@ impl CloudMetadata {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Note {
     pub message: String,
     #[serde(skip)]
+    #[bitcode(skip)]
     pub source: Option<String>,
 }
 
@@ -447,56 +517,63 @@ impl ResourceFile for Manifest {
     const FILE_NAME: &'static str = "manifest.yaml";
 }
 
-/// JSON copy of the parsed primary manifest, because parsing the YAML is slow.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ManifestCache {
-    /// Ludusavi version and SHA-1 of the `manifest.yaml` content.
-    key: String,
-    manifest: Manifest,
-}
-
 impl Manifest {
+    /// Binary copy of the parsed primary manifest, because parsing the YAML is slow: the cache key, a newline, then the bitcode-encoded manifest.
     fn cache_path() -> StrictPath {
-        app_dir().joined("cache/manifest.json")
+        app_dir().joined("cache/manifest.bin")
     }
 
-    fn cache_key(content: &str) -> String {
+    fn cache_key(content: &[u8]) -> String {
         use sha1::Digest;
-        format!("{}:{:x}", env!("CARGO_PKG_VERSION"), sha1::Sha1::digest(content))
+        format!(
+            "{}:{}:{:x}",
+            env!("CARGO_PKG_VERSION"),
+            env!("LUDUSAVI_MANIFEST_SCHEMA_HASH"),
+            sha1::Sha1::digest(content)
+        )
     }
 
     fn save_cache_for_content(cache_path: &StrictPath, content: &str, manifest: Manifest) -> Manifest {
-        let cache = ManifestCache {
-            key: Self::cache_key(content),
-            manifest,
-        };
-        if let Err(e) = Self::save_cache(cache_path, &cache) {
+        Self::save_cache_with_key(cache_path, &Self::cache_key(content.as_bytes()), manifest)
+    }
+
+    fn save_cache_with_key(cache_path: &StrictPath, key: &str, manifest: Manifest) -> Manifest {
+        if let Err(e) = Self::save_cache(cache_path, key, &manifest) {
             log::warn!("Unable to write manifest cache: {cache_path:?} - {e}");
         }
-        cache.manifest
+        manifest
     }
 
     fn load_cached(path: &StrictPath, cache_path: &StrictPath) -> Result<Self, crate::prelude::AnyError> {
         if !path.exists() {
             return Ok(Self::default().initialize());
         }
-        let content = Self::load_raw(path)?;
-        let key = Self::cache_key(&content);
-        if let Ok(cache) = cache_path.try_read()
-            && let Ok(cache) = serde_json::from_str::<ManifestCache>(&cache)
-            && cache.key == key
+        let raw = path.as_std_path_buf().and_then(std::fs::read)?;
+        let key = Self::cache_key(&raw);
+        if let Ok(bytes) = cache_path.as_std_path_buf().and_then(std::fs::read)
+            && let Some(body) = bytes
+                .strip_prefix(key.as_bytes())
+                .and_then(|rest| rest.strip_prefix(b"\n"))
+            && let Ok(manifest) = bitcode::decode::<Manifest>(body)
         {
-            return Ok(cache.manifest);
+            return Ok(manifest);
         }
 
+        let content = String::from_utf8(raw)?;
         let manifest = Self::load_from_string(&content)?;
-        Ok(Self::save_cache_for_content(cache_path, &content, manifest))
+        Ok(Self::save_cache_with_key(cache_path, &key, manifest))
     }
 
     /// Readers must never see a partial or mixed file, so publish a complete temporary file by rename.
-    fn save_cache(cache_path: &StrictPath, cache: &ManifestCache) -> std::io::Result<()> {
+    fn save_cache(cache_path: &StrictPath, key: &str, manifest: &Manifest) -> std::io::Result<()> {
+        use std::io::Write;
         let staged = cache_path.stage()?;
-        staged.path().write_with_content(&serde_json::to_string(cache)?)?;
+        {
+            let mut file = std::fs::File::create(staged.path().as_std_path_buf()?)?;
+            file.write_all(key.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.write_all(&bitcode::encode(manifest))?;
+        }
         staged.commit()?;
         Ok(())
     }
@@ -1010,7 +1087,15 @@ mod tests {
 
     fn cache_paths(dir: &tempfile::TempDir) -> (StrictPath, StrictPath) {
         let dir = StrictPath::from(dir.path());
-        (dir.joined("manifest.yaml"), dir.joined("manifest-cache.json"))
+        (dir.joined("manifest.yaml"), dir.joined("manifest.bin"))
+    }
+
+    fn decode_cache(bytes: &[u8]) -> (String, Manifest) {
+        let split = bytes.iter().position(|&b| b == b'\n').unwrap();
+        (
+            String::from_utf8(bytes[..split].to_vec()).unwrap(),
+            bitcode::decode(&bytes[split + 1..]).unwrap(),
+        )
     }
 
     #[test]
@@ -1024,6 +1109,10 @@ game:
     save:
       tags: [save]
       when: [{os: windows, store: steam}]
+  launch:
+    "<base>/game.exe":
+      - when: [{os: windows}]
+    "<base>/game.app": [{}]
   registry:
     key:
       tags: [config]
@@ -1039,8 +1128,8 @@ game:
         let expected = Manifest::load_from_string(content).unwrap();
 
         assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
-        let stored: ManifestCache = serde_json::from_str(&cache.try_read().unwrap()).unwrap();
-        assert_eq!(expected, stored.manifest);
+        let (_, stored) = decode_cache(&std::fs::read(cache.as_std_path_buf().unwrap()).unwrap());
+        assert_eq!(expected, stored);
         assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
     }
 
@@ -1068,9 +1157,32 @@ game:
         cache.write_with_content("{").unwrap();
         assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
 
+        let stale = Manifest::load_from_string("stale: {}\n").unwrap();
+        Manifest::save_cache(&cache, "0.0.0:0000000000000000:deadbeef", &stale).unwrap();
+        assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
+
         std::fs::remove_file(cache.as_std_path_buf().unwrap()).unwrap();
         std::fs::create_dir(cache.as_std_path_buf().unwrap()).unwrap();
         assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
+    }
+
+    #[test]
+    fn truncated_cache_falls_back_to_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let content = "game:\n  files:\n    <home>/save.dat: {}\n";
+        yaml.write_with_content(content).unwrap();
+        Manifest::load_cached(&yaml, &cache).unwrap();
+
+        let path = cache.as_std_path_buf().unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let body_start = good.iter().position(|&b| b == b'\n').unwrap() + 1;
+        std::fs::write(&path, &good[..body_start + (good.len() - body_start) / 2]).unwrap();
+        assert_eq!(
+            Manifest::load_from_string(content).unwrap(),
+            Manifest::load_cached(&yaml, &cache).unwrap()
+        );
+        assert_eq!(good, std::fs::read(&path).unwrap());
     }
 
     #[test]
@@ -1085,10 +1197,10 @@ game:
         Manifest::load_cached(&yaml, &cache).unwrap();
 
         // A reader of the previous cache must still see that whole generation, never a mix.
-        let mut old = String::new();
-        std::io::Read::read_to_string(&mut reader, &mut old).unwrap();
-        let old: ManifestCache = serde_json::from_str(&old).unwrap();
-        assert_eq!(Manifest::load_from_string("first: {}\n").unwrap(), old.manifest);
+        let mut old = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut old).unwrap();
+        let (_, old) = decode_cache(&old);
+        assert_eq!(Manifest::load_from_string("first: {}\n").unwrap(), old);
         assert_eq!(2, std::fs::read_dir(dir.path()).unwrap().count());
     }
 
@@ -1415,8 +1527,10 @@ game:
             expanded: false,
         };
 
-        let mut config = Config::default();
-        config.custom_games = vec![custom];
+        let config = Config {
+            custom_games: vec![custom],
+            ..Default::default()
+        };
 
         let mut manifest = Manifest::default();
         manifest.add_custom_games(&config);
@@ -1477,8 +1591,10 @@ game:
             expanded: false,
         };
 
-        let mut config = Config::default();
-        config.custom_games = vec![custom, ignored];
+        let config = Config {
+            custom_games: vec![custom, ignored],
+            ..Default::default()
+        };
 
         let mut manifest = Manifest::load_from_string(
             r#"
@@ -2294,9 +2410,9 @@ secondary-game:
         assert_eq!(parsed, returned);
         assert!(cache.exists());
 
-        let stored: ManifestCache = serde_json::from_str(&cache.try_read().unwrap()).unwrap();
-        assert_eq!(Manifest::cache_key(content), stored.key);
-        assert_eq!(parsed, stored.manifest);
+        let (key, stored) = decode_cache(&std::fs::read(cache.as_std_path_buf().unwrap()).unwrap());
+        assert_eq!(Manifest::cache_key(content.as_bytes()), key);
+        assert_eq!(parsed, stored);
         assert_eq!(parsed, Manifest::load_cached(&yaml, &cache).unwrap());
     }
 

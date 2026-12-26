@@ -108,6 +108,9 @@ fn scan_spec(spec: library::Data, title_finder: &TitleFinder) -> HashMap<String,
             }
         };
 
+        let exe = exe.filter(|x| !x.raw().trim().is_empty());
+        let prefix = prefix.filter(|x| !x.raw().trim().is_empty());
+
         let exe = match exe {
             Some(exe) => {
                 if exe.is_absolute() {
@@ -302,6 +305,40 @@ mod tests {
             hash_map! {
                 "Exact Match".to_string(): hash_set![LauncherGame {
                     install_dir: None,
+                    prefix: None,
+                    platform: Some(Os::HOST),
+                }],
+            },
+            scan_spec(spec, &title_finder()),
+        );
+    }
+
+    #[test]
+    fn scan_spec_treats_empty_exe_and_prefix_as_none() {
+        let spec = library::Data(vec![
+            library::Game {
+                id: Some("empty-exe".to_string()),
+                title: Some("Exact Match".to_string()),
+                exe: Some(StrictPath::new("")),
+                prefix: Some(StrictPath::new("/home/user/Faugus/my-game")),
+            },
+            library::Game {
+                id: Some("empty-prefix".to_string()),
+                title: Some("Fuzzy Match".to_string()),
+                exe: Some(StrictPath::new("/games/fuzzy/play.sh")),
+                prefix: Some(StrictPath::new("   ")),
+            },
+        ]);
+
+        assert_eq!(
+            hash_map! {
+                "Exact Match".to_string(): hash_set![LauncherGame {
+                    install_dir: None,
+                    prefix: Some(StrictPath::new("/home/user/Faugus/my-game")),
+                    platform: Some(Os::Windows),
+                }],
+                "Fuzzy Match".to_string(): hash_set![LauncherGame {
+                    install_dir: Some(StrictPath::new("/games/fuzzy")),
                     prefix: None,
                     platform: Some(Os::HOST),
                 }],

@@ -50,6 +50,9 @@ fn title_case(text: &str) -> String {
 /// Display language.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub enum Language {
+    /// Afrikaans
+    #[serde(rename = "af-ZA")]
+    Afrikaans,
     /// Arabic (experimental - currently has graphical display issues)
     #[serde(rename = "ar-SA")]
     Arabic,
@@ -84,6 +87,15 @@ pub enum Language {
     /// German
     #[serde(rename = "de-DE")]
     German,
+    /// Greek
+    #[serde(rename = "el-GR")]
+    Greek,
+    /// Hebrew (experimental - currently has graphical display issues)
+    #[serde(rename = "he-IL")]
+    Hebrew,
+    /// Hungarian
+    #[serde(rename = "hu-HU")]
+    Hungarian,
     /// Italian
     #[serde(rename = "it-IT")]
     Italian,
@@ -128,14 +140,17 @@ pub enum Language {
 impl Language {
     // These are sorted based on each language's native name.
     pub const ALL: &'static [Self] = &[
+        Self::Afrikaans,
         Self::Czech,
         Self::German,
+        Self::Greek,
         Self::English,
         Self::Spanish,
         Self::Esperanto,
         Self::Filipino,
         Self::French,
         Self::Italian,
+        Self::Hungarian,
         Self::Dutch,
         Self::Norwegian,
         Self::Polish,
@@ -147,6 +162,7 @@ impl Language {
         Self::Turkish,
         Self::Ukrainian,
         // Self::Arabic,
+        // Self::Hebrew,
         Self::ChineseSimplified,
         Self::ChineseTraditional,
         Self::Japanese,
@@ -156,6 +172,7 @@ impl Language {
 
     pub fn id(&self) -> LanguageIdentifier {
         let id = match self {
+            Self::Afrikaans => "af-ZA",
             Self::Arabic => "ar-SA",
             Self::ChineseSimplified => "zh-Hans",
             Self::ChineseTraditional => "zh-Hant",
@@ -167,6 +184,9 @@ impl Language {
             Self::Finnish => "fi-FI",
             Self::French => "fr-FR",
             Self::German => "de-DE",
+            Self::Greek => "el-GR",
+            Self::Hebrew => "he-IL",
+            Self::Hungarian => "hu-HU",
             Self::Italian => "it-IT",
             Self::Japanese => "ja-JP",
             Self::Korean => "ko-KR",
@@ -186,6 +206,7 @@ impl Language {
 
     fn name(&self) -> &'static str {
         match self {
+            Language::Afrikaans => "Afrikaans",
             Language::Arabic => "العربية",
             Language::ChineseSimplified => "中文（简体）",
             Language::ChineseTraditional => "中文（繁體）",
@@ -197,6 +218,9 @@ impl Language {
             Language::Finnish => "Suomi",
             Language::French => "Français",
             Language::German => "Deutsch",
+            Language::Greek => "Ελληνικά",
+            Language::Hebrew => "עברית",
+            Language::Hungarian => "Magyar",
             Language::Italian => "Italiano",
             Language::Japanese => "日本語",
             Language::Korean => "한국어",
@@ -215,35 +239,40 @@ impl Language {
 
     fn completion(&self) -> u8 {
         match self {
-            Language::Arabic => 95,
-            Language::ChineseSimplified => 100,
-            Language::ChineseTraditional => 89,
+            Language::Afrikaans => 2,
+            Language::Arabic => 86,
+            Language::ChineseSimplified => 86,
+            Language::ChineseTraditional => 77,
             Language::Czech => 3,
-            Language::Dutch => 91,
+            Language::Dutch => 78,
             Language::English => 100,
-            Language::Esperanto => 16,
-            Language::Filipino => 30,
-            Language::Finnish => 83,
-            Language::French => 100,
-            Language::German => 97,
-            Language::Italian => 100,
-            Language::Japanese => 53,
-            Language::Korean => 82,
-            Language::Norwegian => 100,
-            Language::Polish => 97,
-            Language::PortugueseBrazilian => 100,
-            Language::Russian => 100,
-            Language::Spanish => 98,
-            Language::Swedish => 1,
-            Language::Thai => 21,
-            Language::Turkish => 100,
-            Language::Ukrainian => 36,
-            Language::Vietnamese => 12,
+            Language::Esperanto => 14,
+            Language::Filipino => 26,
+            Language::Finnish => 72,
+            Language::French => 86,
+            Language::German => 86,
+            Language::Greek => 4,
+            Language::Hebrew => 4,
+            Language::Hungarian => 17,
+            Language::Italian => 86,
+            Language::Japanese => 86,
+            Language::Korean => 71,
+            Language::Norwegian => 86,
+            Language::Polish => 84,
+            Language::PortugueseBrazilian => 86,
+            Language::Russian => 86,
+            Language::Spanish => 85,
+            Language::Swedish => 4,
+            Language::Thai => 18,
+            Language::Turkish => 86,
+            Language::Ukrainian => 31,
+            Language::Vietnamese => 40,
         }
     }
 
     fn ftl(&self) -> &'static str {
         match self {
+            Language::Afrikaans => include_str!("../lang/af-ZA.ftl"),
             Language::Arabic => include_str!("../lang/ar-SA.ftl"),
             Language::ChineseSimplified => include_str!("../lang/zh-CN.ftl"),
             Language::ChineseTraditional => include_str!("../lang/zh-TW.ftl"),
@@ -255,6 +284,9 @@ impl Language {
             Language::Finnish => include_str!("../lang/fi-FI.ftl"),
             Language::French => include_str!("../lang/fr-FR.ftl"),
             Language::German => include_str!("../lang/de-DE.ftl"),
+            Language::Greek => include_str!("../lang/el-GR.ftl"),
+            Language::Hebrew => include_str!("../lang/he-IL.ftl"),
+            Language::Hungarian => include_str!("../lang/hu-HU.ftl"),
             Language::Italian => include_str!("../lang/it-IT.ftl"),
             Language::Japanese => include_str!("../lang/ja-JP.ftl"),
             Language::Korean => include_str!("../lang/ko-KR.ftl"),
@@ -428,6 +460,7 @@ impl Translator {
             Error::CannotPrepareBackupTarget { path } => self.cannot_prepare_backup_target(path),
             Error::UnreadableBackupMapping { path, why } => self.unreadable_backup_mapping(path, why),
             Error::UnableToSaveBackupMapping { path, why } => self.unable_to_save_backup_mapping(path, why),
+            Error::BackupEditFailed { game, source } => self.backup_edit_failed(game, source),
             Error::MissingBackupMapping { path } => self.missing_backup_mapping(path),
             Error::RestorationSourceInvalid { path } => self.restoration_source_is_invalid(path),
             Error::RegistryIssue => self.registry_issue(),
@@ -480,6 +513,9 @@ impl Translator {
                 }
 
                 out
+            }
+            CommandError::Unstopped { raw, .. } => {
+                format!("{}\n\n{}", translate_args("command-unstopped", &args), raw)
             }
         }
     }
@@ -588,6 +624,7 @@ impl Translator {
         decision: &OperationStepDecision,
         duplicated: bool,
         change: ScanChange,
+        failed: bool,
     ) -> String {
         let mut labels = vec![];
         match change {
@@ -598,6 +635,9 @@ impl Translator {
                 labels.push(format!("[{}]", crate::lang::CHANGE_SYMBOL));
             }
             ScanChange::Removed | ScanChange::Same | ScanChange::Unknown => (),
+        }
+        if failed {
+            labels.push(self.label_failed());
         }
         if *decision == OperationStepDecision::Ignored {
             labels.push(self.label_ignored());
@@ -931,6 +971,16 @@ impl Translator {
         args.set(PATH, path.render());
         let message = translate_args("unable-to-save-backup-mapping", &args);
         format!("{message} ({why})")
+    }
+
+    pub fn backup_edit_failed(&self, game: &str, source: &Error) -> String {
+        let mut args = FluentArgs::new();
+        args.set(GAME, game);
+        format!(
+            "{}\n\n{}",
+            translate_args("backup-edit-failed", &args),
+            self.handle_error(source)
+        )
     }
 
     pub fn missing_backup_mapping(&self, path: &StrictPath) -> String {
@@ -1671,6 +1721,7 @@ mod tests {
     #[test]
     fn all_languages_parse_valid_ids_ftl_and_fallback_to_english() {
         let all_languages = [
+            Language::Afrikaans,
             Language::Arabic,
             Language::ChineseSimplified,
             Language::ChineseTraditional,
@@ -1682,6 +1733,9 @@ mod tests {
             Language::Finnish,
             Language::French,
             Language::German,
+            Language::Greek,
+            Language::Hebrew,
+            Language::Hungarian,
             Language::Italian,
             Language::Japanese,
             Language::Korean,
@@ -1696,7 +1750,7 @@ mod tests {
             Language::Ukrainian,
             Language::Vietnamese,
         ];
-        assert_eq!(24, all_languages.len());
+        assert_eq!(28, all_languages.len());
 
         let empty_args = FluentArgs::new();
         for language in all_languages {
@@ -1842,6 +1896,10 @@ extra-blank-lines =
                 path: StrictPath::new("/tmp/mapping.yaml"),
                 why: "read-only".to_string(),
             },
+            Error::BackupEditFailed {
+                game: "Game A".to_string(),
+                source: Box::new(Error::CliInvalidBackupId),
+            },
             Error::MissingBackupMapping {
                 path: StrictPath::new("/tmp/mapping.yaml"),
             },
@@ -1944,6 +2002,16 @@ extra-blank-lines =
             "Command failed with code 4: rclone sync\n\nstdout text\n\nstderr text",
             TRANSLATOR.handle_command_error(&exited_both),
         );
+
+        let unstopped = CommandError::Unstopped {
+            program: "rclone".to_string(),
+            args: vec!["sync".to_string()],
+            raw: "Rclone did not exit after being killed".to_string(),
+        };
+        assert_eq!(
+            "Unable to stop command, so it may still be running: rclone sync\n\nRclone did not exit after being killed",
+            TRANSLATOR.handle_command_error(&unstopped),
+        );
     }
 
     #[test]
@@ -1958,9 +2026,18 @@ extra-blank-lines =
     #[test]
     fn language_to_string_omits_completion_only_for_english() {
         assert_eq!("English", Language::English.to_string());
-        assert_eq!("Français (100%)", Language::French.to_string());
-        assert_eq!("Svenska (1%)", Language::Swedish.to_string());
-        assert_eq!("العربية (95%)", Language::Arabic.to_string());
+        assert_eq!(
+            format!("Français ({}%)", Language::French.completion()),
+            Language::French.to_string(),
+        );
+        assert_eq!(
+            format!("Svenska ({}%)", Language::Swedish.completion()),
+            Language::Swedish.to_string(),
+        );
+        assert_eq!(
+            format!("العربية ({}%)", Language::Arabic.completion()),
+            Language::Arabic.to_string(),
+        );
     }
 
     #[test]

@@ -205,6 +205,14 @@ impl Modal {
         }
     }
 
+    pub fn blocks_new_backups(&self) -> bool {
+        match self {
+            Self::Error { variant } => matches!(variant, Error::BackupEditFailed { .. }),
+            Self::Errors { errors } => errors.iter().any(|e| matches!(e, Error::BackupEditFailed { .. })),
+            _ => false,
+        }
+    }
+
     pub fn blocks_automatic_backup(&self) -> bool {
         match self {
             Modal::Exiting
@@ -216,9 +224,8 @@ impl Modal {
             | Modal::ConfigureFtpRemote
             | Modal::ConfigureSmbRemote
             | Modal::ConfigureWebDavRemote { .. } => true,
-            Modal::Error { .. }
-            | Modal::Errors { .. }
-            | Modal::NoMissingRoots
+            Modal::Error { .. } | Modal::Errors { .. } => self.blocks_new_backups(),
+            Modal::NoMissingRoots
             | Modal::ConfirmAddMissingRoots(..)
             | Modal::BackupValidation { .. }
             | Modal::AppUpdate { .. }

@@ -707,11 +707,11 @@ impl GameList {
     ) {
         let game_name = scan_info.game_name.clone();
         let index = self.find_game(&game_name);
-        let scanned = scan_info.found_anything();
+        let scanned = scan_info.can_report_game_with_result(backup_info.as_ref());
 
         match index {
             Some(i) => {
-                if scan_info.can_report_game() {
+                if scanned {
                     let entry = &mut self.entries[i];
 
                     entry.scan_info = scan_info;
@@ -892,32 +892,28 @@ impl GameList {
         Some(comment)
     }
 
-    pub fn toggle_locked(&mut self, game: &str) -> bool {
-        let Some(index) = self.find_game(game) else {
-            return false;
-        };
-        let entry = &mut self.entries[index];
-        let Some(backup) = &mut entry.scan_info.backup else {
-            return false;
-        };
-        let Some(layout) = &mut entry.game_layout else {
-            return false;
-        };
-
-        let new = !backup.locked();
-
-        layout.set_backup_locked(&backup.id(), new);
-        backup.set_locked(new);
-
-        true
+    pub fn save_backup_comment(&mut self, game: &str) -> Result<(), Error> {
+        self.save_backup_edit(game, None, true)
     }
 
-    pub fn save_layout(&mut self, game: &str) -> Result<(), Error> {
-        if let Some(index) = self.find_game(game)
-            && let Some(layout) = &mut self.entries[index].game_layout
-        {
-            layout.save()?;
-        }
+    pub fn set_backup_locked(&mut self, game: &str, locked: bool, save_comment: bool) -> Result<(), Error> {
+        self.save_backup_edit(game, Some(locked), save_comment)
+    }
+
+    fn save_backup_edit(&mut self, game: &str, locked: Option<bool>, save_comment: bool) -> Result<(), Error> {
+        let Some(index) = self.find_game(game) else {
+            return Ok(());
+        };
+        let entry = &mut self.entries[index];
+        let (Some(backup), Some(layout)) = (&entry.scan_info.backup, &mut entry.game_layout) else {
+            return Ok(());
+        };
+
+        let id = backup.id();
+        let comment = save_comment.then(|| backup.comment().map_or("", String::as_str));
+        layout.save_backup_edit(&id, locked, comment)?;
+        entry.scan_info.backup = layout.find_by_id_flattened(&id);
+        entry.scan_info.available_backups = layout.restorable_backups_flattened();
         Ok(())
     }
 
@@ -990,6 +986,7 @@ mod tests {
     ) -> (Backup, GameLayout) {
         let full = FullBackup {
             name: backup_name.to_string(),
+            files: [("save.dat".into(), Default::default())].into(),
             comment: comment.map(str::to_string),
             locked,
             ..Default::default()
@@ -1555,7 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn comment_editor_set_comment_and_toggle_locked() {
+    fn comment_editor_and_backup_lock() {
         let temp_dir = tempfile::tempdir().unwrap();
         let (backup, layout) = make_backup_and_layout(&temp_dir, "Game A", "backup-1", Some("initial"), false);
         let backup_id = backup.id();
@@ -1599,9 +1596,9 @@ mod tests {
         // Failure cases before editor is opened or for missing game/backup/layout.
         assert!(!list.set_comment("Missing", "x".to_string()));
         assert!(!list.set_comment("Game A", "x".to_string()));
-        assert!(!list.toggle_locked("Missing"));
-        assert!(!list.toggle_locked("No Backup"));
-        assert!(!list.toggle_locked("No Layout"));
+        list.set_backup_locked("Missing", true, false).unwrap();
+        list.set_backup_locked("No Backup", true, false).unwrap();
+        list.set_backup_locked("No Layout", true, false).unwrap();
 
         // toggle_backup_comment_editor opens pre-populated and closes on second call.
         list.toggle_backup_comment_editor("Missing");
@@ -1658,8 +1655,8 @@ mod tests {
         list.toggle_backup_comment_editor("Game A");
         assert!(list.entries[0].comment_editor.is_none());
 
-        // toggle_locked flips false -> true -> false on both backup and layout.
-        assert!(list.toggle_locked("Game A"));
+        // Lock and unlock the selected backup.
+        list.set_backup_locked("Game A", true, true).unwrap();
         assert!(list.entries[0].scan_info.backup.as_ref().unwrap().locked());
         assert!(
             list.entries[0]
@@ -1671,7 +1668,7 @@ mod tests {
                 .locked()
         );
 
-        assert!(list.toggle_locked("Game A"));
+        list.set_backup_locked("Game A", false, false).unwrap();
         assert!(!list.entries[0].scan_info.backup.as_ref().unwrap().locked());
         assert!(
             !list.entries[0]
@@ -1730,5 +1727,54 @@ mod tests {
                 game_filter::Manifest::new(manifest::Source::Secondary("sec-b".to_string())),
             ]
         );
+    }
+
+    #[test]
+    fn update_game_marks_aborted_empty_restore_as_scanned_and_visible() {
+        let mut config = Config::default();
+        config.scan.show_unscanned_games = false;
+        let sort = Sort::default();
+        let detector = DuplicateDetector::default();
+        let manifest = Manifest::default();
+        let mut list = GameList::default();
+
+        let scan_info = ScanInfo {
+            game_name: "RegOnly".to_string(),
+            backup: Some(Backup::Full(FullBackup::default())),
+            ..Default::default()
+        };
+        let backup_info = BackupInfo {
+            discarded: true,
+            ..Default::default()
+        };
+
+        list.update_game(
+            scan_info.clone(),
+            Some(backup_info.clone()),
+            &sort,
+            &detector,
+            &HashSet::new(),
+            None,
+            &config,
+            ScanKind::Restore,
+        );
+
+        assert_eq!(list.entries.len(), 1);
+        assert!(list.entries[0].scanned);
+        assert!(list.filter_game(&list.entries[0], ScanKind::Restore, &config, &manifest, &detector, None,));
+
+        // Re-updating the existing entry keeps it rather than removing it.
+        list.update_game(
+            scan_info,
+            Some(backup_info),
+            &sort,
+            &detector,
+            &HashSet::new(),
+            None,
+            &config,
+            ScanKind::Restore,
+        );
+        assert_eq!(list.entries.len(), 1);
+        assert!(list.entries[0].scanned);
     }
 }

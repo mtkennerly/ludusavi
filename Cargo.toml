@@ -1,6 +1,6 @@
 [package]
 name = "ludusavi"
-version = "0.31.0"
+version = "0.32.1"
 authors = ["mtkennerly <mtkennerly@gmail.com>"]
 edition = "2024"
 description = "Game save backup tool"
@@ -32,6 +32,7 @@ app = [
 
 [dependencies]
 base64 = "0.22.1"
+bitcode = "0.6.9"
 byte-unit = "5.1.4"
 chrono = { version = "0.4.38", features = ["serde"] }
 clap = { version = "4.5.17", features = ["derive", "wrap_help"], optional = true }

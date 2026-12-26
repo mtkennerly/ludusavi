@@ -12,10 +12,8 @@ You can install Ludusavi one of these ways:
   [releases page](https://github.com/mtkennerly/ludusavi/releases).
   It's portable, so you can simply download it and put it anywhere on your system.
 
-  <!--
   On Mac, extract the archive and open `Ludusavi.app` like any other application.
   To use the CLI, run `Ludusavi.app/Contents/MacOS/Ludusavi` from the terminal.
-  -->
 
   **If you're unsure, choose this option.**
 

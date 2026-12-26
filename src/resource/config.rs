@@ -2,7 +2,7 @@ pub mod root;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    num::{NonZeroU8, NonZeroUsize},
+    num::{NonZeroU8, NonZeroU64, NonZeroUsize},
     sync::{Arc, Mutex},
 };
 
@@ -20,6 +20,8 @@ use crate::{
 
 pub const MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/refs/heads/data/data/manifest.yaml";
+pub const LEGACY_MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml";
 
 fn default_backup_dir() -> StrictPath {
     StrictPath::new(format!("{}/ludusavi-backup", CommonPath::Home.get().unwrap())).rendered()
@@ -109,10 +111,10 @@ pub enum Event {
     CloudPath(String),
     SortCustomGames,
     OnlyConstructiveBackups(bool),
-    AutomaticBackupEnabled(bool),
-    AutomaticBackupPollInterval(u64),
-    AutomaticBackupExitDelay(u64),
-    AutomaticBackupNotifications(bool),
+    WatchEnabled(bool),
+    WatchPollInterval(u64),
+    WatchExitDelay(u64),
+    WatchNotifications(bool),
 }
 
 impl Event {
@@ -122,7 +124,8 @@ impl Event {
                 ScanKind::Backup => true,
                 ScanKind::Restore => false,
             },
-            Self::Root(_)
+            Self::BackupTarget(_)
+            | Self::Root(_)
             | Self::RootStore(_, _)
             | Self::RootLutrisDatabase(_, _)
             | Self::SecondaryManifest(_)
@@ -134,28 +137,27 @@ impl Event {
             | Self::CustomGameKind(_, _)
             | Self::CustomGameIntegration(_, _)
             | Self::CustomGameAlias(_, _)
+            | Self::CustomGameFile(_, _)
+            | Self::CustomGameRegistry(_, _)
             | Self::CustomGameInstallDir(_, _)
             | Self::CustomGameWinePrefix(_, _)
             | Self::CustomGameExecutable(_, _)
-            | Self::CustomGameEnabled { .. } => true,
+            | Self::CustomGameEnabled { .. }
+            | Self::CloudFilter(_) => true,
             Self::Theme(_)
             | Self::Language(_)
             | Self::CheckRelease(_)
             | Self::CloseToTray(_)
-            | Self::BackupTarget(_)
             | Self::RestoreSource(_)
             | Self::RedirectKind(_, _)
             | Self::Redirect(_, _)
             | Self::ReverseRedirectsOnRestore(_)
             | Self::RedirectWine(_)
             | Self::CustomGaleAliasDisplay(_, _)
-            | Self::CustomGameFile(_, _)
-            | Self::CustomGameRegistry(_, _)
             | Self::CustomGameRetentionEnabled { .. }
             | Self::CustomGameFullRetention(_, _)
             | Self::CustomGameDiffRetention(_, _)
             | Self::ExcludeStoreScreenshots(_)
-            | Self::CloudFilter(_)
             | Self::BackupFilterIgnoredPath(_)
             | Self::BackupFilterIgnoredRegistry(_)
             | Self::ToggleSpecificGamePathIgnored { .. }
@@ -179,10 +181,10 @@ impl Event {
             | Self::CloudPath(_)
             | Self::SortCustomGames
             | Self::OnlyConstructiveBackups(_)
-            | Self::AutomaticBackupEnabled(_)
-            | Self::AutomaticBackupPollInterval(_)
-            | Self::AutomaticBackupExitDelay(_)
-            | Self::AutomaticBackupNotifications(_) => false,
+            | Self::WatchEnabled(_)
+            | Self::WatchPollInterval(_)
+            | Self::WatchExitDelay(_)
+            | Self::WatchNotifications(_) => false,
         }
     }
 }
@@ -1266,26 +1268,26 @@ pub struct BackupConfig {
     /// Don't create a new backup if there are only removed saves and no new/edited ones.
     pub only_constructive: bool,
     /// Settings for automatic backups when games exit.
-    pub automatic: AutomaticBackup,
+    pub watch: Watch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
-pub struct AutomaticBackup {
+pub struct Watch {
     /// Back up enabled games automatically when they close while Ludusavi is running.
-    pub enabled: bool,
-    /// How often to check for running games, in seconds (minimum 1).
-    pub poll_interval: u64,
+    pub enable: bool,
+    /// How often to check for running games, in seconds.
+    pub poll_interval: NonZeroU64,
     /// How long to wait after a game exits before backing it up, in seconds.
     pub exit_delay: u64,
     /// Show desktop notifications when automatic backups finish.
     pub notifications: bool,
 }
 
-impl Default for AutomaticBackup {
+impl Default for Watch {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enable: false,
             poll_interval: Self::DEFAULT_POLL_INTERVAL,
             exit_delay: Self::DEFAULT_EXIT_DELAY,
             notifications: false,
@@ -1293,12 +1295,15 @@ impl Default for AutomaticBackup {
     }
 }
 
-impl AutomaticBackup {
-    pub const DEFAULT_POLL_INTERVAL: u64 = 2;
-    pub const MIN_POLL_INTERVAL: u64 = 1;
+impl Watch {
+    pub const DEFAULT_POLL_INTERVAL: NonZeroU64 = match NonZeroU64::new(2) {
+        Some(value) => value,
+        None => NonZeroU64::MIN,
+    };
+    pub const MIN_POLL_INTERVAL: NonZeroU64 = NonZeroU64::MIN;
     pub const MAX_POLL_INTERVAL: u64 = 600;
     pub const POLL_INTERVAL_RANGE: std::ops::RangeInclusive<i32> =
-        (Self::MIN_POLL_INTERVAL as i32)..=(Self::MAX_POLL_INTERVAL as i32);
+        (Self::MIN_POLL_INTERVAL.get() as i32)..=(Self::MAX_POLL_INTERVAL as i32);
 
     pub const DEFAULT_EXIT_DELAY: u64 = 4;
     pub const MIN_EXIT_DELAY: u64 = 0;
@@ -1306,12 +1311,8 @@ impl AutomaticBackup {
     pub const EXIT_DELAY_RANGE: std::ops::RangeInclusive<i32> =
         (Self::MIN_EXIT_DELAY as i32)..=(Self::MAX_EXIT_DELAY as i32);
 
-    pub fn set_poll_interval(&mut self, seconds: u64) {
-        self.poll_interval = seconds.max(Self::MIN_POLL_INTERVAL);
-    }
-
     pub fn poll_interval_duration(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.poll_interval.max(Self::MIN_POLL_INTERVAL))
+        std::time::Duration::from_secs(self.poll_interval.get())
     }
 
     pub fn exit_delay_duration(&self) -> std::time::Duration {
@@ -1572,7 +1573,7 @@ impl Default for BackupConfig {
             retention: Retention::default(),
             format: Default::default(),
             only_constructive: Default::default(),
-            automatic: Default::default(),
+            watch: Default::default(),
         }
     }
 }
@@ -2409,7 +2410,7 @@ mod tests {
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: false,
-                    automatic: Default::default(),
+                    watch: Default::default(),
                 },
                 restore: RestoreConfig {
                     path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().render())),
@@ -2462,8 +2463,8 @@ mod tests {
               filter:
                 excludeStoreScreenshots: true
               onlyConstructive: true
-              automatic:
-                enabled: true
+              watch:
+                enable: true
                 pollInterval: 5
                 exitDelay: 10
                 notifications: true
@@ -2550,9 +2551,9 @@ mod tests {
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: true,
-                    automatic: AutomaticBackup {
-                        enabled: true,
-                        poll_interval: 5,
+                    watch: Watch {
+                        enable: true,
+                        poll_interval: NonZeroU64::new(5).unwrap(),
                         exit_delay: 10,
                         notifications: true,
                     },
@@ -2688,8 +2689,8 @@ backup:
       zstd:
         level: 10
   onlyConstructive: false
-  automatic:
-    enabled: false
+  watch:
+    enable: false
     pollInterval: 2
     exitDelay: 4
     notifications: false
@@ -2790,7 +2791,7 @@ customGames:
                     retention: Retention::default(),
                     format: Default::default(),
                     only_constructive: false,
-                    automatic: Default::default(),
+                    watch: Default::default(),
                 },
                 restore: RestoreConfig {
                     path: StrictPath::new(s("~/restore")),
@@ -4037,31 +4038,33 @@ customGames:
     }
 
     #[test]
-    fn automatic_backup_clamps_poll_interval_and_converts_durations() {
-        let mut auto = AutomaticBackup::default();
+    fn watch_converts_durations_and_rejects_zero_poll_interval() {
+        let mut watch = Watch::default();
         assert_eq!(
-            std::time::Duration::from_secs(AutomaticBackup::DEFAULT_POLL_INTERVAL),
-            auto.poll_interval_duration(),
+            std::time::Duration::from_secs(Watch::DEFAULT_POLL_INTERVAL.get()),
+            watch.poll_interval_duration(),
         );
         assert_eq!(
-            std::time::Duration::from_secs(AutomaticBackup::DEFAULT_EXIT_DELAY),
-            auto.exit_delay_duration(),
+            std::time::Duration::from_secs(Watch::DEFAULT_EXIT_DELAY),
+            watch.exit_delay_duration(),
         );
 
-        auto.set_poll_interval(0);
-        assert_eq!(AutomaticBackup::MIN_POLL_INTERVAL, auto.poll_interval);
-        assert_eq!(std::time::Duration::from_secs(1), auto.poll_interval_duration());
+        watch.poll_interval = NonZeroU64::new(15).unwrap();
+        assert_eq!(std::time::Duration::from_secs(15), watch.poll_interval_duration());
 
-        auto.set_poll_interval(15);
-        assert_eq!(15, auto.poll_interval);
-        assert_eq!(std::time::Duration::from_secs(15), auto.poll_interval_duration());
+        watch.exit_delay = 0;
+        assert_eq!(std::time::Duration::ZERO, watch.exit_delay_duration());
 
-        // Direct 0 value (e.g. from config file) is still clamped by `poll_interval_duration()`.
-        auto.poll_interval = 0;
-        assert_eq!(std::time::Duration::from_secs(1), auto.poll_interval_duration());
-
-        auto.exit_delay = 0;
-        assert_eq!(std::time::Duration::ZERO, auto.exit_delay_duration());
+        assert!(
+            Config::load_from_string(
+                r#"
+                backup:
+                  watch:
+                    pollInterval: 0
+                "#
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -4111,6 +4114,7 @@ customGames:
                 enabled: false,
                 scan_kind: ScanKind::Backup,
             },
+            Event::BackupTarget(s("/backup")),
             Event::Root(EditAction::Add),
             Event::RootStore(0, Store::Steam),
             Event::RootLutrisDatabase(0, s("/pga.db")),
@@ -4126,6 +4130,8 @@ customGames:
             Event::CustomGameKind(0, CustomGameKind::Alias),
             Event::CustomGameIntegration(0, Integration::Extend),
             Event::CustomGameAlias(0, s("other")),
+            Event::CustomGameFile(0, EditAction::Add),
+            Event::CustomGameRegistry(0, EditAction::Add),
             Event::CustomGameInstallDir(0, EditAction::Add),
             Event::CustomGameWinePrefix(0, EditAction::Add),
             Event::CustomGameExecutable(0, EditAction::Add),
@@ -4133,6 +4139,7 @@ customGames:
                 index: 0,
                 enabled: false,
             },
+            Event::CloudFilter(CloudFilter::default()),
         ];
         for event in &invalidating {
             assert!(event.invalidates_watch(), "expected invalidation for {event:?}");
@@ -4146,20 +4153,16 @@ customGames:
             },
             Event::Theme(Theme::Dark),
             Event::Language(Language::Spanish),
-            Event::BackupTarget(s("/backup")),
             Event::CustomGaleAliasDisplay(0, true),
-            Event::CustomGameFile(0, EditAction::Add),
-            Event::CustomGameRegistry(0, EditAction::Add),
             Event::CustomGameRetentionEnabled {
                 index: 0,
                 enabled: true,
             },
             Event::CustomGameFullRetention(0, 3),
             Event::CustomGameDiffRetention(0, 2),
-            Event::CloudFilter(CloudFilter::default()),
-            Event::AutomaticBackupEnabled(true),
-            Event::AutomaticBackupPollInterval(5),
-            Event::AutomaticBackupExitDelay(2),
+            Event::WatchEnabled(true),
+            Event::WatchPollInterval(5),
+            Event::WatchExitDelay(2),
             Event::SortCustomGames,
             Event::ToggleCloudSynchronize,
         ];

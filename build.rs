@@ -1,6 +1,14 @@
-fn main() {
+use std::hash::{DefaultHasher, Hasher};
+
+fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-env-changed=LUDUSAVI_VERSION");
     println!("cargo:rerun-if-env-changed=LUDUSAVI_VARIANT");
+    println!("cargo:rerun-if-changed=src/resource/manifest.rs");
+
+    let manifest_source = std::fs::read("src/resource/manifest.rs")?;
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&manifest_source);
+    println!("cargo:rustc-env=LUDUSAVI_MANIFEST_SCHEMA_HASH={:016x}", hasher.finish());
 
     #[cfg(windows)]
     {
@@ -17,4 +25,6 @@ fn main() {
     {
         println!("cargo:rustc-link-arg-bin=ludusavi=/EXPORT:RTSSHooksCompatibility,DATA");
     }
+
+    Ok(())
 }

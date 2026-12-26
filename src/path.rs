@@ -865,10 +865,29 @@ impl StrictPath {
         let parent = target_path
             .parent()
             .ok_or_else(|| std::io::Error::other(format!("Target path has no parent directory: {self:?}")))?;
-        let temp = tempfile::Builder::new()
-            .prefix(Self::TEMP_FILE_PREFIX)
-            .tempfile_in(parent)?
-            .into_temp_path();
+        const RANDOM_NAME_LEN: usize = 6;
+        #[cfg(windows)]
+        let template = parent.join(Self::TEMP_FILE_PREFIX);
+        #[cfg(windows)]
+        let template = windows_staging_path(&template, RANDOM_NAME_LEN)?;
+        #[cfg(windows)]
+        let parent = template.parent().unwrap_or(parent);
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(Self::TEMP_FILE_PREFIX).rand_bytes(RANDOM_NAME_LEN);
+        #[cfg(unix)]
+        let temp = if target_path.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            // Keep replacements private while writing; `commit` restores the target's permissions.
+            builder.tempfile_in(parent)?.into_temp_path()
+        } else {
+            // Respect the process umask for newly created files, matching `File::create`.
+            builder
+                .make_in(parent, |path| {
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+                })?
+                .into_temp_path()
+        };
+        #[cfg(not(unix))]
+        let temp = builder.tempfile_in(parent)?.into_temp_path();
         Ok(StagedFile {
             temp,
             target: self.clone(),
@@ -891,21 +910,13 @@ impl StrictPath {
         };
 
         fn prepare_verbatim_path(path: &StrictPath) -> Result<Vec<u16>, std::io::Error> {
-            use typed_path::Utf8WindowsPrefix::*;
             let interpreted = path
                 .interpret()
                 .map_err(|_| std::io::Error::other(format!("Cannot interpret path: {path:?}")))?;
-            let path_buf = typed_path::Utf8WindowsPath::new(&interpreted);
-            let (trim, prefix) = match path_buf.components().prefix_kind() {
-                Some(DeviceNS(_)) => (r"\\.\".len(), r"\\?\"),
-                Some(UNC(_, _)) => (r"\\".len(), r"\\?\UNC\"),
-                Some(Disk(_)) => (0, r"\\?\"),
-                _ => (0, ""),
-            };
-
+            let (prefix, rest) = windows_verbatim_parts(&interpreted);
             Ok(prefix
                 .encode_utf16()
-                .chain(interpreted[trim..].encode_utf16())
+                .chain(rest.encode_utf16())
                 .chain(std::iter::once(0))
                 .collect())
         }
@@ -1446,6 +1457,48 @@ pub fn is_raw_path_relative(path: &str) -> bool {
     path.is_empty() || path == "." || path == ".." || path.starts_with("./") || path.starts_with("../")
 }
 
+#[cfg(windows)]
+fn windows_verbatim_parts(path: &str) -> (&'static str, &str) {
+    use typed_path::Utf8WindowsPrefix::*;
+
+    let (trim, prefix) = match typed_path::Utf8WindowsPath::new(path).components().prefix_kind() {
+        Some(DeviceNS(_)) => (r"\\.\".len(), r"\\?\"),
+        Some(UNC(_, _)) => (r"\\".len(), r"\\?\UNC\"),
+        Some(Disk(_)) => (0, r"\\?\"),
+        _ => (0, ""),
+    };
+    (prefix, &path[trim..])
+}
+
+#[cfg(windows)]
+fn windows_staging_path(path: &std::path::Path, appended_len: usize) -> std::io::Result<Cow<'_, std::path::Path>> {
+    // tempfile persists with Win32 calls that use the path as supplied. The
+    // legacy limit of 260 UTF-16 code units includes the terminating NUL.
+    use std::os::windows::ffi::OsStrExt;
+
+    let resolved = if path.is_absolute() {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(std::path::absolute(path)?)
+    };
+    if resolved.as_os_str().encode_wide().count() + appended_len < 260 {
+        return Ok(resolved);
+    }
+
+    // Normalize DOS aliases before the verbatim prefix disables normalization.
+    let absolute = match resolved {
+        Cow::Borrowed(path) => std::path::absolute(path)?,
+        Cow::Owned(path) => path,
+    };
+    if let Some(raw) = absolute.to_str() {
+        let (prefix, rest) = windows_verbatim_parts(raw);
+        if !prefix.is_empty() {
+            return Ok(Cow::Owned([prefix, rest].concat().into()));
+        }
+    }
+    Ok(Cow::Owned(absolute))
+}
+
 /// A temporary file created alongside a target path, which replaces the target
 /// atomically on [`Self::commit`] and is automatically removed on drop otherwise.
 pub struct StagedFile {
@@ -1522,6 +1575,8 @@ impl StagedFile {
         self.target
             .unset_readonly()
             .map_err(|e| std::io::Error::other(format!("Failed to unset read-only: {e}")))?;
+        #[cfg(windows)]
+        let target_path = windows_staging_path(&target_path, 0)?;
         self.temp.persist(&target_path).map_err(|e| e.error)?;
         Ok(self.target)
     }
@@ -2720,6 +2775,110 @@ mod tests {
         }
 
         #[test]
+        fn commits_short_filenames_in_deep_directories() {
+            let tmp = tempfile::tempdir().unwrap();
+            // At 248 characters only the staging path exceeds the legacy Windows
+            // limit. At 268 characters both paths exceed it.
+            let cases = [(248, "saves"), (268, "saves")];
+            #[cfg(windows)]
+            let cases = cases.into_iter().chain([(248, "saves."), (268, "saves.")]);
+            for (target_len, folder) in cases {
+                let root = StrictPath::from(tmp.path()).joined(folder);
+                let root_len = root.render().encode_utf16().count();
+                let target = root
+                    .joined("d".repeat(target_len - root_len - "/a.sav".len() - 1))
+                    .joined("a.sav");
+                assert_eq!(target_len, target.render().encode_utf16().count());
+
+                for content in ["initial", "replacement"] {
+                    let before = target.read();
+                    let staged = target.stage().unwrap();
+                    let temp = staged.path();
+                    temp.write_with_content(content).unwrap();
+                    assert_eq!(before, target.read());
+                    staged.commit().unwrap();
+                    assert_eq!(Some(content.to_string()), target.read());
+                    assert!(!temp.exists());
+                }
+
+                let staged = target.stage().unwrap();
+                let temp = staged.path();
+                temp.write_with_content("discarded").unwrap();
+                drop(staged);
+                assert_eq!(Some("replacement".to_string()), target.read());
+                assert!(!temp.exists());
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_staging_path_uses_verbatim_at_legacy_limit() {
+            use std::os::windows::ffi::OsStrExt;
+
+            let make_path = |prefix: &str, suffix: &str, total_len: usize| {
+                let pad = total_len - prefix.encode_utf16().count() - suffix.encode_utf16().count();
+                std::path::PathBuf::from(format!("{prefix}{}{suffix}", "d".repeat(pad)))
+            };
+
+            let short = make_path(r"C:\", r"\a.sav", 259);
+            assert_eq!(short.as_path(), windows_staging_path(&short, 0).unwrap().as_ref());
+
+            let at_limit = make_path(r"C:\", r"\a.sav", 260);
+            assert_eq!(
+                std::path::PathBuf::from(format!(r"\\?\{}", at_limit.display())),
+                windows_staging_path(&at_limit, 0).unwrap().as_ref(),
+            );
+
+            let template_short = make_path(r"C:\", r"\.ludusavi-tmp-", 253);
+            assert_eq!(
+                template_short.as_path(),
+                windows_staging_path(&template_short, 6).unwrap().as_ref(),
+            );
+
+            let template_at_limit = make_path(r"C:\", r"\.ludusavi-tmp-", 254);
+            assert_eq!(
+                std::path::PathBuf::from(format!(r"\\?\{}", template_at_limit.display())),
+                windows_staging_path(&template_at_limit, 6).unwrap().as_ref(),
+            );
+
+            let trailing_dot = make_path(r"C:\saves.\", r"\a.sav", 260);
+            let normalized = trailing_dot.to_string_lossy().replacen(r"\saves.\", r"\saves\", 1);
+            assert_eq!(
+                std::path::PathBuf::from(format!(r"\\?\{normalized}")),
+                windows_staging_path(&trailing_dot, 0).unwrap().as_ref(),
+            );
+
+            let unc = make_path(r"\\server\share\", r"\a.sav", 260);
+            assert_eq!(
+                std::path::PathBuf::from(format!(r"\\?\UNC\{}", &unc.to_string_lossy()[2..])),
+                windows_staging_path(&unc, 0).unwrap().as_ref(),
+            );
+
+            let already_verbatim = make_path(r"\\?\C:\", r"\a.sav", 264);
+            assert_eq!(
+                already_verbatim.as_path(),
+                windows_staging_path(&already_verbatim, 0).unwrap().as_ref(),
+            );
+
+            let already_verbatim_unc = make_path(r"\\?\UNC\server\share\", r"\a.sav", 268);
+            assert_eq!(
+                already_verbatim_unc.as_path(),
+                windows_staging_path(&already_verbatim_unc, 0).unwrap().as_ref(),
+            );
+
+            let cwd = std::env::current_dir().unwrap();
+            let base_len = cwd.join(r"x\a.sav").as_os_str().encode_wide().count() - 1;
+            if let Some(pad) = 260usize.checked_sub(base_len)
+                && pad > 0
+            {
+                let relative = std::path::PathBuf::from(format!(r"{}\a.sav", "d".repeat(pad)));
+                assert!(relative.as_os_str().encode_wide().count() < 260);
+                let expected = std::path::PathBuf::from(format!(r"\\?\{}", cwd.join(&relative).display()));
+                assert_eq!(expected, windows_staging_path(&relative, 0).unwrap().as_ref());
+            }
+        }
+
+        #[test]
         fn commit_overwrites_readonly_target() {
             let tmp = tempfile::tempdir().unwrap();
             let target = StrictPath::from(tmp.path().join("save.dat"));
@@ -2749,14 +2908,19 @@ mod tests {
             let link = tmp.path().join("link.dat");
             symlink(&target, &link).unwrap();
 
+            let reference = tmp.path().join("reference.dat");
+            std::fs::File::create(&reference).unwrap();
+            let default_mode = reference.metadata().unwrap().permissions().mode() & 0o777;
+
             let staged = StrictPath::from(target.as_path()).stage().unwrap();
             staged.path().write_with_content("original").unwrap();
             staged.commit().unwrap();
-            assert_eq!(0, target.metadata().unwrap().permissions().mode() & 0o077);
+            assert_eq!(default_mode, target.metadata().unwrap().permissions().mode() & 0o777);
 
             for (file, content) in [(&target, "regular"), (&link, "symlink")] {
                 std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o4640)).unwrap();
                 let staged = StrictPath::from(file.as_path()).stage().unwrap();
+                assert_eq!(0, staged.path().metadata().unwrap().permissions().mode() & 0o077);
                 staged.path().write_with_content(content).unwrap();
                 staged.commit().unwrap();
                 assert_eq!(0o640, target.metadata().unwrap().permissions().mode() & 0o7777);

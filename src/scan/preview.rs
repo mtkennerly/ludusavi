@@ -75,6 +75,11 @@ impl ScanInfo {
             }
     }
 
+    pub fn can_report_game_with_result(&self, result: Option<&BackupInfo>) -> bool {
+        // An invalid registry-only backup can fail before any keys are discovered.
+        self.can_report_game() || (self.scan_kind().is_restore() && result.is_some_and(|info| info.discarded))
+    }
+
     pub fn found_anything(&self) -> bool {
         !self.found_files.is_empty() || !self.found_registry_keys.is_empty()
     }
@@ -272,7 +277,7 @@ impl ScanInfo {
             || self
                 .found_registry_keys
                 .iter()
-                .any(|(k, v)| !v.ignored && !backup_info.failed_registry.contains_key(k))
+                .any(|(k, v)| !v.all_ignored() && !backup_info.failed_registry.contains_key(k))
     }
 
     /// This is meant to be used for the GUI after a backup/restore,
@@ -334,8 +339,8 @@ impl ScanInfo {
             return false;
         }
 
-        self.found_files.iter().all(|(scan_key, file)| {
-            let Ok(live) = file.effective(scan_key).get_mtime() else {
+        self.found_files.keys().all(|scan_key| {
+            let Ok(live) = scan_key.get_mtime() else {
                 return true;
             };
             let live = chrono::DateTime::<chrono::Utc>::from(live);
@@ -756,6 +761,20 @@ mod tests {
             ..Default::default()
         };
         assert!(!unchanged.needs_cloud_sync(&BackupInfo::default()));
+
+        // A registry key marked ignored with an enabled value still needs cloud sync on success.
+        let reg_key = RegistryItem::from("HKEY_CURRENT_USER/Software/Game");
+        let reg_values_only = ScanInfo {
+            found_registry_keys: hash_map! {
+                reg_key.clone(): ScannedRegistry::new()
+                    .change_as(ScanChange::Same)
+                    .ignored()
+                    .with_value("slot", ScanChange::New, false),
+            },
+            ..Default::default()
+        };
+        assert!(reg_values_only.needs_cloud_sync(&BackupInfo::default()));
+        assert!(!reg_values_only.needs_cloud_sync(&BackupInfo::total_failure(&reg_values_only, BackupError::Test)));
     }
 
     #[test]
@@ -996,26 +1015,26 @@ mod tests {
         let scan_missing = ScanInfo {
             found_files: hash_map! {
                 older.clone(): ScannedFile::with_change(3, "h1", ScanChange::Different),
-                missing: ScannedFile::with_change(0, "", ScanChange::Different),
+                missing.clone(): ScannedFile::with_change(0, "", ScanChange::Different),
             },
             ..Default::default()
         };
         assert!(scan_missing.is_downgraded_backup(t_mid));
 
-        // Uses effective (redirected) path for mtime lookup.
-        let scan_redirected_older = ScanInfo {
+        // Backup redirects point to virtual backup target paths, so mtime must come from the live `scan_key`.
+        let scan_redirected_newer_live = ScanInfo {
             found_files: hash_map! {
                 newer.clone(): ScannedFile {
                     change: ScanChange::Different,
-                    redirected: Some(older.clone()),
+                    redirected: Some(missing),
                     ..Default::default()
                 },
             },
             ..Default::default()
         };
-        assert!(scan_redirected_older.is_downgraded_backup(t_mid));
+        assert!(!scan_redirected_newer_live.is_downgraded_backup(t_mid));
 
-        let scan_redirected_newer = ScanInfo {
+        let scan_redirected_older_live = ScanInfo {
             found_files: hash_map! {
                 older: ScannedFile {
                     change: ScanChange::Different,
@@ -1025,7 +1044,7 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(!scan_redirected_newer.is_downgraded_backup(t_mid));
+        assert!(scan_redirected_older_live.is_downgraded_backup(t_mid));
 
         // Registry-only backup (no files) is never treated as a downgraded file backup.
         let scan_registry_only = ScanInfo {
