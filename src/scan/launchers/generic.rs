@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use fuzzy_matcher::FuzzyMatcher;
 use rayon::prelude::*;
 
-use crate::prelude::INVALID_FILE_CHARS;
+use crate::prelude::{INVALID_FILE_CHARS, StrictPath};
 
 use crate::{
     resource::{config::Root, manifest::Manifest},
@@ -74,16 +74,19 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
         .filter_map(|name| {
             let expected_install_dirs = manifest.0[name].install_dir.keys().chain(std::iter::once(name));
 
-            let mut exact = HashSet::<&String>::new();
+            let mut exact = HashSet::<String>::new();
             let mut best_fuzzy: Option<(i64, &String)> = None;
 
             for expected_dir in expected_install_dirs {
                 log::trace!("[{name}] looking for install dir: {expected_dir}");
 
                 if expected_dir.contains(['/', '\\']) {
-                    if install_parent.joined(expected_dir).is_dir() {
+                    if install_parent
+                        .joined(StrictPath::normalize_user_input(expected_dir))
+                        .is_dir()
+                    {
                         log::trace!("[{name}] using exact nested install dir: {expected_dir}");
-                        exact.insert(expected_dir);
+                        exact.insert(StrictPath::normalize_user_input(expected_dir));
                     }
                     continue;
                 }
@@ -94,7 +97,7 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
                     if let Some(score) = score {
                         if score == i64::MAX {
                             log::trace!("[{name}] exact install dir match: {actual_dir}");
-                            exact.insert(actual_dir);
+                            exact.insert(actual_dir.clone());
                             break;
                         } else if exact.is_empty() {
                             if let Some((previous, _)) = best_fuzzy {
@@ -125,7 +128,7 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
             } else {
                 best_fuzzy.map(|(score, subdir)| {
                     log::debug!("[{name}] selecting subdir with score {score}: {subdir}");
-                    vec![(score, name, subdir)]
+                    vec![(score, name, subdir.clone())]
                 })
             }
         })
@@ -134,20 +137,20 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
 
     let mut by_title = HashMap::<&str, Vec<(i64, &str)>>::new();
     let mut by_subdir_best = HashMap::<&str, (i64, &str)>::new();
-    for &(score, name, subdir) in &scores {
+    for (score, name, subdir) in &scores {
         by_title
             .entry(name.as_str())
             .or_default()
-            .push((score, subdir.as_str()));
+            .push((*score, subdir.as_str()));
         by_subdir_best
             .entry(subdir.as_str())
             .and_modify(|(best_score, best_name)| {
-                if score > *best_score {
-                    *best_score = score;
+                if *score > *best_score {
+                    *best_score = *score;
                     *best_name = name.as_str();
                 }
             })
-            .or_insert((score, name.as_str()));
+            .or_insert((*score, name.as_str()));
     }
 
     subjects
@@ -183,6 +186,34 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_normalizes_manifest_paths_but_preserves_native_exact_matches() {
+        use crate::resource::{ResourceFile, manifest::Store};
+        let tmp = tempfile::tempdir().unwrap();
+        let common = tmp.path().join("steamapps/common");
+        std::fs::create_dir_all(common.join(r"A\Fun Game")).unwrap();
+        std::fs::create_dir_all(common.join("Trilogy/Episode")).unwrap();
+        let manifest = Manifest::load_from_string(
+            r#"
+            A Fun Game: {}
+            Collection:
+              installDir:
+                Trilogy\Episode: {}
+        "#,
+        )
+        .unwrap();
+        let root = Root::new(tmp.path().to_string_lossy().into_owned(), Store::Steam);
+        let subjects = manifest.0.keys().cloned().collect::<Vec<_>>();
+        let scanned = scan(&root, &manifest, &subjects);
+        for (title, folder) in [("A Fun Game", r"A\Fun Game"), ("Collection", "Trilogy/Episode")] {
+            assert_eq!(
+                Some(root.games_path().joined(folder)),
+                scanned[title].iter().next().unwrap().install_dir
+            );
+        }
+    }
 
     #[test]
     fn fuzzy_matching() {

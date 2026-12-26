@@ -143,7 +143,8 @@ fn replace_leading_drive_c(path: &str, replacement: &str) -> String {
         .or_else(|| path.strip_prefix(r"C:\"))
         .or_else(|| path.strip_prefix(r"c:\"))
     {
-        format!("{replacement}/{rest}")
+        // This is no longer a Windows path, where `\` would also be a separator.
+        format!("{replacement}/{}", rest.replace('\\', "/"))
     } else if path.eq_ignore_ascii_case("C:") {
         replacement.to_string()
     } else {
@@ -164,6 +165,9 @@ pub fn parse_paths(
     platform: Os,
 ) -> HashSet<(StrictPath, bool)> {
     use crate::resource::manifest::placeholder as p;
+
+    let normalized_path = StrictPath::normalize_user_input(path);
+    let path = normalized_path.as_str();
 
     let mut paths = HashSet::new();
 
@@ -826,12 +830,6 @@ pub fn scan_game_for_backup(
                     .into_iter()
                     .filter_map(|x| filter_map_walkdir(name, x))
                 {
-                    #[cfg(not(target_os = "windows"))]
-                    if child.path().to_string_lossy().contains('\\') {
-                        // TODO: Support names containing a slash.
-                        continue;
-                    }
-
                     if child.file_type().is_file() {
                         let Ok(scan_key) = StrictPath::from(&child).interpreted().map(|x| x.rendered()) else {
                             continue;
@@ -1796,7 +1794,10 @@ mod tests {
     #[test]
     fn can_scan_game_for_backup_with_file_matches_and_ignored_directory() {
         let mut filter = BackupFilter {
-            ignored_paths: vec![StrictPath::new(format!("{}\\tests/root1/game1/subdir", repo()))],
+            ignored_paths: vec![StrictPath::new(StrictPath::normalize_user_input(&format!(
+                "{}\\tests/root1/game1/subdir",
+                repo()
+            )))],
             ..Default::default()
         };
         let ignored = ToggledPaths::default();
@@ -1836,7 +1837,7 @@ mod tests {
         let mut filter = BackupFilter::default();
         let ignored = ToggledPaths::new(btree_map! {
             s("game1"): btree_map! {
-                StrictPath::new(format!("{}\\tests/root1/game1/subdir", repo())): false
+                StrictPath::new(StrictPath::normalize_user_input(&format!("{}\\tests/root1/game1/subdir", repo()))): false
             }
         });
         let found = hash_map! {
@@ -1876,7 +1877,7 @@ mod tests {
         let mut filter = BackupFilter::default();
         let ignored = ToggledPaths::new(btree_map! {
             s("game1"): btree_map! {
-                StrictPath::new(format!("{}\\tests/root1/game1/subdir/file2.txt", repo())): false
+                StrictPath::new(StrictPath::normalize_user_input(&format!("{}\\tests/root1/game1/subdir/file2.txt", repo()))): false
             }
         });
         let found = hash_map! {
@@ -3283,7 +3284,9 @@ mod tests {
                 None,
                 Os::Windows,
             ));
-            assert!(backward.contains(&(format!("{saved_games}/MyGame\\save.dat"), false)));
+            // User-authored `\` separators are normalized before placeholders are expanded.
+            assert!(backward.contains(&(format!("{saved_games}/MyGame/save.dat"), false)));
+            assert_eq!(forward, backward);
         }
 
         let data_local = CommonPath::DataLocal.get_globbable().unwrap();
@@ -3685,6 +3688,25 @@ mod tests {
             Os::Linux,
         ));
         assert!(drive_c_path.contains(&(s("/games/PC:Edition/drive_c/Games/save.dat"), false)));
+
+        // `\` separators in a Windows path must not become part of a file name in the Unix prefix.
+        for path in [r"C:\Games\save.dat", r"c:\Games/save.dat"] {
+            let expanded = parsed_raw(parse_paths(
+                path,
+                &entry,
+                &colon_root,
+                Some("AC: Valhalla"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Linux,
+            ));
+            assert!(
+                expanded.contains(&(s("/games/PC:Edition/drive_c/Games/save.dat"), false)),
+                "{path}: {expanded:?}"
+            );
+        }
 
         let colon_base = parsed_raw(parse_paths(
             "<base>/DLC:1/save.dat",

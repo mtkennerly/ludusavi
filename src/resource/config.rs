@@ -387,7 +387,7 @@ impl SecondaryManifestConfig {
 
     pub fn set(&mut self, value: String) {
         match self {
-            Self::Local { path, .. } => *path = StrictPath::new(value),
+            Self::Local { path, .. } => *path = StrictPath::new(StrictPath::normalize_user_input(&value)),
             Self::Remote { url, .. } => *url = value,
         }
     }
