@@ -801,6 +801,9 @@ impl BackupFilter {
         let mut builder = globset::GlobSetBuilder::new();
         for item in &self.ignored_paths {
             let normalized = item.render();
+            if normalized.trim().is_empty() {
+                continue;
+            }
 
             let variants = vec![
                 normalized.to_string(),
@@ -4303,5 +4306,17 @@ customGames:
       full: 0
 "#;
         assert!(Config::load_from_string(invalid).is_err());
+    }
+
+    #[test]
+    fn empty_ignored_paths_do_not_exclude_all_files() {
+        let mut filter = BackupFilter {
+            ignored_paths: vec![StrictPath::new(""), StrictPath::new("   ")],
+            ..Default::default()
+        };
+        filter.build_globs();
+
+        assert!(!filter.is_path_ignored(&StrictPath::new("/home/user/save.dat")));
+        assert!(!filter.is_path_ignored(&StrictPath::new("C:/Users/Alice/save.dat")));
     }
 }

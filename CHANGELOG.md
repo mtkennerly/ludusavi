@@ -12,6 +12,13 @@
     would crash instead of being ignored or reported as invalid.
   * GUI: Deleting a row (such as a root, redirect, or custom game entry) while a file/folder browse dialog
     for that row was still open would crash when confirming the selection.
+  * Leaving an empty path in the backup exclusions filter would exclude every save file on Linux and macOS.
+  * Removing a symlinked file or folder inside the backup directory during cleanup would delete the symlink's target
+    instead of only removing the link itself.
+  * Creating a new differential backup when saves reverted to match the parent full backup was silently skipped,
+    leaving the previous differential backup as the latest backup.
+  * Restoring Windows `REG_MULTI_SZ` registry values would corrupt multi-string entries
+    by writing literal newlines instead of NUL-separated strings.
 
 ## v0.32.1 (2026-12-24)
 

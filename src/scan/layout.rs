@@ -1315,6 +1315,20 @@ impl GameLayout {
         }
     }
 
+    fn backup_needed(&self, backup: &Backup) -> bool {
+        match backup {
+            Backup::Full(_) => backup.needed(),
+            Backup::Differential(diff) => {
+                backup.needed()
+                    || self
+                        .mapping
+                        .latest_backup()
+                        .and_then(|(_, latest_diff)| latest_diff)
+                        .is_some_and(|prev| prev.files != diff.files || prev.registry != diff.registry)
+            }
+        }
+    }
+
     fn plan_backup(
         &self,
         scan: &ScanInfo,
@@ -1336,7 +1350,7 @@ impl GameLayout {
             }
         };
 
-        if backup.needed() {
+        if self.backup_needed(&backup) {
             BackupPlan::Ready { backup, registry }
         } else if registry.is_failed() {
             BackupPlan::Failed(BackupInfo {
@@ -2090,7 +2104,7 @@ impl GameLayout {
                 // only the mapping is skipped here. The very first backup is still
                 // recorded, so an install with nothing to lose keeps what was readable.
                 let keep_previous = failed && !self.mapping.backups.is_empty();
-                if !keep_previous && backup.needed() {
+                if !keep_previous && self.backup_needed(&backup) {
                     self.insert_backup(backup.clone());
                     if !failed {
                         self.forget_excess_backups(retention);
@@ -7973,6 +7987,54 @@ backups:
                 assert_eq!(b"v1", read_bytes(&a).as_slice());
                 assert!(!b.exists());
                 assert_eq!(b"c1", read_bytes(&c).as_slice());
+
+                // Revert completely back to Full (a=v1, b=b1, c absent):
+                // Diff 4 has empty files & registry=None, but must still be recorded
+                // so Latest overrides Diff 3 and restores Full's exact state.
+                write_file(&b, b"b1");
+                c.remove().unwrap();
+                let scan_revert_all = ScanInfo {
+                    game_name: s("game"),
+                    found_files: hash_map! {
+                        a.clone(): scanned_file(&a, ScanChange::Same),
+                        b.clone(): scanned_file(&b, ScanChange::New),
+                    },
+                    ..Default::default()
+                };
+                assert!(
+                    reloaded
+                        .back_up(
+                            &scan_revert_all,
+                            &timestamp("2024-06-15T12:04:00Z"),
+                            &formats,
+                            Retention::new(1, 4),
+                            false,
+                        )
+                        .unwrap()
+                        .successful()
+                );
+                let full_after = &reloaded.mapping.backups[0];
+                assert_eq!(4, full_after.children.len());
+                let diff4 = &full_after.children[3];
+                assert!(diff4.files.is_empty());
+                assert!(diff4.registry.is_none());
+                assert!(!reloaded.path.joined(&diff4.name).exists());
+                assert!(reloaded.validate(BackupId::Latest));
+
+                save_dir.remove().unwrap();
+                let restore_latest = reloaded.scan_for_restoration(
+                    "game",
+                    &BackupId::Latest,
+                    &[],
+                    false,
+                    &Default::default(),
+                    &Default::default(),
+                    None,
+                );
+                assert!(reloaded.restore(&restore_latest, &Default::default()).successful());
+                assert_eq!(b"v1", read_bytes(&a).as_slice());
+                assert_eq!(b"b1", read_bytes(&b).as_slice());
+                assert!(!c.exists());
 
                 // Restore Diff 3: only a=v1 (from full).
                 save_dir.remove().unwrap();

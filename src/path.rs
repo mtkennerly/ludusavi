@@ -727,11 +727,45 @@ impl StrictPath {
     }
 
     pub fn remove(&self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.is_file() {
-            std::fs::remove_file(self.as_std_path_buf()?)?;
-        } else if self.is_dir() {
-            std::fs::remove_dir_all(self.as_std_path_buf()?)?;
+        let path = self
+            .access()
+            .map_err(|_| std::io::Error::other(format!("Cannot access path: {:?}", self)))?;
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::FileTypeExt;
+                if file_type.is_symlink_dir() {
+                    std::fs::remove_dir(&path)?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            std::fs::remove_file(&path)?;
+        } else if metadata.is_dir() {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    std::fs::remove_dir(&path)?;
+                } else {
+                    std::fs::remove_dir_all(&path)?;
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            std::fs::remove_dir_all(&path)?;
+        } else if metadata.is_file() {
+            std::fs::remove_file(&path)?;
         }
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -2152,6 +2186,55 @@ mod tests {
 
             let missing = StrictPath::from(tmp.path().join("does-not-exist"));
             missing.remove().unwrap();
+
+            #[cfg(unix)]
+            {
+                let target_file = tmp.path().join("target.txt");
+                std::fs::write(&target_file, b"keep-file").unwrap();
+                let link_file = tmp.path().join("link-to-file");
+                std::os::unix::fs::symlink(&target_file, &link_file).unwrap();
+                StrictPath::from(link_file.as_path()).remove().unwrap();
+                assert!(std::fs::symlink_metadata(&link_file).is_err());
+                assert_eq!(b"keep-file", std::fs::read(&target_file).unwrap().as_slice());
+
+                let target_dir = tmp.path().join("target-dir");
+                std::fs::create_dir_all(&target_dir).unwrap();
+                std::fs::write(target_dir.join("inside.txt"), b"keep-dir").unwrap();
+                let link_dir = tmp.path().join("link-to-dir");
+                std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+                StrictPath::from(link_dir.as_path()).remove().unwrap();
+                assert!(std::fs::symlink_metadata(&link_dir).is_err());
+                assert_eq!(
+                    b"keep-dir",
+                    std::fs::read(target_dir.join("inside.txt")).unwrap().as_slice()
+                );
+
+                let broken_link = tmp.path().join("broken-link");
+                std::os::unix::fs::symlink(tmp.path().join("nonexistent"), &broken_link).unwrap();
+                StrictPath::from(broken_link.as_path()).remove().unwrap();
+                assert!(std::fs::symlink_metadata(&broken_link).is_err());
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let target_dir = tmp.path().join("target-dir");
+                std::fs::create_dir_all(&target_dir).unwrap();
+                std::fs::write(target_dir.join("inside.txt"), b"keep-dir").unwrap();
+                let junction = tmp.path().join("junction-dir");
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&junction)
+                    .arg(&target_dir)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                StrictPath::from(junction.as_path()).remove().unwrap();
+                assert!(std::fs::symlink_metadata(&junction).is_err());
+                assert_eq!(
+                    b"keep-dir",
+                    std::fs::read(target_dir.join("inside.txt")).unwrap().as_slice()
+                );
+            }
         }
 
         #[test]
