@@ -1,3 +1,11 @@
+## Unreleased
+
+* Fixed:
+  * With the new Windows/Wine redirect feature enabled,
+    if the backup folder contained a game that was no longer present in the manifest,
+    then the application would crash while scanning.
+    ([Contributed by JROtto5](https://github.com/mtkennerly/ludusavi/pull/714))
+
 ## v0.32.1 (2026-12-24)
 
 * Fixed:
