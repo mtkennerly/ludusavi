@@ -1,4 +1,4 @@
-## Unreleased
+## v0.32.2 (2026-12-27)
 
 * Fixed:
   * With the Windows/Wine redirect feature enabled,
