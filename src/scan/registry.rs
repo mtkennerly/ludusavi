@@ -680,4 +680,24 @@ HKEY_CURRENT_USER:
             ])
         );
     }
+
+    #[test]
+    fn entry_multi_sz_converts_to_and_from_regashii_value() {
+        assert_eq!(
+            Ok(regashii::Value::MultiSz(vec![])),
+            regashii::Value::try_from(Entry::MultiSz(s("")))
+        );
+        assert_eq!(
+            Ok(Entry::MultiSz(s(""))),
+            Entry::try_from(regashii::Value::MultiSz(vec![]))
+        );
+        assert_eq!(
+            Ok(regashii::Value::MultiSz(vec![s("alpha"), s("beta")])),
+            regashii::Value::try_from(Entry::MultiSz(s("alpha\nbeta")))
+        );
+        assert_eq!(
+            Ok(Entry::MultiSz(s("alpha\nbeta"))),
+            Entry::try_from(regashii::Value::MultiSz(vec![s("alpha"), s("beta")]))
+        );
+    }
 }

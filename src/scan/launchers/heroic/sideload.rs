@@ -136,4 +136,36 @@ mod tests {
             games,
         );
     }
+
+    #[test]
+    fn scan_ignores_empty_folder_name_and_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_path = StrictPath::from(tmp.path());
+        let library_file = root_path.joined(library::PATH);
+        library_file.create_parent_dir().unwrap();
+        library_file
+            .write_with_content(
+                r#"{
+                    "games": [{
+                        "app_name": "app-1",
+                        "title": "game-1",
+                        "install": { "platform": "  " },
+                        "folder_name": ""
+                    }]
+                }"#,
+            )
+            .unwrap();
+
+        let root = root::Heroic { path: root_path };
+        assert_eq!(
+            hash_map! {
+                "game-1".to_string(): hash_set![LauncherGame {
+                    install_dir: None,
+                    prefix: None,
+                    platform: None,
+                }],
+            },
+            scan(&root, &title_finder()),
+        );
+    }
 }

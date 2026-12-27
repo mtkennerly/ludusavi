@@ -500,7 +500,7 @@ impl Modal {
                 changes, page, state, ..
             } => {
                 if !changes.is_empty() || !state.idle() {
-                    let max_page = changes.len().saturating_sub(1) / CHANGES_PER_PAGE;
+                    let max_page = Self::max_cloud_change_page(changes.len());
                     col = col
                         .push(
                             Row::new()
@@ -816,6 +816,10 @@ impl Modal {
 
             area
         })
+    }
+
+    fn max_cloud_change_page(change_count: usize) -> usize {
+        change_count.saturating_sub(1) / CHANGES_PER_PAGE
     }
 }
 
@@ -1314,5 +1318,15 @@ mod tests {
         let mut other = Modal::ActiveScanGames;
         other.set_page(5);
         assert_eq!(other, Modal::ActiveScanGames);
+    }
+
+    #[test]
+    fn max_cloud_change_page_handles_page_boundaries() {
+        assert_eq!(0, Modal::max_cloud_change_page(0));
+        assert_eq!(0, Modal::max_cloud_change_page(1));
+        assert_eq!(0, Modal::max_cloud_change_page(CHANGES_PER_PAGE));
+        assert_eq!(1, Modal::max_cloud_change_page(CHANGES_PER_PAGE + 1));
+        assert_eq!(1, Modal::max_cloud_change_page(CHANGES_PER_PAGE * 2));
+        assert_eq!(2, Modal::max_cloud_change_page(CHANGES_PER_PAGE * 2 + 1));
     }
 }

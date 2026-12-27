@@ -315,4 +315,45 @@ mod tests {
         std::fs::write(missing_installed.path().join("gog_store/installed.json"), "{corrupt").unwrap();
         assert_eq!(HashMap::new(), scan(&missing_installed_root, &title_finder()));
     }
+
+    #[test]
+    fn scan_ignores_empty_install_path_and_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("store_cache")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("gog_store")).unwrap();
+        std::fs::write(
+            tmp.path().join("store_cache/gog_library.json"),
+            serde_json::json!({
+                "games": [{ "app_name": "app-1", "title": "game-1" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("gog_store/installed.json"),
+            serde_json::json!({
+                "installed": [{
+                    "appName": "app-1",
+                    "platform": "   ",
+                    "install_path": "  "
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let root = root::Heroic {
+            path: StrictPath::from(tmp.path()),
+        };
+        assert_eq!(
+            hash_map! {
+                "game-1".to_string(): hash_set![LauncherGame {
+                    install_dir: None,
+                    prefix: None,
+                    platform: None,
+                }],
+            },
+            scan(&root, &title_finder()),
+        );
+    }
 }

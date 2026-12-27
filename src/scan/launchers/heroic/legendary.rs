@@ -275,4 +275,39 @@ mod tests {
             games,
         );
     }
+
+    #[test]
+    fn scan_ignores_empty_install_path_and_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = StrictPath::from(tmp.path());
+        let heroic_dir = base.joined("heroic");
+        let legendary_dir = base.joined("legendary");
+
+        let installed_file = legendary_dir.joined("installed.json");
+        installed_file.create_parent_dir().unwrap();
+        installed_file
+            .write_with_content(
+                r#"{
+                    "app-1": {
+                        "app_name": "app-1",
+                        "install_path": "   ",
+                        "platform": "",
+                        "title": "game-1"
+                    }
+                }"#,
+            )
+            .unwrap();
+
+        let root = root::Heroic { path: heroic_dir };
+        assert_eq!(
+            hash_map! {
+                "game-1".to_string(): hash_set![LauncherGame {
+                    install_dir: None,
+                    prefix: None,
+                    platform: None,
+                }],
+            },
+            scan(&root, &title_finder(), Some(&legendary_dir)),
+        );
+    }
 }
