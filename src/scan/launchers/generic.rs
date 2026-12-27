@@ -62,6 +62,9 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
                 .filter_map(|entry| entry.ok())
                 .filter_map(|entry| match entry.file_type() {
                     Ok(ft) if ft.is_dir() => Some(entry.file_name().to_string_lossy().to_string()),
+                    Ok(ft) if ft.is_symlink() && entry.path().is_dir() => {
+                        Some(entry.file_name().to_string_lossy().to_string())
+                    }
                     _ => None,
                 })
                 .collect()
@@ -503,6 +506,55 @@ mod tests {
                     }]),
                 ),
             ]),
+            scanned,
+        );
+    }
+
+    #[test]
+    fn scan_follows_symlinked_and_junctioned_install_dirs() {
+        use crate::resource::{ResourceFile, manifest::Store};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_common = tmp.path().join("steamapps/common");
+        std::fs::create_dir_all(&steam_common).unwrap();
+        let external_dir = tmp.path().join("external/Linked Game");
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        let link_path = steam_common.join("Linked Game");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_dir, &link_path).unwrap();
+        #[cfg(target_os = "windows")]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_path)
+                .arg(&external_dir)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            Linked Game:
+              files:
+                <base>/save.dat: {}
+            "#,
+        )
+        .unwrap();
+
+        let root = Root::new(tmp.path().to_string_lossy().into_owned(), Store::Steam);
+        let scanned = scan(&root, &manifest, &["Linked Game".to_string()]);
+
+        assert_eq!(
+            HashMap::from([(
+                "Linked Game".to_string(),
+                HashSet::from([LauncherGame {
+                    install_dir: Some(root.games_path().joined("Linked Game")),
+                    prefix: None,
+                    platform: None,
+                }]),
+            )]),
             scanned,
         );
     }

@@ -114,9 +114,10 @@ impl TitleFinder {
     }
 
     fn eligible(&self, game: &str, backup: bool, restore: bool) -> bool {
+        let target = self.aliases.get(game).map(String::as_str).unwrap_or(game);
         let (can_backup, can_restore) = self
             .games
-            .get(game)
+            .get(target)
             .map(|x| (x.backup.known, x.restore.known))
             .unwrap_or_default();
 
@@ -1294,6 +1295,53 @@ mod tests {
         assert_eq!(
             vec!["Star".to_string(), "Starbound".to_string()],
             ranked.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn find_by_alias_with_restore_filter_matches_restorable_target() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            Game A:
+              files:
+                <base>/a: {}
+            Old Name:
+              alias: Game A
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Config::default(), &manifest, BTreeSet::from(["Game A".to_string()]));
+
+        // Exact alias query with restore: true resolves to restorable target.
+        assert_eq!(
+            Some("Game A".to_string()),
+            finder.find_one(TitleQuery {
+                names: vec!["Old Name".to_string()],
+                restore: true,
+                ..Default::default()
+            }),
+        );
+
+        // Normalized alias query with restore: true resolves to restorable target.
+        assert_eq!(
+            Some("Game A".to_string()),
+            finder.find_one(TitleQuery {
+                names: vec!["old name".to_string()],
+                normalized: true,
+                restore: true,
+                ..Default::default()
+            }),
+        );
+
+        // Fuzzy alias query with restore: true resolves to restorable target.
+        assert_eq!(
+            Some("Game A".to_string()),
+            finder.find_one(TitleQuery {
+                names: vec!["Old Nam".to_string()],
+                fuzzy: true,
+                restore: true,
+                ..Default::default()
+            }),
         );
     }
 }

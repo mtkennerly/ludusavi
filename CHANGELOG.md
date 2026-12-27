@@ -42,6 +42,13 @@
   * CLI: `ludusavi wrap --path <dir>` now checks existing backups in `<dir>` instead of `config.restore.path`.
   * CLI: `ludusavi cloud upload --api` and `ludusavi cloud download --api` now print JSON to `stdout` instead of `stderr`.
   * Configuring an FTP, SMB, or WebDAV cloud remote with a password starting with `-` no longer fails in `rclone obscure`.
+  * Symlinked or junctioned game install folders are now detected during generic root scans.
+  * Backup scans with cross-OS backup redirects now detect removed files properly.
+  * For non-Steam games added to Steam as shortcuts,
+    start directories that contain glob metacharacters (such as `[` or `]`)
+    are now escaped properly when expanding `<base>` paths.
+  * CLI: `ludusavi find --restore` now matches restorable games when queried by an alias.
+  * GUI: Newly appearing directories after switching backups or re-scanning an expanded game can now be collapsed.
 
 ## v0.32.1 (2026-12-24)
 

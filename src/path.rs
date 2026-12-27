@@ -770,8 +770,13 @@ impl StrictPath {
     }
 
     pub fn joined(&self, other: impl AsRef<str>) -> Self {
+        let raw = if self.raw.starts_with(r"\\?\") || self.raw.starts_with(r"\\.\") {
+            format!("{}/{}", self.raw, other.as_ref().replace('\\', "/"))
+        } else {
+            format!("{}/{}", self.raw, other.as_ref()).replace('\\', "/")
+        };
         Self {
-            raw: format!("{}/{}", self.raw, other.as_ref()).replace('\\', "/"),
+            raw,
             basis: self.basis.clone(),
             canonical: Arc::new(Mutex::new(None)),
         }
@@ -2379,6 +2384,19 @@ mod tests {
                 path.access_windows()
             );
             assert_eq!(Err(StrictPathError::Unsupported), path.access_nonwindows());
+
+            let joined = StrictPath::from(r"\\?\UNC\server\share")
+                .joined("foo")
+                .joined(r"bar\baz");
+            assert_eq!(
+                analysis_3(Drive::Windows(r"\\?\UNC\server\share".to_string())),
+                joined.analyze()
+            );
+            assert_eq!(
+                Some((r"\\?\UNC\server\share".to_string(), "foo/bar/baz".to_string())),
+                joined.split_drive()
+            );
+            assert_eq!(r"\\server\share/foo/bar/baz", joined.globbable());
         }
 
         #[test]
