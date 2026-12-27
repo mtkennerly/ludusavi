@@ -500,21 +500,18 @@ impl Modal {
                 changes, page, state, ..
             } => {
                 if !changes.is_empty() || !state.idle() {
+                    let max_page = changes.len().saturating_sub(1) / CHANGES_PER_PAGE;
                     col = col
-                        .push_if(!state.idle(), || {
+                        .push(
                             Row::new()
                                 .spacing(20)
                                 .align_y(Alignment::Center)
                                 .push(text(TRANSLATOR.change_count_label(changes.len())))
-                                .push_if(changes.is_empty(), || text(TRANSLATOR.loading()))
+                                .push_if(!state.idle() && changes.is_empty(), || text(TRANSLATOR.loading()))
                                 .push(Space::new().width(Length::Fill))
                                 .push(button::previous_page(Message::ModalChangePage, *page))
-                                .push(button::next_page(
-                                    Message::ModalChangePage,
-                                    *page,
-                                    changes.len() / CHANGES_PER_PAGE,
-                                ))
-                        })
+                                .push(button::next_page(Message::ModalChangePage, *page, max_page)),
+                        )
                         .push(
                             changes
                                 .iter()

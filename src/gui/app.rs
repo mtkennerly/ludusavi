@@ -463,6 +463,13 @@ impl App {
         false
     }
 
+    fn cloud_sync_modal_mut(&mut self) -> Option<&mut Modal> {
+        self.modals
+            .iter_mut()
+            .rev()
+            .find(|modal| modal.kind() == modal::Kind::ConfirmCloudSync)
+    }
+
     fn start_sync_cloud(
         &mut self,
         local: &StrictPath,
@@ -478,19 +485,43 @@ impl App {
             None => vec![],
         };
 
+        if self.rclone_monitor_sender.is_none() {
+            return Err(Error::UnableToSynchronizeCloud(
+                crate::prelude::CommandError::Launched {
+                    program: self.config.apps.rclone.path.raw().into(),
+                    args: vec![],
+                    raw: "Cloud sync monitor is not ready".to_string(),
+                },
+            ));
+        }
+
         let rclone = Rclone::new(self.config.apps.rclone.clone(), remote);
         match rclone.sync(local, &self.config.cloud.path, direction, finality, &games) {
             Ok(process) => {
-                if let Some(sender) = self.rclone_monitor_sender.as_mut() {
-                    if standalone {
-                        self.operation = Operation::new_cloud(direction, finality);
-                    } else {
-                        self.operation.update_integrated_cloud(finality);
-                    }
-                    self.progress.start();
-                    self.rclone_monitor_generation = self.rclone_monitor_generation.wrapping_add(1);
-                    let _ = sender.try_send(rclone_monitor::Input::Process(self.rclone_monitor_generation, process));
+                let next_generation = self.rclone_monitor_generation.wrapping_add(1);
+                let send_result = match self.rclone_monitor_sender.as_mut() {
+                    Some(sender) => sender
+                        .try_send(rclone_monitor::Input::Process(next_generation, process))
+                        .map_err(|e| e.to_string()),
+                    None => Err("Cloud sync monitor is not ready".to_string()),
+                };
+                if let Err(raw) = send_result {
+                    return Err(Error::UnableToSynchronizeCloud(
+                        crate::prelude::CommandError::Launched {
+                            program: self.config.apps.rclone.path.raw().into(),
+                            args: vec![],
+                            raw,
+                        },
+                    ));
                 }
+
+                if standalone {
+                    self.operation = Operation::new_cloud(direction, finality);
+                } else {
+                    self.operation.update_integrated_cloud(finality);
+                }
+                self.progress.start();
+                self.rclone_monitor_generation = next_generation;
             }
             Err(e) => {
                 return Err(Error::UnableToSynchronizeCloud(e));
@@ -609,32 +640,47 @@ impl App {
                 let config = self.config.clone();
                 let previewed_games = self.backup_screen.previewed_games.clone();
 
+                let backup_path = config.backup.path.clone();
+
                 Task::perform(
                     async move {
-                        manifest.incorporate_extensions(&config);
-                        let subjects: HashSet<_> = if let Some(games) = &games {
-                            manifest.0.keys().filter(|k| games.contains(k)).cloned().collect()
-                        } else if !previewed_games.is_empty() && all_scanned {
-                            manifest
-                                .0
-                                .keys()
-                                .filter(|k| previewed_games.contains(*k))
-                                .cloned()
-                                .collect()
-                        } else {
-                            manifest.processable_titles().cloned().collect()
-                        };
+                        tokio::task::spawn_blocking(move || {
+                            manifest.incorporate_extensions(&config);
+                            let subjects: HashSet<_> = if let Some(games) = &games {
+                                manifest.0.keys().filter(|k| games.contains(k)).cloned().collect()
+                            } else if !previewed_games.is_empty() && all_scanned {
+                                manifest
+                                    .0
+                                    .keys()
+                                    .filter(|k| previewed_games.contains(*k))
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                manifest.processable_titles().cloned().collect()
+                            };
 
-                        // HashSet -> Vec because randomized order looks nicer in the GUI.
-                        let subjects: Vec<_> = subjects.into_iter().collect();
+                            // HashSet -> Vec because randomized order looks nicer in the GUI.
+                            let subjects: Vec<_> = subjects.into_iter().collect();
 
-                        let roots = config.expanded_roots();
-                        let layout = BackupLayout::new(config.backup.path.clone());
-                        let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-                        let steam = SteamShortcuts::scan(&title_finder);
-                        let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
+                            let roots = config.expanded_roots();
+                            let layout = BackupLayout::new(config.backup.path.clone());
+                            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                            let steam = SteamShortcuts::scan(&title_finder);
+                            let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
 
-                        (subjects, manifest, layout, steam, launchers)
+                            (subjects, manifest, layout, steam, launchers)
+                        })
+                        .await
+                        .unwrap_or_else(|error| {
+                            log::error!("Backup load task failed: {error}");
+                            (
+                                vec![],
+                                Manifest::default(),
+                                BackupLayout::new(backup_path),
+                                SteamShortcuts::default(),
+                                Launchers::default(),
+                            )
+                        })
                     },
                     move |(subjects, manifest, layout, steam, heroic)| {
                         Message::Backup(BackupPhase::RegisterCommands {
@@ -712,68 +758,76 @@ impl App {
                     let filter = filter.clone();
                     let steam_shortcuts = steam_shortcuts.clone();
                     let cancel_flag = self.operation_should_cancel.clone();
+                    let key_for_error = key.clone();
                     self.operation_steps.push(OperationStep {
                         title: key.clone(),
                         task: Task::perform(
                             async move {
-                                if key.trim().is_empty() {
-                                    return (None, None);
-                                }
-                                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                    return (None, None);
-                                }
+                                tokio::task::spawn_blocking(move || {
+                                    if key.trim().is_empty() {
+                                        return (None, None);
+                                    }
+                                    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                        return (None, None);
+                                    }
 
-                                let wine_ctx = prefix_candidates.for_game(&key, &config);
-                                let previous = layout.latest_backup(
-                                    &key,
-                                    SCAN_KIND,
-                                    &config.redirects,
-                                    config.restore.reverse_redirects,
-                                    &config.restore.toggled_paths,
-                                    config.backup.only_constructive,
-                                    wine_ctx.as_ref(),
-                                );
-
-                                if filter.excludes(games_specified, previous.is_some(), &game.cloud) {
-                                    log::trace!("[{key}] excluded by backup filter");
-                                    return (None, None);
-                                }
-
-                                let scan_info = scan_game_for_backup(
-                                    &game,
-                                    &key,
-                                    &roots,
-                                    &app_dir(),
-                                    &launchers,
-                                    &filter,
-                                    None,
-                                    &config.backup.toggled_paths,
-                                    &config.backup.toggled_registry,
-                                    previous.as_ref(),
-                                    &config.redirects,
-                                    config.restore.reverse_redirects,
-                                    &steam_shortcuts,
-                                    config.backup.only_constructive,
-                                );
-                                if !config.is_game_enabled_for_backup(&key) && !single {
-                                    return (Some(scan_info), None);
-                                }
-
-                                let backup_info = if !preview {
-                                    let retention = config
-                                        .backup_retention_for_game(&key)
-                                        .with_force_new_full(force_new_full);
-                                    layout.game_layout(&key).back_up(
-                                        &scan_info,
-                                        &chrono::Utc::now(),
-                                        &config.backup.format,
-                                        retention,
+                                    let wine_ctx = prefix_candidates.for_game(&key, &config);
+                                    let previous = layout.latest_backup(
+                                        &key,
+                                        SCAN_KIND,
+                                        &config.redirects,
+                                        config.restore.reverse_redirects,
+                                        &config.restore.toggled_paths,
                                         config.backup.only_constructive,
-                                    )
-                                } else {
-                                    None
-                                };
-                                (Some(scan_info), backup_info)
+                                        wine_ctx.as_ref(),
+                                    );
+
+                                    if filter.excludes(games_specified, previous.is_some(), &game.cloud) {
+                                        log::trace!("[{key}] excluded by backup filter");
+                                        return (None, None);
+                                    }
+
+                                    let scan_info = scan_game_for_backup(
+                                        &game,
+                                        &key,
+                                        &roots,
+                                        &app_dir(),
+                                        &launchers,
+                                        &filter,
+                                        None,
+                                        &config.backup.toggled_paths,
+                                        &config.backup.toggled_registry,
+                                        previous.as_ref(),
+                                        &config.redirects,
+                                        config.restore.reverse_redirects,
+                                        &steam_shortcuts,
+                                        config.backup.only_constructive,
+                                    );
+                                    if !config.is_game_enabled_for_backup(&key) && !single {
+                                        return (Some(scan_info), None);
+                                    }
+
+                                    let backup_info = if !preview {
+                                        let retention = config
+                                            .backup_retention_for_game(&key)
+                                            .with_force_new_full(force_new_full);
+                                        layout.game_layout(&key).back_up(
+                                            &scan_info,
+                                            &chrono::Utc::now(),
+                                            &config.backup.format,
+                                            retention,
+                                            config.backup.only_constructive,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    (Some(scan_info), backup_info)
+                                })
+                                .await
+                                .unwrap_or_else(|error| {
+                                    log::error!("[{key_for_error}] Backup task failed: {error}");
+                                    (None, None)
+                                })
                             },
                             move |(scan_info, backup_info)| {
                                 Message::Backup(BackupPhase::GameScanned { scan_info, backup_info })
@@ -885,7 +939,9 @@ impl App {
                 }
             }
             BackupPhase::CloudSync => {
-                if !self.operation.should_sync_cloud_after() {
+                if self.operation_should_cancel.load(std::sync::atomic::Ordering::Relaxed)
+                    || !self.operation.should_sync_cloud_after()
+                {
                     return self.handle_backup(BackupPhase::Done);
                 }
 
@@ -1052,18 +1108,32 @@ impl App {
 
                 self.progress.start();
 
+                let fallback_restore_path = restore_path.clone();
+
                 Task::perform(
                     async move {
-                        let layout = BackupLayout::new(restore_path);
-                        let restorables = layout.restorable_games();
-                        let prefix_candidates = candidate_scan_input
-                            .map(|(config, mut manifest)| {
-                                manifest.incorporate_extensions(&config);
-                                let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-                                semantic::PrefixCandidates::scan(&config, &manifest, &title_finder, &restorables)
-                            })
-                            .unwrap_or_default();
-                        (layout, restorables, prefix_candidates)
+                        tokio::task::spawn_blocking(move || {
+                            let layout = BackupLayout::new(restore_path);
+                            let restorables = layout.restorable_games();
+                            let prefix_candidates = candidate_scan_input
+                                .map(|(config, mut manifest)| {
+                                    manifest.incorporate_extensions(&config);
+                                    let title_finder =
+                                        TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                                    semantic::PrefixCandidates::scan(&config, &manifest, &title_finder, &restorables)
+                                })
+                                .unwrap_or_default();
+                            (layout, restorables, prefix_candidates)
+                        })
+                        .await
+                        .unwrap_or_else(|error| {
+                            log::error!("Restore load task failed: {error}");
+                            (
+                                BackupLayout::new(fallback_restore_path),
+                                vec![],
+                                semantic::PrefixCandidates::default(),
+                            )
+                        })
                     },
                     move |(layout, restorables, prefix_candidates)| {
                         Message::Restore(RestorePhase::RegisterCommands {
@@ -1127,37 +1197,46 @@ impl App {
                     let prefix_candidates = prefix_candidates.clone();
                     let cancel_flag = self.operation_should_cancel.clone();
                     let backup_id = self.backups_to_restore.get(&name).cloned().unwrap_or(BackupId::Latest);
+                    let name_for_error = name.clone();
+                    let layout_for_error = layout.clone();
                     self.operation_steps.push(OperationStep {
                         title: name.clone(),
                         task: Task::perform(
                             async move {
-                                let mut layout = layout.game_layout(&name);
+                                tokio::task::spawn_blocking(move || {
+                                    let mut layout = layout.game_layout(&name);
 
-                                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                    return (None, None, layout);
-                                }
+                                    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                        return (None, None, layout);
+                                    }
 
-                                let wine_ctx = prefix_candidates.for_game(&name, &config);
-                                let scan_info = layout.scan_for_restoration(
-                                    &name,
-                                    &backup_id,
-                                    &config.redirects,
-                                    config.restore.reverse_redirects,
-                                    &config.restore.toggled_paths,
-                                    &config.restore.toggled_registry,
-                                    wine_ctx.as_ref(),
-                                );
+                                    let wine_ctx = prefix_candidates.for_game(&name, &config);
+                                    let scan_info = layout.scan_for_restoration(
+                                        &name,
+                                        &backup_id,
+                                        &config.redirects,
+                                        config.restore.reverse_redirects,
+                                        &config.restore.toggled_paths,
+                                        &config.restore.toggled_registry,
+                                        wine_ctx.as_ref(),
+                                    );
 
-                                if !config.is_game_enabled_for_restore(&name) && !single {
-                                    return (Some(scan_info), None, layout);
-                                }
+                                    if !config.is_game_enabled_for_restore(&name) && !single {
+                                        return (Some(scan_info), None, layout);
+                                    }
 
-                                let backup_info = if scan_info.backup.is_some() && !preview {
-                                    Some(layout.restore(&scan_info, &config.restore.toggled_registry))
-                                } else {
-                                    None
-                                };
-                                (Some(scan_info), backup_info, layout)
+                                    let backup_info = if scan_info.backup.is_some() && !preview {
+                                        Some(layout.restore(&scan_info, &config.restore.toggled_registry))
+                                    } else {
+                                        None
+                                    };
+                                    (Some(scan_info), backup_info, layout)
+                                })
+                                .await
+                                .unwrap_or_else(|error| {
+                                    log::error!("[{name_for_error}] Restore task failed: {error}");
+                                    (None, None, layout_for_error.game_layout(&name_for_error))
+                                })
                             },
                             move |(scan_info, backup_info, game_layout)| {
                                 Message::Restore(RestorePhase::GameScanned {
@@ -1324,11 +1403,20 @@ impl App {
 
                 self.progress.start();
 
+                let fallback_restore_path = restore_path.clone();
+
                 Task::perform(
                     async move {
-                        let layout = BackupLayout::new(restore_path);
-                        let subjects = layout.validatable_games();
-                        (layout, subjects)
+                        tokio::task::spawn_blocking(move || {
+                            let layout = BackupLayout::new(restore_path);
+                            let subjects = layout.validatable_games();
+                            (layout, subjects)
+                        })
+                        .await
+                        .unwrap_or_else(|error| {
+                            log::error!("Validation load task failed: {error}");
+                            (BackupLayout::new(fallback_restore_path), vec![])
+                        })
                     },
                     move |(layout, subjects)| {
                         Message::ValidateBackups(ValidatePhase::RegisterCommands { layout, subjects })
@@ -1356,17 +1444,25 @@ impl App {
                     let layout = layout.clone();
                     let cancel_flag = self.operation_should_cancel.clone();
                     let backup_id = self.backups_to_restore.get(&name).cloned().unwrap_or(BackupId::Latest);
+                    let name_for_error = name.clone();
                     self.operation_steps.push(OperationStep {
                         title: name.clone(),
                         task: Task::perform(
                             async move {
-                                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                    return (name, true);
-                                }
+                                tokio::task::spawn_blocking(move || {
+                                    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                        return (name, true);
+                                    }
 
-                                // TODO: Add an option to validate all backups at once.
-                                let valid = layout.validate_game(&name, backup_id);
-                                (name, valid)
+                                    // TODO: Add an option to validate all backups at once.
+                                    let valid = layout.validate_game(&name, backup_id);
+                                    (name, valid)
+                                })
+                                .await
+                                .unwrap_or_else(|error| {
+                                    log::error!("[{name_for_error}] Validation task failed: {error}");
+                                    (name_for_error, false)
+                                })
                             },
                             move |(game, valid)| Message::ValidateBackups(ValidatePhase::GameScanned { game, valid }),
                         ),
@@ -3872,7 +3968,7 @@ impl App {
                                     }
                                     crate::cloud::RcloneProcessEvent::Change(change) => {
                                         self.operation.add_cloud_change();
-                                        if let Some(modal) = self.modals.last_mut() {
+                                        if let Some(modal) = self.cloud_sync_modal_mut() {
                                             modal.add_cloud_change(change);
                                         }
                                     }
@@ -3894,10 +3990,10 @@ impl App {
                             return cmd;
                         }
 
-                        if let Some(modal) = self.modals.last_mut() {
+                        if let Some(modal) = self.cloud_sync_modal_mut() {
+                            modal.finish_cloud_scan();
                             self.operation = Operation::Idle;
                             self.progress.reset();
-                            modal.finish_cloud_scan();
                         } else {
                             self.go_idle();
                         }
@@ -7415,5 +7511,85 @@ mod tests {
                 .comment()
                 .map(String::as_str)
         );
+    }
+
+    #[test]
+    fn start_sync_cloud_errors_when_monitor_is_unavailable() {
+        let mut app = App::default();
+        app.config.cloud.remote = Some(crate::cloud::Remote::Custom { id: "remote".into() });
+        app.config.cloud.path = "backups".into();
+        app.config.apps.rclone.path = StrictPath::new(std::env::current_exe().unwrap().to_string_lossy().into_owned());
+        app.rclone_monitor_sender = None;
+
+        let result = app.start_sync_cloud(
+            &StrictPath::new("/tmp"),
+            SyncDirection::Upload,
+            Finality::Preview,
+            None,
+            true,
+        );
+        assert!(matches!(result, Err(Error::UnableToSynchronizeCloud(_))));
+        assert!(app.operation.idle());
+    }
+
+    #[test]
+    fn cancelled_backup_skips_cloud_sync_and_completes_cleanly() {
+        let mut app = App::default();
+        app.config.cloud.remote = Some(crate::cloud::Remote::Custom { id: "remote".into() });
+        app.config.cloud.path = "backups".into();
+        app.operation = Operation::new_backup(Finality::Final, None);
+        app.operation.update_integrated_cloud(Finality::Preview);
+        app.operation.transition_from_cloud_step(true);
+        assert!(app.operation.should_sync_cloud_after());
+        app.operation.add_syncable_game("Game".into());
+        app.operation_should_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let _ = app.handle_backup(BackupPhase::CloudSync);
+
+        // Must skip cloud sync and finish cleanly to Idle rather than attempting upload or reporting cloud errors.
+        assert!(app.operation.idle());
+        assert!(app.modals.is_empty());
+    }
+
+    #[test]
+    fn rclone_monitor_updates_cloud_sync_modal_beneath_stacked_modal() {
+        use crate::{cloud::CloudChange, scan::ScanChange};
+
+        let mut app = App {
+            operation: Operation::new_cloud(SyncDirection::Upload, Finality::Preview),
+            rclone_monitor_generation: 1,
+            modals: vec![
+                Modal::ConfirmCloudSync {
+                    local: "/local".into(),
+                    cloud: "cloud".into(),
+                    direction: SyncDirection::Upload,
+                    changes: vec![],
+                    page: 0,
+                    state: CloudModalState::Previewing,
+                },
+                Modal::NoMissingRoots,
+            ],
+            ..Default::default()
+        };
+
+        let change = CloudChange {
+            path: "Game/mapping.yaml".into(),
+            change: ScanChange::New,
+        };
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Data(
+            1,
+            vec![crate::cloud::RcloneProcessEvent::Change(change.clone())],
+        )));
+        let _ = app.update(Message::RcloneMonitor(rclone_monitor::Event::Succeeded(1)));
+
+        assert!(app.operation.idle());
+        match &app.modals[0] {
+            Modal::ConfirmCloudSync { changes, state, .. } => {
+                assert_eq!(vec![change], *changes);
+                assert_eq!(CloudModalState::Previewed, *state);
+            }
+            other => panic!("expected ConfirmCloudSync, got {other:?}"),
+        }
     }
 }

@@ -27,6 +27,11 @@
     (which could skip newly downloaded games on restore or bypass downgrade checks on backup).
   * GUI: Closing the application, switching backups, or starting a restore/backup within 1 second
     of editing a setting or backup comment could discard the unsaved change.
+  * GUI: Background backup, restore, and validation tasks now recover cleanly instead of hanging indefinitely
+    if an unexpected panic occurs.
+  * GUI: Cancelling a backup mid-run no longer still runs the post-backup cloud upload.
+  * GUI: The cloud sync modal now keeps its change count and pagination controls visible after a preview or sync finishes,
+    removes an empty trailing page, and no longer stalls if another modal opens on top.
 
 ## v0.32.1 (2026-12-24)
 
