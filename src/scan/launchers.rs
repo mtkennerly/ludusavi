@@ -90,7 +90,21 @@ impl Launchers {
         title_finder: &TitleFinder,
         legendary: Option<StrictPath>,
     ) -> Self {
+        Self::scan_roots(roots, Some((manifest, subjects)), title_finder, legendary)
+    }
+
+    pub fn scan_prefixes(roots: &[Root], title_finder: &TitleFinder, legendary: Option<StrictPath>) -> Self {
+        Self::scan_roots(roots, None, title_finder, legendary)
+    }
+
+    fn scan_roots(
+        roots: &[Root],
+        generic_input: Option<(&Manifest, &[String])>,
+        title_finder: &TitleFinder,
+        legendary: Option<StrictPath>,
+    ) -> Self {
         let mut instance = Self::default();
+        let prefixes_only = generic_input.is_none();
 
         for root in roots {
             if root.is_game_specific() {
@@ -98,17 +112,26 @@ impl Launchers {
                 continue;
             }
 
-            log::debug!("Scanning launcher info: {:?}", root);
-            let mut found = match root {
-                Root::Epic(root) if epic::is_v2(root) => epic::scan(root, title_finder),
-                Root::Faugus(root) => faugus::scan(root, title_finder),
-                Root::Heroic(root) => heroic::scan(root, title_finder, legendary.as_ref()),
-                Root::Legendary(root) => legendary::scan(root, title_finder),
-                Root::Lutris(root) => lutris::scan(root, title_finder),
-                _ => generic::scan(root, manifest, subjects),
+            let found = match root {
+                Root::Epic(inner) if epic::is_v2(inner) => Some(epic::scan(inner, title_finder)),
+                Root::Faugus(inner) => Some(faugus::scan(inner, title_finder)),
+                Root::Heroic(inner) => Some(heroic::scan(inner, title_finder, legendary.as_ref())),
+                Root::Legendary(inner) if !prefixes_only => Some(legendary::scan(inner, title_finder)),
+                Root::Lutris(inner) => Some(lutris::scan(inner, title_finder)),
+                _ => generic_input.map(|(manifest, subjects)| generic::scan(root, manifest, subjects)),
+            };
+            let Some(mut found) = found else {
+                log::trace!("Skipping launcher info without prefixes for root: {:?}", root);
+                continue;
             };
             found.retain(|_k, v| {
-                v.retain(|x| !x.is_empty());
+                v.retain(|x| {
+                    if prefixes_only {
+                        x.prefix.is_some()
+                    } else {
+                        !x.is_empty()
+                    }
+                });
                 !v.is_empty()
             });
             log::debug!("launcher games found ({:?}): {:#?}", root, found);
@@ -475,5 +498,116 @@ mod tests {
             vec![("Mixed Game", &expected)],
             launchers.all_games().collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn scan_prefixes_skips_non_prefix_roots_and_entries_without_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let epic_v1_dir = tmp.path().join("epic-v1");
+        std::fs::create_dir_all(epic_v1_dir.join("Generic Game")).unwrap();
+        let steam_dir = tmp.path().join("steam");
+        std::fs::create_dir_all(steam_dir.join("steamapps/common/Generic Game")).unwrap();
+        let empty_legendary = tmp.path().join("empty-legendary");
+        std::fs::create_dir_all(&empty_legendary).unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            Exact Match:
+              files:
+                <base>/file1.txt: {}
+            Fuzzy Match:
+              files:
+                <base>/file1.txt: {}
+            game-1:
+              files:
+                <base>/file1.txt: {}
+            windows-game:
+              files:
+                <base>/file1.txt: {}
+            Generic Game:
+              files:
+                <base>/file1.txt: {}
+            "#,
+        )
+        .unwrap();
+        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+
+        let epic_v2_root = Root::Epic(root::Epic {
+            path: format!("{}/tests/launchers/epic-v2", repo()).into(),
+        });
+        let epic_v1_root = Root::Epic(root::Epic {
+            path: StrictPath::from(epic_v1_dir.as_path()),
+        });
+        let steam_root = Root::Steam(root::Steam {
+            path: StrictPath::from(steam_dir.as_path()),
+        });
+        let faugus_root = Root::Faugus(root::Faugus {
+            path: format!("{}/tests/launchers/faugus", repo()).into(),
+        });
+        let heroic_root = Root::Heroic(root::Heroic {
+            path: format!("{}/tests/launchers/heroic-gog-with-store-cache", repo()).into(),
+        });
+        let legendary_root = Root::Legendary(root::Legendary {
+            path: format!("{}/tests/launchers/legendary", repo()).into(),
+        });
+        let lutris_root = Root::Lutris(root::Lutris {
+            path: format!("{}/tests/launchers/lutris-spec", repo()).into(),
+            database: None,
+        });
+        let game_specific_root = Root::Lutris(root::Lutris {
+            path: StrictPath::new("/games/<game>"),
+            database: Some(format!("{}/tests/launchers/lutris-db/pga.db", repo()).into()),
+        });
+
+        let roots = vec![
+            epic_v2_root.clone(),
+            epic_v1_root.clone(),
+            steam_root.clone(),
+            faugus_root.clone(),
+            heroic_root.clone(),
+            legendary_root.clone(),
+            lutris_root.clone(),
+            game_specific_root.clone(),
+        ];
+
+        let launchers =
+            Launchers::scan_prefixes(&roots, &title_finder, Some(StrictPath::from(empty_legendary.as_path())));
+
+        let epic_exact = LauncherGame {
+            install_dir: Some(StrictPath::new("/exact")),
+            prefix: Some(epic_v2_root.path().joined("compat/compatdata/exact/pfx")),
+            platform: Some(Os::Windows),
+        };
+        let faugus_exact = LauncherGame {
+            install_dir: Some(StrictPath::new("/path/to/game")),
+            prefix: Some(StrictPath::new("/home/user/Faugus/game-title")),
+            platform: Some(Os::Windows),
+        };
+        let heroic_entry = LauncherGame {
+            install_dir: Some(StrictPath::new("/games/game-1")),
+            prefix: Some(StrictPath::new("/prefixes/game-1")),
+            platform: Some(Os::Windows),
+        };
+        let lutris_entry = LauncherGame {
+            install_dir: Some(StrictPath::new("/home/deck/Games/service/windows-game/drive_c/game")),
+            prefix: Some(StrictPath::new("/home/deck/Games/service/windows-game")),
+            platform: Some(Os::Windows),
+        };
+
+        assert_eq!(
+            BTreeSet::from([
+                ("Exact Match", &epic_exact),
+                ("Exact Match", &faugus_exact),
+                ("game-1", &heroic_entry),
+                ("windows-game", &lutris_entry),
+            ]),
+            launchers.all_games().collect::<BTreeSet<_>>(),
+        );
+        assert!(launchers.get_game(&epic_v2_root, "Fuzzy Match").next().is_none());
+        assert!(launchers.get_game(&faugus_root, "Fuzzy Match").next().is_none());
+        assert!(launchers.get_game(&epic_v1_root, "Generic Game").next().is_none());
+        assert!(launchers.get_game(&steam_root, "Generic Game").next().is_none());
+        assert!(launchers.get_game(&legendary_root, "game-1").next().is_none());
+        assert!(launchers.get_game(&game_specific_root, "windows-game").next().is_none());
     }
 }

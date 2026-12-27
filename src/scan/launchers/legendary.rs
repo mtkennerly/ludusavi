@@ -25,6 +25,7 @@ pub mod installed {
 }
 
 pub fn scan(root: &root::Legendary, title_finder: &TitleFinder) -> HashMap<String, HashSet<LauncherGame>> {
+    log::trace!("Legendary: Scanning root for games: {root:?}");
     let mut out = HashMap::<String, HashSet<LauncherGame>>::new();
 
     for game in get_games(&root.path) {

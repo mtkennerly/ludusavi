@@ -4,7 +4,7 @@ use crate::{
     api::{Config, StrictPath},
     resource::{
         config::{Integration, Root},
-        manifest::Manifest,
+        manifest::{Manifest, Store},
     },
     scan::{
         Launchers, SteamShortcuts, TitleFinder, detected_game_prefixes,
@@ -131,13 +131,17 @@ impl PrefixCandidates {
     }
 
     pub fn scan(config: &Config, manifest: &Manifest, title_finder: &TitleFinder, games: &[String]) -> Self {
-        if !config.scan.redirect_wine {
+        if !config.scan.redirect_wine || games.is_empty() {
             return Self::default();
         }
 
         let roots = config.expanded_roots();
-        let launchers = Launchers::scan(&roots, manifest, games, title_finder, None);
-        let steam_shortcuts = SteamShortcuts::scan(title_finder);
+        let launchers = Launchers::scan_prefixes(&roots, title_finder, None);
+        let steam_shortcuts = if roots.iter().any(|root| root.store() == Store::Steam) {
+            SteamShortcuts::scan(title_finder)
+        } else {
+            SteamShortcuts::default()
+        };
         Self::new(config, manifest, &roots, &launchers, &steam_shortcuts, games)
     }
 
@@ -840,6 +844,96 @@ mod tests {
         let candidates = PrefixCandidates::new(&cfg, &manifest, &roots, &launchers, &SteamShortcuts::default(), &games);
         let preferred = candidates.for_game("game", &cfg).unwrap().preferred_prefix.unwrap();
         assert_eq!(StrictPath::from(faugus_pfx.as_path()).render(), preferred.path.render());
+    }
+
+    #[test]
+    fn prefix_candidates_scan_detects_prefixes_and_handles_missing_manifest_titles() {
+        use std::collections::BTreeSet;
+
+        use crate::resource::{
+            config::root,
+            manifest::{Game, SteamMetadata},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root_dir = tmp.path().join("steam");
+        let steam_pfx = steam_root_dir.join("steamapps/compatdata/12345/pfx");
+        make_prefix(&steam_pfx, "steamuser");
+
+        let faugus_root_dir = tmp.path().join("faugus");
+        let faugus_pfx = tmp.path().join("faugus-prefix");
+        make_prefix(&faugus_pfx, "faugususer");
+        std::fs::create_dir_all(&faugus_root_dir).unwrap();
+        std::fs::write(
+            faugus_root_dir.join("games.json"),
+            serde_json::json!([{
+                "gameid": "old-name",
+                "title": "Old Name",
+                "path": "/games/old-name/game.exe",
+                "prefix": faugus_pfx.to_string_lossy(),
+            }])
+            .to_string(),
+        )
+        .unwrap();
+
+        let other_root_dir = tmp.path().join("other");
+        std::fs::create_dir_all(other_root_dir.join("Old Name")).unwrap();
+
+        let mut cfg = config();
+        cfg.roots = vec![
+            Root::Other(root::Other {
+                path: StrictPath::from(other_root_dir.as_path()),
+            }),
+            Root::Steam(root::Steam {
+                path: StrictPath::from(steam_root_dir.as_path()),
+            }),
+            Root::Faugus(root::Faugus {
+                path: StrictPath::from(faugus_root_dir.as_path()),
+            }),
+        ];
+
+        let mut manifest = Manifest::default();
+        manifest.0.insert(
+            "Steam Game".to_string(),
+            Game {
+                steam: SteamMetadata { id: Some(12345) },
+                ..Default::default()
+            },
+        );
+
+        let games = vec!["Steam Game".to_string(), "Old Name".to_string()];
+        let restorables: BTreeSet<String> = games.iter().cloned().collect();
+        let title_finder = TitleFinder::new(&cfg, &manifest, restorables);
+
+        let candidates = PrefixCandidates::scan(&cfg, &manifest, &title_finder, &games);
+        let steam_preferred = candidates
+            .for_game("Steam Game", &cfg)
+            .unwrap()
+            .preferred_prefix
+            .unwrap();
+        assert_eq!(
+            StrictPath::from(steam_pfx.as_path()).render(),
+            steam_preferred.path.render()
+        );
+
+        let faugus_preferred = candidates.for_game("Old Name", &cfg).unwrap().preferred_prefix.unwrap();
+        assert_eq!(
+            StrictPath::from(faugus_pfx.as_path()).render(),
+            faugus_preferred.path.render()
+        );
+
+        assert!(
+            PrefixCandidates::scan(&cfg, &manifest, &title_finder, &[])
+                .prefixes
+                .is_empty()
+        );
+
+        cfg.scan.redirect_wine = false;
+        assert!(
+            PrefixCandidates::scan(&cfg, &manifest, &title_finder, &games)
+                .prefixes
+                .is_empty()
+        );
     }
 
     #[test]

@@ -45,6 +45,7 @@ pub fn scan(
     title_finder: &TitleFinder,
     legendary: Option<&StrictPath>,
 ) -> HashMap<String, HashSet<LauncherGame>> {
+    log::trace!("Heroic: Scanning root for games: {root:?}");
     let mut games = HashMap::<String, HashSet<LauncherGame>>::new();
 
     for (title, info) in legendary::scan(root, title_finder, legendary) {
