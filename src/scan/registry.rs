@@ -217,7 +217,11 @@ impl TryFrom<Entry> for regashii::Value {
         match value {
             Entry::Sz(x) => Ok(Value::Sz(x)),
             Entry::ExpandSz(x) => Ok(Value::ExpandSz(x)),
-            Entry::MultiSz(x) => Ok(Value::MultiSz(x.split('\n').map(|x| x.to_string()).collect())),
+            Entry::MultiSz(x) => Ok(Value::MultiSz(if x.is_empty() {
+                vec![]
+            } else {
+                x.split('\n').map(|x| x.to_string()).collect()
+            })),
             Entry::Dword(x) => Ok(Value::Dword(x)),
             Entry::Qword(x) => Ok(Value::Qword(x)),
             Entry::Binary(x) => Ok(Value::Binary(x)),

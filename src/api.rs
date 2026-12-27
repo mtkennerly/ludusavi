@@ -168,16 +168,26 @@ impl Ludusavi {
                             Some(direction @ SyncDirection::Download) => {
                                 // We need to download before the new backup
                                 // to keep mapping.yaml in a coherent state.
-                                if let Err(e) = self.sync_cloud(
+                                match self.sync_cloud(
                                     direction,
                                     Finality::Final,
                                     if games_specified { &games } else { &[] },
                                 ) {
-                                    log::error!(
-                                        "Failed to resolve save conflict pre-backup with direction {direction:?}: {e:?}"
-                                    );
-                                    should_sync_cloud_after = false;
-                                    reporter.trip_cloud_sync_failed();
+                                    Ok(_) => {
+                                        self.layout = BackupLayout::new(self.target().clone());
+                                        self.title_finder = TitleFinder::new(
+                                            &self.config,
+                                            &self.manifest,
+                                            self.layout.restorable_game_set(),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        log::error!(
+                                            "Failed to resolve save conflict pre-backup with direction {direction:?}: {e:?}"
+                                        );
+                                        should_sync_cloud_after = false;
+                                        reporter.trip_cloud_sync_failed();
+                                    }
                                 }
                             }
                             Some(SyncDirection::Upload) => {
@@ -346,10 +356,8 @@ impl Ludusavi {
         let backup_id = backup.as_ref().map(|x| BackupId::Named(x.clone()));
 
         let games_specified = !games.is_empty();
-        let games = evaluate_games(|| self.layout.restorable_game_set(), games, &self.title_finder)?;
+        let mut games = evaluate_games(|| self.layout.restorable_game_set(), games, &self.title_finder)?;
 
-        let prefix_candidates =
-            semantic::PrefixCandidates::scan(&self.config, &self.manifest, &self.title_finder, &games);
         let mut duplicate_detector = DuplicateDetector::default();
 
         let cloud_sync = self.config.cloud.synchronize
@@ -366,15 +374,29 @@ impl Ludusavi {
                     if !changes.is_empty() {
                         match resolve_cloud_conflict {
                             Some(direction) => {
-                                if let Err(e) = self.sync_cloud(
+                                match self.sync_cloud(
                                     direction,
                                     Finality::Final,
                                     if games_specified { &games } else { &[] },
                                 ) {
-                                    log::error!(
-                                        "Failed to resolve save conflict pre-restore with direction {direction:?}: {e:?}"
-                                    );
-                                    reporter.trip_cloud_sync_failed();
+                                    Ok(_) if direction == SyncDirection::Download => {
+                                        self.layout = BackupLayout::new(self.target().clone());
+                                        self.title_finder = TitleFinder::new(
+                                            &self.config,
+                                            &self.manifest,
+                                            self.layout.restorable_game_set(),
+                                        );
+                                        if !games_specified {
+                                            games = self.layout.restorable_game_set().into_iter().collect();
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        log::error!(
+                                            "Failed to resolve save conflict pre-restore with direction {direction:?}: {e:?}"
+                                        );
+                                        reporter.trip_cloud_sync_failed();
+                                    }
                                 }
                             }
                             None => {
@@ -388,6 +410,9 @@ impl Ludusavi {
                 }
             }
         }
+
+        let prefix_candidates =
+            semantic::PrefixCandidates::scan(&self.config, &self.manifest, &self.title_finder, &games);
 
         let step = |i, name| {
             log::trace!("step {i} / {}: {name}", games.len());

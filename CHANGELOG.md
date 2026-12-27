@@ -19,6 +19,14 @@
     leaving the previous differential backup as the latest backup.
   * Restoring Windows `REG_MULTI_SZ` registry values would corrupt multi-string entries
     by writing literal newlines instead of NUL-separated strings.
+  * CLI: Running `ludusavi cloud upload` or `ludusavi cloud download` without specifying games
+    incorrectly scoped the sync to games found in the configured restore path instead of syncing the full folder,
+    and specifying games with `--local` checked the restore path instead of `--local`.
+  * CLI: After resolving a cloud conflict by downloading before a backup or restore,
+    Ludusavi used stale local backup metadata from before the download
+    (which could skip newly downloaded games on restore or bypass downgrade checks on backup).
+  * GUI: Closing the application, switching backups, or starting a restore/backup within 1 second
+    of editing a setting or backup comment could discard the unsaved change.
 
 ## v0.32.1 (2026-12-24)
 

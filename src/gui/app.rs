@@ -282,7 +282,7 @@ pub struct App {
 impl App {
     fn go_idle(&mut self) {
         if self.exiting {
-            self.save();
+            self.flush_all_saves();
             self.tray = None;
             single_instance::cleanup();
             std::process::exit(0);
@@ -356,12 +356,27 @@ impl App {
     }
 
     fn save(&mut self) {
+        self.flush_saves(false, |_| true);
+    }
+
+    fn flush_all_saves(&mut self) {
+        self.flush_saves(true, |_| true);
+    }
+
+    fn flush_backup_saves(&mut self, games: Option<&GameSelection>) {
+        self.flush_saves(true, |kind| match kind {
+            SaveKind::Backup(game) => games.is_none_or(|selection| selection.contains(game)),
+            SaveKind::Config | SaveKind::Cache => false,
+        });
+    }
+
+    fn flush_saves(&mut self, force: bool, should_flush: impl Fn(&SaveKind) -> bool) {
         let threshold = Duration::from_secs(1);
         let now = Instant::now();
 
         let mut failures = vec![];
         self.pending_save.retain(|item, then| {
-            if (now - *then) < threshold {
+            if !should_flush(item) || (!force && (now - *then) < threshold) {
                 return true;
             }
 
@@ -496,25 +511,33 @@ impl App {
                 jump,
                 mut games,
             } => {
-                if !self.operation.idle() || (!preview && self.modals.iter().any(Modal::blocks_new_backups)) {
+                if !self.operation.idle() {
                     return Task::none();
                 }
 
-                let mut cleared_log = false;
-                if games.is_none() {
-                    if self.backup_screen.log.is_filtered() {
-                        games = Some(GameSelection::group(self.backup_screen.log.visible_games(
-                            SCAN_KIND,
-                            &self.config,
-                            &self.manifest.get().extended,
-                            &self.backup_screen.duplicate_detector,
-                        )));
-                    } else {
-                        self.backup_screen.log.clear();
-                        self.backup_screen.duplicate_detector.clear();
-                        self.reset_scroll_position(ScrollSubject::Backup);
-                        cleared_log = true;
+                let will_clear_log = games.is_none() && !self.backup_screen.log.is_filtered();
+                if games.is_none() && self.backup_screen.log.is_filtered() {
+                    games = Some(GameSelection::group(self.backup_screen.log.visible_games(
+                        SCAN_KIND,
+                        &self.config,
+                        &self.manifest.get().extended,
+                        &self.backup_screen.duplicate_detector,
+                    )));
+                }
+
+                if !preview {
+                    self.flush_backup_saves(games.as_ref());
+                    if self.modals.iter().any(Modal::blocks_new_backups) {
+                        return Task::none();
                     }
+                }
+
+                let mut cleared_log = false;
+                if will_clear_log {
+                    self.backup_screen.log.clear();
+                    self.backup_screen.duplicate_detector.clear();
+                    self.reset_scroll_position(ScrollSubject::Backup);
+                    cleared_log = true;
                 }
 
                 if jump && let Some(GameSelection::Single { game }) = &games {
@@ -974,11 +997,15 @@ impl App {
                             &self.restore_screen.duplicate_detector,
                         )));
                     } else {
+                        self.flush_backup_saves(None);
                         self.restore_screen.log.clear();
                         self.restore_screen.duplicate_detector.clear();
                         self.reset_scroll_position(ScrollSubject::Restore);
                         cleared_log = true;
                     }
+                }
+                if !cleared_log {
+                    self.flush_backup_saves(games.as_ref());
                 }
 
                 self.operation =
@@ -2156,7 +2183,7 @@ impl App {
 
     fn exit(&mut self, user: bool) -> Task<Message> {
         if self.operation.idle() || (user && self.exiting) {
-            self.save();
+            self.flush_all_saves();
             self.tray = None;
             single_instance::cleanup();
             std::process::exit(0)
@@ -3812,6 +3839,7 @@ impl App {
                 })
             }
             Message::SynchronizeCloud { direction, finality } => {
+                self.flush_backup_saves(None);
                 let local = self.config.backup.path.clone();
 
                 if let Err(e) = self.start_sync_cloud(&local, direction, finality, None, true) {
@@ -7281,5 +7309,111 @@ mod tests {
         assert!(app.config.custom_games.is_empty());
         assert!(app.config.manifest.secondary.is_empty());
         assert!(app.config.backup.filter.ignored_paths.is_empty());
+    }
+
+    #[test]
+    fn flush_all_saves_persists_recent_pending_backup_comment_immediately() {
+        use crate::scan::layout::{FullBackup, GameLayout};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let game_path = StrictPath::from(tmp.path().join("Game"));
+        let mut app = app_with_backup(
+            &game_path,
+            FullBackup {
+                name: "full".into(),
+                files: [("save.dat".into(), Default::default())].into(),
+                ..Default::default()
+            },
+        );
+        app.config.restore.path = StrictPath::from(tmp.path());
+
+        edit_backup_comment(&mut app, "Game");
+        assert!(app.pending_save.contains_key(&SaveKind::Backup("Game".to_string())));
+
+        // Debounced save() does not flush immediately.
+        app.save();
+        assert!(app.pending_save.contains_key(&SaveKind::Backup("Game".to_string())));
+
+        // Forced flush persists immediately even within the 1-second debounce window.
+        app.flush_all_saves();
+        assert!(app.pending_save.is_empty());
+        let saved = GameLayout::load(game_path).unwrap();
+        assert_eq!(
+            Some("x"),
+            saved
+                .restorable_backups_flattened()
+                .remove(0)
+                .comment()
+                .map(String::as_str)
+        );
+    }
+
+    #[test]
+    fn restore_start_flushes_pending_backup_comment_before_clearing_or_reloading() {
+        use crate::scan::layout::{Backup, FullBackup, GameLayout, IndividualMapping};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let game_path = StrictPath::from(tmp.path().join("Game"));
+        let other_path = StrictPath::from(tmp.path().join("Other"));
+        let backup = FullBackup {
+            name: "full".into(),
+            files: [("save.dat".into(), Default::default())].into(),
+            ..Default::default()
+        };
+
+        let mut app = app_with_backup(&game_path, backup.clone());
+        app.config.restore.path = StrictPath::from(tmp.path());
+
+        let mut other_mapping = IndividualMapping::new("Other".into());
+        other_mapping.backups.push_back(backup.clone());
+        other_mapping.save(&other_path.joined("mapping.yaml")).unwrap();
+        app.restore_screen.log.entries.push(GameListEntry {
+            scan_info: ScanInfo {
+                game_name: "Other".into(),
+                backup: Some(Backup::Full(backup.clone())),
+                ..Default::default()
+            },
+            game_layout: Some(GameLayout::load(other_path.clone()).unwrap()),
+            scanned: true,
+            ..Default::default()
+        });
+
+        edit_backup_comment(&mut app, "Game");
+        edit_backup_comment(&mut app, "Other");
+
+        // Switching the selected backup for "Game" flushes "Game"'s comment immediately
+        // while keeping "Other"'s debounce timer untouched.
+        let _ = app.update(Message::SelectedBackupToRestore {
+            game: "Game".to_string(),
+            backup: Backup::Full(backup),
+        });
+        assert!(!app.pending_save.contains_key(&SaveKind::Backup("Game".to_string())));
+        assert!(app.pending_save.contains_key(&SaveKind::Backup("Other".to_string())));
+        let saved_game = GameLayout::load(game_path).unwrap();
+        assert_eq!(
+            Some("x"),
+            saved_game
+                .restorable_backups_flattened()
+                .remove(0)
+                .comment()
+                .map(String::as_str)
+        );
+
+        // Full restore preview clears the log, so it flushes remaining pending comments first.
+        app.operation = Operation::Idle;
+        let _ = app.handle_restore(RestorePhase::Start {
+            preview: true,
+            games: None,
+        });
+        assert!(!app.pending_save.contains_key(&SaveKind::Backup("Other".to_string())));
+        let saved_other = GameLayout::load(other_path).unwrap();
+        assert_eq!(
+            Some("x"),
+            saved_other
+                .restorable_backups_flattened()
+                .remove(0)
+                .comment()
+                .map(String::as_str)
+        );
     }
 }
