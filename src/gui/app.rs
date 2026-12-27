@@ -677,7 +677,10 @@ impl App {
                 let force_new_full = self.operation.should_force_new_full_backups();
 
                 for key in subjects {
-                    let game = manifest.0[&key].clone();
+                    let Some(game) = manifest.0.get(&key).cloned() else {
+                        log::warn!("[{key}] missing from manifest during backup; skipping");
+                        continue;
+                    };
                     let config = config.clone();
                     let roots = roots.clone();
                     let launchers = launchers.clone();
@@ -2364,8 +2367,13 @@ impl App {
                             self.config.roots.push(Root::default());
                         }
                         EditAction::Change(index, value) => {
-                            self.text_histories.roots[index].path.push(&value);
-                            self.config.roots[index].path_mut().reset(value);
+                            if let (Some(history), Some(root)) = (
+                                self.text_histories.roots.get_mut(index),
+                                self.config.roots.get_mut(index),
+                            ) {
+                                history.path.push(&value);
+                                root.path_mut().reset(value);
+                            }
                         }
                         EditAction::Remove(index) => {
                             self.text_histories.roots.remove(index);
@@ -2378,9 +2386,14 @@ impl App {
                         }
                     },
                     config::Event::RootLutrisDatabase(index, value) => {
-                        self.text_histories.roots[index].lutris_database.push(&value);
-                        if let Root::Lutris(root) = &mut self.config.roots[index] {
-                            root.database = if value.is_empty() { None } else { Some(value.into()) };
+                        if let (Some(history), Some(root)) = (
+                            self.text_histories.roots.get_mut(index),
+                            self.config.roots.get_mut(index),
+                        ) {
+                            history.lutris_database.push(&value);
+                            if let Root::Lutris(root) = root {
+                                root.database = if value.is_empty() { None } else { Some(value.into()) };
+                            }
                         }
                     }
                     config::Event::SecondaryManifest(action) => match action {
@@ -2389,8 +2402,13 @@ impl App {
                             self.config.manifest.secondary.push(Default::default());
                         }
                         EditAction::Change(index, value) => {
-                            self.text_histories.secondary_manifests[index].push(&value);
-                            self.config.manifest.secondary[index].set(value);
+                            if let (Some(history), Some(manifest)) = (
+                                self.text_histories.secondary_manifests.get_mut(index),
+                                self.config.manifest.secondary.get_mut(index),
+                            ) {
+                                history.push(&value);
+                                manifest.set(value);
+                            }
                         }
                         EditAction::Remove(index) => {
                             self.text_histories.secondary_manifests.remove(index);
@@ -2434,17 +2452,24 @@ impl App {
                                 self.text_histories.redirects.push(Default::default());
                                 self.config.add_redirect(&StrictPath::default(), &StrictPath::default());
                             }
-                            EditAction::Change(index, value) => match field {
-                                Some(RedirectEditActionField::Source) => {
-                                    self.text_histories.redirects[index].source.push(&value);
-                                    self.config.redirects[index].source.reset(value);
+                            EditAction::Change(index, value) => {
+                                if let (Some(history), Some(redirect)) = (
+                                    self.text_histories.redirects.get_mut(index),
+                                    self.config.redirects.get_mut(index),
+                                ) {
+                                    match field {
+                                        Some(RedirectEditActionField::Source) => {
+                                            history.source.push(&value);
+                                            redirect.source.reset(value);
+                                        }
+                                        Some(RedirectEditActionField::Target) => {
+                                            history.target.push(&value);
+                                            redirect.target.reset(value);
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                                Some(RedirectEditActionField::Target) => {
-                                    self.text_histories.redirects[index].target.push(&value);
-                                    self.config.redirects[index].target.reset(value);
-                                }
-                                _ => {}
-                            },
+                            }
                             EditAction::Remove(index) => {
                                 self.text_histories.redirects.remove(index);
                                 self.config.redirects.remove(index);
@@ -2507,8 +2532,15 @@ impl App {
                             self.config.custom_games[game_index].files.push("".to_string());
                         }
                         EditAction::Change(index, value) => {
-                            self.text_histories.custom_games[game_index].files[index].push(&value);
-                            self.config.custom_games[game_index].files[index] = value;
+                            if let (Some(game_history), Some(game)) = (
+                                self.text_histories.custom_games.get_mut(game_index),
+                                self.config.custom_games.get_mut(game_index),
+                            ) && let (Some(history), Some(file)) =
+                                (game_history.files.get_mut(index), game.files.get_mut(index))
+                            {
+                                history.push(&value);
+                                *file = value;
+                            }
                         }
                         EditAction::Remove(index) => {
                             self.text_histories.custom_games[game_index].files.remove(index);
@@ -2597,8 +2629,15 @@ impl App {
                             self.config.custom_games[game_index].executables.push("".to_string());
                         }
                         EditAction::Change(index, value) => {
-                            self.text_histories.custom_games[game_index].executables[index].push(&value);
-                            self.config.custom_games[game_index].executables[index] = value;
+                            if let (Some(game_history), Some(game)) = (
+                                self.text_histories.custom_games.get_mut(game_index),
+                                self.config.custom_games.get_mut(game_index),
+                            ) && let (Some(history), Some(executable)) =
+                                (game_history.executables.get_mut(index), game.executables.get_mut(index))
+                            {
+                                history.push(&value);
+                                *executable = value;
+                            }
                         }
                         EditAction::Remove(index) => {
                             self.text_histories.custom_games[game_index].executables.remove(index);
@@ -2629,8 +2668,13 @@ impl App {
                                     .push(StrictPath::new("".to_string()));
                             }
                             EditAction::Change(index, value) => {
-                                self.text_histories.backup_filter_ignored_paths[index].push(&value);
-                                self.config.backup.filter.ignored_paths[index] = StrictPath::new(value);
+                                if let (Some(history), Some(path)) = (
+                                    self.text_histories.backup_filter_ignored_paths.get_mut(index),
+                                    self.config.backup.filter.ignored_paths.get_mut(index),
+                                ) {
+                                    history.push(&value);
+                                    *path = StrictPath::new(value);
+                                }
                             }
                             EditAction::Remove(index) => {
                                 self.text_histories.backup_filter_ignored_paths.remove(index);
@@ -3233,6 +3277,7 @@ impl App {
                 Message::browsed_file(subject, choice.map(|x| x.path().to_path_buf()))
             }),
             Message::SelectedFile(subject, path) => {
+                let mut changed = false;
                 match subject {
                     BrowseFileSubject::CustomGameFile(i, j) => {
                         return self.update(Message::picked_custom_game_path(i, j, path.raw()));
@@ -3240,26 +3285,48 @@ impl App {
                     BrowseFileSubject::RcloneExecutable => {
                         self.text_histories.rclone_executable.push(path.raw());
                         self.config.apps.rclone.path = path;
+                        changed = true;
                     }
                     BrowseFileSubject::RootLutrisDatabase(i) => {
-                        self.text_histories.roots[i].lutris_database.push(path.raw());
-                        if let Root::Lutris(root) = &mut self.config.roots[i] {
-                            root.database = Some(path);
+                        if let (Some(history), Some(root)) =
+                            (self.text_histories.roots.get_mut(i), self.config.roots.get_mut(i))
+                        {
+                            history.lutris_database.push(path.raw());
+                            if let Root::Lutris(root) = root {
+                                root.database = Some(path);
+                            }
+                            self.invalidate_watch_index();
+                            changed = true;
                         }
-                        self.invalidate_watch_index();
                     }
                     BrowseFileSubject::SecondaryManifest(i) => {
-                        self.text_histories.secondary_manifests[i].push(path.raw());
-                        self.config.manifest.secondary[i].set(path.raw().into());
-                        self.invalidate_watch_index();
+                        if let (Some(history), Some(manifest)) = (
+                            self.text_histories.secondary_manifests.get_mut(i),
+                            self.config.manifest.secondary.get_mut(i),
+                        ) {
+                            history.push(path.raw());
+                            manifest.set(path.raw().into());
+                            self.invalidate_watch_index();
+                            changed = true;
+                        }
                     }
                     BrowseFileSubject::CustomGameExecutable(i, j) => {
-                        self.text_histories.custom_games[i].executables[j].push(path.raw());
-                        self.config.custom_games[i].executables[j] = path.raw().to_string();
-                        self.invalidate_watch_index();
+                        if let (Some(game_history), Some(game)) = (
+                            self.text_histories.custom_games.get_mut(i),
+                            self.config.custom_games.get_mut(i),
+                        ) && let (Some(history), Some(executable)) =
+                            (game_history.executables.get_mut(j), game.executables.get_mut(j))
+                        {
+                            history.push(path.raw());
+                            *executable = path.raw().to_string();
+                            self.invalidate_watch_index();
+                            changed = true;
+                        }
                     }
                 }
-                self.save_config();
+                if changed {
+                    self.save_config();
+                }
                 Task::none()
             }
             Message::SelectAllGames => {
@@ -3982,10 +4049,13 @@ impl App {
         }
 
         if self.config.backup.watch.enable && !*crate::prelude::FLATPAK {
-            subscriptions.push(
-                iced::time::every(self.config.backup.watch.poll_interval_duration())
-                    .map(|_| Message::Watch(WatchEvent::Tick)),
-            );
+            let poll_interval = self
+                .config
+                .backup
+                .watch
+                .poll_interval_duration()
+                .min(Duration::from_secs(86_400 * 365));
+            subscriptions.push(iced::time::every(poll_interval).map(|_| Message::Watch(WatchEvent::Tick)));
             subscriptions.push(
                 iced::time::every(watch::INDEX_REFRESH_INTERVAL).map(|_| Message::Watch(WatchEvent::RefreshIndex)),
             );
@@ -7180,5 +7250,36 @@ mod tests {
         assert_eq!(last.games, vec!["BrokenTargetGame".to_string()]);
         assert!(app.timed_notification.is_some());
         assert!(matches!(app.modals.last(), Some(Modal::Error { .. })));
+    }
+
+    #[test]
+    fn stale_browse_indices_do_not_panic() {
+        let mut app = App::default();
+        let chosen = std::path::PathBuf::from("/picked/path");
+
+        for subject in [
+            BrowseSubject::Root(0),
+            BrowseSubject::RedirectSource(0),
+            BrowseSubject::RedirectTarget(0),
+            BrowseSubject::CustomGameFile(0, 0),
+            BrowseSubject::BackupFilterIgnoredPath(0),
+        ] {
+            let _ = app.update(Message::browsed_dir(subject, Some(chosen.clone())));
+        }
+
+        for subject in [
+            BrowseFileSubject::CustomGameFile(0, 0),
+            BrowseFileSubject::RootLutrisDatabase(0),
+            BrowseFileSubject::SecondaryManifest(0),
+            BrowseFileSubject::CustomGameExecutable(0, 0),
+        ] {
+            let _ = app.update(Message::browsed_file(subject, Some(chosen.clone())));
+        }
+
+        assert!(app.config.roots.is_empty());
+        assert!(app.config.redirects.is_empty());
+        assert!(app.config.custom_games.is_empty());
+        assert!(app.config.manifest.secondary.is_empty());
+        assert!(app.config.backup.filter.ignored_paths.is_empty());
     }
 }

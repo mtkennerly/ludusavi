@@ -100,7 +100,16 @@ pub fn game_file_target(
                     RedirectKind::Bidirectional => (&redirect.target, &redirect.source),
                 },
             };
-            redirected = redirected.replace(source, target);
+            let candidate = redirected.replace(source, target);
+            if candidate.split_drive().is_some() {
+                redirected = candidate;
+            } else {
+                log::warn!(
+                    "Ignoring redirect producing relative path: {:?} -> {:?}",
+                    redirected,
+                    candidate
+                );
+            }
         }
     }
 
@@ -4316,6 +4325,21 @@ mod tests {
                 &enabled_restore_diff,
                 None
             )
+        );
+    }
+
+    #[test]
+    fn game_file_target_ignores_redirect_producing_relative_path() {
+        let original = StrictPath::new("/saves/game/slot1.dat");
+        let redirects = vec![RedirectConfig {
+            kind: RedirectKind::Backup,
+            source: StrictPath::new("/saves"),
+            target: StrictPath::new("relative/saves"),
+        }];
+
+        assert_eq!(
+            None,
+            game_file_target(&original, &redirects, false, ScanKind::Backup, None, None),
         );
     }
 }

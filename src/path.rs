@@ -250,8 +250,8 @@ impl StrictPath {
         self.invalidate_cache();
     }
 
-    pub fn cwd() -> Self {
-        Self::from(std::env::current_dir().unwrap())
+    pub fn cwd() -> std::io::Result<Self> {
+        Ok(Self::from(std::env::current_dir()?))
     }
 
     pub fn reset(&mut self, raw: String) {
@@ -1063,23 +1063,19 @@ impl StrictPath {
         Ok(())
     }
 
-    /// This splits a path into a drive (e.g., `C:` or `\\?\D:`) and the remainder.
-    /// This is only used during backups to record drives in mapping.yaml,
-    /// so relative paths should have already been filtered out.
-    pub fn split_drive(&self) -> (String, String) {
+    /// This splits a path into a drive (e.g., `C:` or `\\?\D:`) and the remainder,
+    /// returning `None` if the path has no drive/root (e.g., a relative path).
+    pub fn split_drive(&self) -> Option<(String, String)> {
         match self.analyze() {
             Analysis {
                 drive: Some(Drive::Root),
                 parts,
-            } => ("".to_string(), parts.join("/")),
+            } => Some(("".to_string(), parts.join("/"))),
             Analysis {
                 drive: Some(Drive::Windows(id)),
                 parts,
-            } => (id, parts.join("/")),
-            Analysis { drive: None, .. } => {
-                log::error!("Unreachable state: unable to split drive of path: {}", self.raw);
-                unreachable!()
-            }
+            } => Some((id, parts.join("/"))),
+            Analysis { drive: None, .. } => None,
         }
     }
 
@@ -1669,12 +1665,24 @@ mod tests {
 
         #[test]
         fn can_split_drive_for_windows_path() {
-            assert_eq!((s("C:"), s("foo/bar")), StrictPath::new(s("C:/foo/bar")).split_drive());
+            assert_eq!(
+                Some((s("C:"), s("foo/bar"))),
+                StrictPath::new(s("C:/foo/bar")).split_drive()
+            );
         }
 
         #[test]
         fn can_split_drive_for_nonwindows_path() {
-            assert_eq!((s(""), s("foo/bar")), StrictPath::new(s("/foo/bar")).split_drive());
+            assert_eq!(
+                Some((s(""), s("foo/bar"))),
+                StrictPath::new(s("/foo/bar")).split_drive()
+            );
+        }
+
+        #[test]
+        fn split_drive_returns_none_for_relative_path() {
+            assert_eq!(None, StrictPath::new(s("foo/bar")).split_drive());
+            assert_eq!(None, StrictPath::new(s("")).split_drive());
         }
 
         #[test]

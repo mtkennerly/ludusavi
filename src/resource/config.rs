@@ -24,7 +24,15 @@ pub const LEGACY_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml";
 
 fn default_backup_dir() -> StrictPath {
-    StrictPath::new(format!("{}/ludusavi-backup", CommonPath::Home.get().unwrap())).rendered()
+    if let Some(home) = CommonPath::Home.get() {
+        StrictPath::new(format!("{home}/ludusavi-backup")).rendered()
+    } else {
+        StrictPath::relative(
+            "ludusavi-backup".to_string(),
+            StrictPath::cwd().ok().map(|x| x.render()),
+        )
+        .rendered()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2077,9 +2085,10 @@ impl Config {
     }
 
     fn rebase_paths(&mut self) {
-        let cwd = StrictPath::cwd();
-        self.backup.path.rebase(&cwd);
-        self.restore.path.rebase(&cwd);
+        if let Ok(cwd) = StrictPath::cwd() {
+            self.backup.path.rebase(&cwd);
+            self.restore.path.rebase(&cwd);
+        }
     }
 }
 
@@ -2398,7 +2407,7 @@ mod tests {
                 roots: vec![],
                 redirects: vec![],
                 backup: BackupConfig {
-                    path: StrictPath::relative(s("~/backup"), Some(StrictPath::cwd().render())),
+                    path: StrictPath::relative(s("~/backup"), Some(StrictPath::cwd().unwrap().render())),
                     ignored_games: BTreeSet::new(),
                     filter: BackupFilter {
                         exclude_store_screenshots: false,
@@ -2413,7 +2422,7 @@ mod tests {
                     watch: Default::default(),
                 },
                 restore: RestoreConfig {
-                    path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().render())),
+                    path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().unwrap().render())),
                     ignored_games: BTreeSet::new(),
                     toggled_paths: Default::default(),
                     toggled_registry: Default::default(),
@@ -2536,7 +2545,7 @@ mod tests {
                     target: StrictPath::new(s("~/new")),
                 }],
                 backup: BackupConfig {
-                    path: StrictPath::relative(s("~/backup"), Some(StrictPath::cwd().render())),
+                    path: StrictPath::relative(s("~/backup"), Some(StrictPath::cwd().unwrap().render())),
                     ignored_games: btree_set! {
                         s("Backup Game 1"),
                         s("Backup Game 2"),
@@ -2559,7 +2568,7 @@ mod tests {
                     },
                 },
                 restore: RestoreConfig {
-                    path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().render())),
+                    path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().unwrap().render())),
                     ignored_games: btree_set! {
                         s("Restore Game 1"),
                         s("Restore Game 2"),

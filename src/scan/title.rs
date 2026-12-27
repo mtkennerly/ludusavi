@@ -146,6 +146,14 @@ impl TitleFinder {
         })
     }
 
+    pub fn find_one_by_name_for_backup(&self, name: &str) -> Option<String> {
+        self.find_one(TitleQuery {
+            names: vec![name.to_string()],
+            backup: true,
+            ..Default::default()
+        })
+    }
+
     pub fn find_one_by_normalized_name(&self, name: &str) -> Option<String> {
         self.find_one(TitleQuery {
             names: vec![name.to_string()],
@@ -159,6 +167,23 @@ impl TitleFinder {
         default: impl FnOnce() -> BTreeSet<String>,
         requested: Vec<String>,
     ) -> Result<Vec<String>, Vec<String>> {
+        self.evaluate_games_with(default, requested, false)
+    }
+
+    pub fn evaluate_backup_games(
+        &self,
+        default: impl FnOnce() -> BTreeSet<String>,
+        requested: Vec<String>,
+    ) -> Result<Vec<String>, Vec<String>> {
+        self.evaluate_games_with(default, requested, true)
+    }
+
+    fn evaluate_games_with(
+        &self,
+        default: impl FnOnce() -> BTreeSet<String>,
+        requested: Vec<String>,
+        backup_only: bool,
+    ) -> Result<Vec<String>, Vec<String>> {
         if requested.is_empty() {
             return Ok(default().into_iter().collect());
         }
@@ -167,7 +192,12 @@ impl TitleFinder {
         let mut invalid = BTreeSet::new();
 
         for game in requested {
-            match self.find_one_by_name(&game) {
+            let found = if backup_only {
+                self.find_one_by_name_for_backup(&game)
+            } else {
+                self.find_one_by_name(&game)
+            };
+            match found {
                 Some(found) => {
                     valid.insert(found);
                 }
@@ -868,6 +898,22 @@ mod tests {
                     "Unknown Z".to_string(),
                 ],
             ),
+        );
+
+        // Restore-only titles are accepted by evaluate_games, but rejected by evaluate_backup_games.
+        let finder_with_restore_only =
+            TitleFinder::new(&Config::default(), &manifest, BTreeSet::from(["Old Name".to_string()]));
+        assert_eq!(
+            Ok(vec!["Old Name".to_string()]),
+            finder_with_restore_only.evaluate_games(unused, vec!["Old Name".to_string()]),
+        );
+        assert_eq!(
+            Err(vec!["Old Name".to_string()]),
+            finder_with_restore_only.evaluate_backup_games(unused, vec!["Old Name".to_string()]),
+        );
+        assert_eq!(
+            Ok(vec!["Game A".to_string()]),
+            finder_with_restore_only.evaluate_backup_games(unused, vec!["Alias A".to_string()]),
         );
     }
 

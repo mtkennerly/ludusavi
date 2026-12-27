@@ -5,6 +5,13 @@
     if the backup folder contained a game that was no longer present in the manifest,
     then the application would crash while scanning.
     ([Contributed by JROtto5](https://github.com/mtkennerly/ludusavi/pull/714))
+  * CLI: Requesting a backup for a game that existed in the backup folder
+    but was no longer present in the manifest would crash instead of reporting it as unrecognized.
+  * CLI: Passing a relative path to `--config` (or an invalid `RUST_LOG` value) would crash on startup.
+  * A backup redirect with a relative target path (or a backup `mapping.yaml` with a relative file path)
+    would crash instead of being ignored or reported as invalid.
+  * GUI: Deleting a row (such as a root, redirect, or custom game entry) while a file/folder browse dialog
+    for that row was still open would crash when confirming the selection.
 
 ## v0.32.1 (2026-12-24)
 

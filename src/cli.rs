@@ -298,7 +298,7 @@ fn run_inner(
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
-            let games = match title_finder.evaluate_games(|| manifest.primary_titles(), games) {
+            let games = match title_finder.evaluate_backup_games(|| manifest.primary_titles(), games) {
                 Ok(games) => games,
                 Err(games) => {
                     reporter.trip_unknown_games(games.clone());
@@ -381,7 +381,10 @@ fn run_inner(
 
             let step = |i, name| {
                 log::trace!("step {i} / {}: {name}", games.len());
-                let game = &manifest.0[name];
+                let Some(game) = manifest.0.get(name) else {
+                    log::warn!("[{name}] missing from manifest during backup; skipping");
+                    return None;
+                };
 
                 let wine_ctx = prefix_candidates.for_game(name, &config);
                 let previous = layout.latest_backup(
@@ -1510,7 +1513,7 @@ fn run_inner(
 
             let layout = BackupLayout::new(backup_dir.clone());
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-            let games = match title_finder.evaluate_games(|| manifest.primary_titles(), requested) {
+            let games = match title_finder.evaluate_backup_games(|| manifest.primary_titles(), requested) {
                 Ok(games) => games,
                 Err(games) => {
                     return Err(Error::CliUnrecognizedGames { games });
@@ -1640,12 +1643,14 @@ fn run_inner(
                     }
                 }
 
-                let sleep_until = Instant::now() + poll_duration;
-                while Instant::now() < sleep_until {
+                let sleep_until = Instant::now().checked_add(poll_duration);
+                while sleep_until.is_none_or(|until| Instant::now() < until) {
                     if interrupted.load(Ordering::Relaxed) {
                         break;
                     }
-                    let remaining = sleep_until.saturating_duration_since(Instant::now());
+                    let remaining = sleep_until
+                        .map(|until| until.saturating_duration_since(Instant::now()))
+                        .unwrap_or(sleep_step);
                     std::thread::sleep(remaining.min(sleep_step));
                 }
             }
