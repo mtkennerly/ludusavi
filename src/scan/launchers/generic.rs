@@ -72,7 +72,13 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
     let scores: Vec<_> = subjects
         .into_par_iter()
         .filter_map(|name| {
-            let expected_install_dirs = manifest.0[name].install_dir.keys().chain(std::iter::once(name));
+            // Restore scans pass titles from the backup folder, which may no longer be in the manifest.
+            let expected_install_dirs = manifest
+                .0
+                .get(name)
+                .into_iter()
+                .flat_map(|game| game.install_dir.keys())
+                .chain(std::iter::once(name));
 
             let mut exact = HashSet::<&String>::new();
             let mut best_fuzzy: Option<(i64, &String)> = None;
@@ -272,6 +278,39 @@ mod tests {
                         platform: None,
                     },
                 ]),
+            )]),
+            scanned,
+        );
+    }
+
+    #[test]
+    fn scan_matches_subject_not_in_manifest_by_title() {
+        use crate::resource::{ResourceFile, manifest::Store};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_common = tmp.path().join("steamapps/common");
+        std::fs::create_dir_all(steam_common.join("Old Name")).unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            New Name:
+              files:
+                <base>/save.dat: {}
+            "#,
+        )
+        .unwrap();
+
+        let root = Root::new(tmp.path().to_string_lossy().into_owned(), Store::Steam);
+        let scanned = scan(&root, &manifest, &["Old Name".to_string()]);
+
+        assert_eq!(
+            HashMap::from([(
+                "Old Name".to_string(),
+                HashSet::from([LauncherGame {
+                    install_dir: Some(root.games_path().joined("Old Name")),
+                    prefix: None,
+                    platform: None,
+                }]),
             )]),
             scanned,
         );
