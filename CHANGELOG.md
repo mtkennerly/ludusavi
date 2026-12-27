@@ -36,6 +36,12 @@
     causing them to resolve inside `.steam/` instead of the Flatpak app root.
   * Empty install directory or Wine prefix fields in Lutris, Heroic, and Legendary metadata
     could cause `<base>` paths to expand to `/` or override valid Lutris database paths.
+  * On Windows, Epic root auto-detection no longer aborts if a non-manifest or malformed file
+    is present in Epic's manifest directory.
+  * Extending a game from a secondary manifest now preserves the `id.lutris` field.
+  * CLI: `ludusavi wrap --path <dir>` now checks existing backups in `<dir>` instead of `config.restore.path`.
+  * CLI: `ludusavi cloud upload --api` and `ludusavi cloud download --api` now print JSON to `stdout` instead of `stderr`.
+  * Configuring an FTP, SMB, or WebDAV cloud remote with a password starting with `-` no longer fails in `rclone obscure`.
 
 ## v0.32.1 (2026-12-24)
 

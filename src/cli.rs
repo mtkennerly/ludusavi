@@ -1285,7 +1285,8 @@ fn run_inner(
             commands,
         } => {
             let manifest = load_manifest(&config, &mut cache, no_manifest_update, try_manifest_update)?;
-            let layout = BackupLayout::new(config.restore.path.clone());
+            let restore_dir = path.clone().unwrap_or_else(|| config.restore.path.clone());
+            let layout = BackupLayout::new(restore_dir);
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
             let preview = false;
 
