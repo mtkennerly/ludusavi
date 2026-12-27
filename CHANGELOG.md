@@ -32,6 +32,10 @@
   * GUI: Cancelling a backup mid-run no longer still runs the post-backup cloud upload.
   * GUI: The cloud sync modal now keeps its change count and pagination controls visible after a preview or sync finishes,
     removes an empty trailing page, and no longer stalls if another modal opens on top.
+  * On Linux, `<xdgData>` and `<xdgConfig>` paths for Flatpak Steam roots were missing a `/` separator before `../../`,
+    causing them to resolve inside `.steam/` instead of the Flatpak app root.
+  * Empty install directory or Wine prefix fields in Lutris, Heroic, and Legendary metadata
+    could cause `<base>` paths to expand to `/` or override valid Lutris database paths.
 
 ## v0.32.1 (2026-12-24)
 

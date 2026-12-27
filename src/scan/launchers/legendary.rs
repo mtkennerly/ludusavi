@@ -47,9 +47,13 @@ pub fn scan(root: &root::Legendary, title_finder: &TitleFinder) -> HashMap<Strin
             game.title
         );
         out.entry(official_title).or_default().insert(LauncherGame {
-            install_dir: Some(StrictPath::new(game.install_path)),
+            install_dir: Some(game.install_path)
+                .filter(|x| !x.trim().is_empty())
+                .map(StrictPath::new),
             prefix: None,
-            platform: Some(Os::from(game.platform.as_str())),
+            platform: Some(game.platform.as_str())
+                .filter(|x| !x.trim().is_empty())
+                .map(Os::from),
         });
     }
 

@@ -329,8 +329,8 @@ pub fn parse_paths(
                     add_path!(
                         path.replace(p::STORE_USER_ID, "*")
                             .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                            .replace(p::XDG_DATA, &format!("{}../../.local/share", root_globbable))
-                            .replace(p::XDG_CONFIG, &format!("{}../../.config", root_globbable))
+                            .replace(p::XDG_DATA, &format!("{}/../../.local/share", root_globbable))
+                            .replace(p::XDG_CONFIG, &format!("{}/../../.config", root_globbable))
                     );
                 }
 
@@ -3435,7 +3435,7 @@ mod tests {
         // Steam Flatpak root expansion.
         let steam_root = Root::new(format!("/home/user/{}", root::Steam::FLATPAK_SUFFIX), Store::Steam);
         let steam_glob = steam_root.path().globbable();
-        let steam_data = parsed_raw(parse_paths(
+        let steam_data_parsed = parse_paths(
             "<xdgData>/game/save.dat",
             &entry,
             &steam_root,
@@ -3445,9 +3445,16 @@ mod tests {
             &manifest_dir,
             None,
             Os::Linux,
-        ));
-        assert!(steam_data.contains(&(format!("{steam_glob}../../.local/share/game/save.dat"), true)));
-        let steam_config = parsed_raw(parse_paths(
+        );
+        let steam_data = parsed_raw(steam_data_parsed.clone());
+        assert!(steam_data.contains(&(format!("{steam_glob}/../../.local/share/game/save.dat"), true)));
+        assert!(
+            steam_data_parsed
+                .iter()
+                .any(|(path, _)| path.render()
+                    == "/home/user/.var/app/com.valvesoftware.Steam/.local/share/game/save.dat")
+        );
+        let steam_config_parsed = parse_paths(
             "<xdgConfig>/game/cfg.ini",
             &entry,
             &steam_root,
@@ -3457,8 +3464,14 @@ mod tests {
             &manifest_dir,
             None,
             Os::Linux,
-        ));
-        assert!(steam_config.contains(&(format!("{steam_glob}../../.config/game/cfg.ini"), true)));
+        );
+        let steam_config = parsed_raw(steam_config_parsed.clone());
+        assert!(steam_config.contains(&(format!("{steam_glob}/../../.config/game/cfg.ini"), true)));
+        assert!(
+            steam_config_parsed
+                .iter()
+                .any(|(path, _)| path.render() == "/home/user/.var/app/com.valvesoftware.Steam/.config/game/cfg.ini")
+        );
 
         // Default XDG fallback + game Flatpak ID under host home and Store::OtherHome.
         let other_home = Root::new("/alt-home", Store::OtherHome);

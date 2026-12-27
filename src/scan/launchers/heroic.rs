@@ -118,40 +118,45 @@ fn find_prefix(
                 games_config::Game::Config {
                     wine_version,
                     wine_prefix,
-                } => match wine_version.wine_type.as_str() {
-                    "wine" => {
-                        log::trace!(
-                            "Found Heroic Wine prefix for {} ({}) -> adding {}",
-                            game_name,
-                            app_name,
-                            wine_prefix
-                        );
-                        Some(StrictPath::new(wine_prefix.clone()))
+                } => {
+                    if wine_prefix.trim().is_empty() {
+                        return None;
                     }
+                    match wine_version.wine_type.as_str() {
+                        "wine" => {
+                            log::trace!(
+                                "Found Heroic Wine prefix for {} ({}) -> adding {}",
+                                game_name,
+                                app_name,
+                                wine_prefix
+                            );
+                            Some(StrictPath::new(wine_prefix.clone()))
+                        }
 
-                    "proton" => {
-                        // This would usually be `{wine_prefix}/pfx`,
-                        // but in at least one case in a Flatpak install,
-                        // that was a broken link and the real prefix was just `wine_prefix`.
-                        log::trace!(
-                            "Found Heroic Proton prefix for {} ({}), adding {}",
-                            game_name,
-                            app_name,
-                            wine_prefix
-                        );
-                        Some(StrictPath::new(wine_prefix.clone()))
-                    }
+                        "proton" => {
+                            // This would usually be `{wine_prefix}/pfx`,
+                            // but in at least one case in a Flatpak install,
+                            // that was a broken link and the real prefix was just `wine_prefix`.
+                            log::trace!(
+                                "Found Heroic Proton prefix for {} ({}), adding {}",
+                                game_name,
+                                app_name,
+                                wine_prefix
+                            );
+                            Some(StrictPath::new(wine_prefix.clone()))
+                        }
 
-                    _ => {
-                        log::info!(
-                            "Found Heroic Windows game {} ({}) with unknown wine_type: {:#?}",
-                            game_name,
-                            app_name,
-                            wine_version.wine_type
-                        );
-                        None
+                        _ => {
+                            log::info!(
+                                "Found Heroic Windows game {} ({}) with unknown wine_type: {:#?}",
+                                game_name,
+                                app_name,
+                                wine_version.wine_type
+                            );
+                            None
+                        }
                     }
-                },
+                }
                 games_config::Game::IgnoreOther(_) => None,
             }
         }
@@ -444,6 +449,23 @@ mod tests {
         assert_eq!(
             None,
             find_prefix(&heroic_path, "Malformed", Some("windows"), "malformed"),
+        );
+
+        // Empty or whitespace winePrefix returns None.
+        std::fs::write(
+            config_dir.join("empty-prefix.json"),
+            serde_json::json!({
+                "empty-prefix": {
+                    "winePrefix": "   ",
+                    "wineVersion": { "type": "wine" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            None,
+            find_prefix(&heroic_path, "Empty Prefix", Some("windows"), "empty-prefix"),
         );
 
         // Missing config file returns None.

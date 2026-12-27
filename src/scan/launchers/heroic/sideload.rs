@@ -56,10 +56,10 @@ pub fn scan(root: &root::Heroic, title_finder: &TitleFinder) -> HashMap<String, 
             app_id,
             raw_title
         );
-        let platform = game.install.platform.as_deref();
+        let platform = game.install.platform.as_deref().filter(|x| !x.trim().is_empty());
         let prefix = find_prefix(&root.path, &game.title, platform, &game.app_name);
         out.entry(official_title).or_default().insert(LauncherGame {
-            install_dir: game.folder_name,
+            install_dir: game.folder_name.filter(|x| !x.raw().trim().is_empty()),
             prefix,
             platform: platform.map(Os::from),
         });

@@ -58,11 +58,14 @@ pub fn scan(
             game.title
         );
         installed_ids.insert(game.app_name.clone());
-        let prefix = find_prefix(&root.path, &game.title, Some(&game.platform), &game.app_name);
+        let platform = Some(game.platform.as_str()).filter(|x| !x.trim().is_empty());
+        let prefix = find_prefix(&root.path, &game.title, platform, &game.app_name);
         games.entry(official_title).or_default().insert(LauncherGame {
-            install_dir: Some(StrictPath::new(game.install_path.clone())),
+            install_dir: Some(game.install_path.as_str())
+                .filter(|x| !x.trim().is_empty())
+                .map(StrictPath::new),
             prefix,
-            platform: Some(Os::from(game.platform.as_str())),
+            platform: platform.map(Os::from),
         });
     }
 
