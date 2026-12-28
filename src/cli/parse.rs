@@ -27,12 +27,12 @@ fn parse_machine(label: &str) -> Result<String, String> {
 }
 
 fn parse_strict_path(path: &str) -> Result<StrictPath, std::io::Error> {
-    let cwd = StrictPath::cwd();
+    let cwd = StrictPath::cwd()?;
     Ok(StrictPath::relative(path.to_owned(), Some(cwd.raw())))
 }
 
 fn parse_existing_strict_path(path: &str) -> Result<StrictPath, std::io::Error> {
-    let cwd = StrictPath::cwd();
+    let cwd = StrictPath::cwd()?;
     let sp = StrictPath::relative(path.to_owned(), Some(cwd.raw()));
     sp.metadata()?;
     Ok(sp)
@@ -1359,7 +1359,7 @@ mod tests {
                     preview: true,
                     path: Some(StrictPath::relative(
                         s("tests/backup"),
-                        Some(StrictPath::cwd().interpret().unwrap()),
+                        Some(StrictPath::cwd().unwrap().interpret().unwrap()),
                     )),
                     force: true,
                     no_force_cloud_conflict: true,

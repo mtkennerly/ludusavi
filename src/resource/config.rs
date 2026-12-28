@@ -24,7 +24,15 @@ pub const LEGACY_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml";
 
 fn default_backup_dir() -> StrictPath {
-    StrictPath::new(format!("{}/ludusavi-backup", CommonPath::Home.get().unwrap())).rendered()
+    if let Some(home) = CommonPath::Home.get() {
+        StrictPath::new(format!("{home}/ludusavi-backup")).rendered()
+    } else {
+        StrictPath::relative(
+            "ludusavi-backup".to_string(),
+            StrictPath::cwd().ok().map(|x| x.render()),
+        )
+        .rendered()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -795,6 +803,9 @@ impl BackupFilter {
         let mut builder = globset::GlobSetBuilder::new();
         for item in &self.ignored_paths {
             let normalized = item.render();
+            if normalized.trim().is_empty() {
+                continue;
+            }
 
             let variants = vec![
                 normalized.to_string(),
@@ -956,7 +967,7 @@ impl ToggledRegistryEntry {
         match self {
             Self::Unset => true,
             Self::Key(enabled) => *enabled,
-            Self::Complex { values, .. } => values.iter().all(|x| *x.1),
+            Self::Complex { key, values } => key.unwrap_or(true) && values.values().all(|x| *x),
         }
     }
 
@@ -1844,32 +1855,8 @@ impl Config {
         #[cfg(target_os = "windows")]
         let detected_epic: Vec<(String, Store)> = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
             .open_subkey(r"SOFTWARE\Epic Games\EOS")
-            .and_then(|subkey| {
-                #[derive(serde::Deserialize)]
-                struct EpicManifest {
-                    #[serde(rename = "InstallLocation")]
-                    install_location: String,
-                }
-
-                let mut install_dirs = vec![];
-                let manifest_dir = subkey.get_value::<String, &str>("ModSdkMetadataDir")?;
-                for entry in std::fs::read_dir(manifest_dir)?.flatten() {
-                    if !entry.file_type()?.is_file() {
-                        continue;
-                    }
-                    let content = std::fs::read_to_string(entry.path())?;
-                    let manifest = serde_json::from_str::<EpicManifest>(&content)?;
-                    let normalized = manifest.install_location.replace('\\', "/");
-                    if let Some((prefix, _)) = normalized.rsplit_once('/') {
-                        let prefix = prefix.trim();
-                        if crate::path::is_raw_path_relative(prefix) {
-                            continue;
-                        }
-                        install_dirs.push(prefix.to_string());
-                    }
-                }
-                Ok(install_dirs.iter().cloned().map(|x| (x, Store::Epic)).collect())
-            })
+            .and_then(|subkey| subkey.get_value::<String, &str>("ModSdkMetadataDir"))
+            .map(|manifest_dir| detect_epic_roots_in(std::path::Path::new(&manifest_dir)))
             .unwrap_or_default();
         #[cfg(not(target_os = "windows"))]
         let detected_epic = vec![];
@@ -2172,9 +2159,10 @@ impl Config {
     }
 
     fn rebase_paths(&mut self) {
-        let cwd = StrictPath::cwd();
-        self.backup.path.rebase(&cwd);
-        self.restore.path.rebase(&cwd);
+        if let Ok(cwd) = StrictPath::cwd() {
+            self.backup.path.rebase(&cwd);
+            self.restore.path.rebase(&cwd);
+        }
     }
 }
 
@@ -2278,16 +2266,32 @@ impl ToggledRegistry {
         Self(data)
     }
 
+    fn resolve_key(&self, game: &str, path: &RegistryItem) -> RegistryItem {
+        let Some(entries) = self.0.get(game) else {
+            return path.clone();
+        };
+        if entries.contains_key(path) {
+            return path.clone();
+        }
+        let target = path.interpret();
+        entries
+            .keys()
+            .find(|k| k.interpret() == target)
+            .cloned()
+            .unwrap_or_else(|| path.clone())
+    }
+
     fn prune(&mut self, game: &str, path: &RegistryItem) {
         if !self.0.contains_key(game) {
             return;
         }
+        let key = self.resolve_key(game, path);
         if let Some(entry) = self.0.get_mut(game)
-            && entry.get(path) == Some(&ToggledRegistryEntry::Unset)
+            && entry.get(&key) == Some(&ToggledRegistryEntry::Unset)
         {
-            entry.remove(path);
+            entry.remove(&key);
         }
-        if self.0[game].is_empty() {
+        if self.0.get(game).is_some_and(BTreeMap::is_empty) {
             self.0.remove(game);
         }
     }
@@ -2337,32 +2341,34 @@ impl ToggledRegistry {
             self.remove_children(game, path);
         }
 
+        let key = self.resolve_key(game, path);
         self.0
             .entry(game.to_string())
             .or_default()
-            .entry(path.clone())
+            .entry(key)
             .or_insert(ToggledRegistryEntry::Unset)
             .enable(value, enabled);
     }
 
     fn remove(&mut self, game: &str, path: &RegistryItem, value: Option<&str>) {
+        let key = self.resolve_key(game, path);
         match value {
             Some(value) => {
                 self.0
                     .get_mut(game)
-                    .map(|entry| entry.get_mut(path).map(|key| key.remove_value(value)));
+                    .map(|entry| entry.get_mut(&key).map(|entry| entry.remove_value(value)));
             }
             None => {
                 self.remove_children(game, path);
-                self.0.get_mut(game).map(|entry| entry.remove(path));
+                self.0.get_mut(game).map(|entry| entry.remove(&key));
             }
         }
         if let Some(entry) = self.0.get_mut(game)
-            && entry.get(path) == Some(&ToggledRegistryEntry::Unset)
+            && entry.get(&key) == Some(&ToggledRegistryEntry::Unset)
         {
-            entry.remove(path);
+            entry.remove(&key);
         }
-        if self.0[game].is_empty() {
+        if self.0.get(game).is_some_and(BTreeMap::is_empty) {
             self.0.remove(game);
         }
     }
@@ -2434,6 +2440,45 @@ impl ToggledRegistry {
 
         self.prune(game, path);
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_epic_roots_in(manifest_dir: &std::path::Path) -> Vec<(String, Store)> {
+    #[derive(serde::Deserialize)]
+    struct EpicManifest {
+        #[serde(rename = "InstallLocation")]
+        install_location: String,
+    }
+
+    let Ok(entries) = std::fs::read_dir(manifest_dir) else {
+        return vec![];
+    };
+
+    let mut install_dirs = vec![];
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<EpicManifest>(&content) else {
+            continue;
+        };
+        let normalized = manifest.install_location.replace('\\', "/");
+        if let Some((prefix, _)) = normalized.rsplit_once('/') {
+            let prefix = prefix.trim();
+            if crate::path::is_raw_path_relative(prefix) {
+                continue;
+            }
+            install_dirs.push(prefix.to_string());
+        }
+    }
+
+    install_dirs.into_iter().map(|x| (x, Store::Epic)).collect()
 }
 
 #[cfg(test)]
@@ -2523,7 +2568,7 @@ mod tests {
                 roots: vec![],
                 redirects: vec![],
                 backup: BackupConfig {
-                    path: StrictPath::relative(s("~/backup"), Some(StrictPath::cwd().render())),
+                    path: StrictPath::relative(s("~/backup"), Some(StrictPath::cwd().unwrap().render())),
                     ignored_games: BTreeSet::new(),
                     filter: BackupFilter {
                         exclude_store_screenshots: false,
@@ -2539,7 +2584,7 @@ mod tests {
                     watch: Default::default(),
                 },
                 restore: RestoreConfig {
-                    path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().render())),
+                    path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().unwrap().render())),
                     ignored_games: BTreeSet::new(),
                     toggled_paths: Default::default(),
                     toggled_registry: Default::default(),
@@ -2662,7 +2707,7 @@ mod tests {
                     target: StrictPath::new(s("~/new")),
                 }],
                 backup: BackupConfig {
-                    path: StrictPath::relative(s("~/backup"), Some(StrictPath::cwd().render())),
+                    path: StrictPath::relative(s("~/backup"), Some(StrictPath::cwd().unwrap().render())),
                     ignored_games: btree_set! {
                         s("Backup Game 1"),
                         s("Backup Game 2"),
@@ -2686,7 +2731,7 @@ mod tests {
                     },
                 },
                 restore: RestoreConfig {
-                    path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().render())),
+                    path: StrictPath::relative(s("~/restore"), Some(StrictPath::cwd().unwrap().render())),
                     ignored_games: btree_set! {
                         s("Restore Game 1"),
                         s("Restore Game 2"),
@@ -4423,5 +4468,72 @@ customGames:
       full: 0
 "#;
         assert!(Config::load_from_string(invalid).is_err());
+    }
+
+    #[test]
+    fn empty_ignored_paths_do_not_exclude_all_files() {
+        let mut filter = BackupFilter {
+            ignored_paths: vec![StrictPath::new(""), StrictPath::new("   ")],
+            ..Default::default()
+        };
+        filter.build_globs();
+
+        assert!(!filter.is_path_ignored(&StrictPath::new("/home/user/save.dat")));
+        assert!(!filter.is_path_ignored(&StrictPath::new("C:/Users/Alice/save.dat")));
+    }
+
+    #[test]
+    fn detect_epic_roots_skips_non_manifest_and_malformed_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("desktop.ini"), "[.ShellClassInfo]").unwrap();
+        std::fs::write(tmp.path().join("broken.item"), "{not json").unwrap();
+        std::fs::write(tmp.path().join("dlc.item"), r#"{"DisplayName":"DLC"}"#).unwrap();
+        std::fs::write(
+            tmp.path().join("game.item"),
+            r#"{"InstallLocation":"C:\\Program Files\\Epic Games\\MyGame"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec![("C:/Program Files/Epic Games".to_string(), Store::Epic)],
+            detect_epic_roots_in(tmp.path()),
+        );
+    }
+
+    #[test]
+    fn toggled_registry_fully_enabled_and_backslash_key_toggle() {
+        assert!(
+            !ToggledRegistryEntry::Complex {
+                key: Some(false),
+                values: btree_map! { s("v1"): true },
+            }
+            .fully_enabled()
+        );
+        assert!(
+            ToggledRegistryEntry::Complex {
+                key: Some(true),
+                values: btree_map! { s("v1"): true },
+            }
+            .fully_enabled()
+        );
+
+        let mut toggled = ToggledRegistry::new(btree_map! {
+            s("game"): btree_map! {
+                RegistryItem::new(r"HKEY_CURRENT_USER\Software\Foo".to_string()): ToggledRegistryEntry::Key(false),
+            }
+        });
+        let forward = RegistryItem::new("HKEY_CURRENT_USER/Software/Foo".to_string());
+        assert!(toggled.is_ignored("game", &forward, None));
+
+        // Toggling a value updates the existing backslash key instead of creating a duplicate entry.
+        toggled.toggle("game", &forward, Some("v1"));
+        assert_eq!(1, toggled.0["game"].len());
+        assert!(!toggled.is_ignored("game", &forward, Some("v1")));
+        assert!(toggled.is_ignored("game", &forward, Some("v2")));
+
+        // Toggling the key back on removes the entry completely.
+        toggled.toggle("game", &forward, None);
+        assert!(!toggled.is_ignored("game", &forward, None));
+        assert!(toggled.0.is_empty());
     }
 }
