@@ -189,48 +189,50 @@ pub fn parse_paths(
     steam_shortcut: Option<&SteamShortcut>,
     platform: Os,
 ) -> HashSet<(StrictPath, bool)> {
-    parse_paths_with(
+    let manifest_dir_globbable = manifest_dir.globbable();
+    parse_paths_raw(
         path,
         data,
         root,
         install_dir,
         full_install_dir,
         ids,
-        &manifest_dir.globbable(),
         None,
         steam_shortcut,
         platform,
     )
+    .into_iter()
+    .map(|(p, c)| (StrictPath::relative(p, Some(manifest_dir_globbable.clone())), c))
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_paths_with(
+fn parse_paths_raw(
     path: &str,
     data: &GameFileEntry,
     root: &Root,
     install_dir: Option<impl AsRef<str>>,
     full_install_dir: Option<&StrictPath>,
     ids: &IdSet,
-    manifest_dir_globbable: &str,
     root_globbable: Option<&str>,
     steam_shortcut: Option<&SteamShortcut>,
     platform: Os,
-) -> HashSet<(StrictPath, bool)> {
+) -> Vec<(String, bool)> {
     use crate::resource::manifest::placeholder as p;
 
     const STORE_USER_ID_WILDCARD_PREFIX: &str = concat!("*", "<storeUserId>");
     const STORE_USER_ID_WILDCARD_SUFFIX: &str = concat!("<storeUserId>", "*");
 
-    let mut paths = HashSet::new();
+    let mut paths = Vec::new();
 
     macro_rules! add_path {
         ($path:expr) => {
-            paths.insert(($path.into_owned(), platform.is_case_sensitive()))
+            paths.push(($path.into_owned(), platform.is_case_sensitive()))
         };
     }
     macro_rules! add_path_insensitive {
         ($path:expr) => {
-            paths.insert(($path.into_owned(), false))
+            paths.push(($path.into_owned(), false))
         };
     }
 
@@ -527,7 +529,7 @@ fn parse_paths_with(
         static VIRTUALIZED: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"^C:[\\/](Program Files|Program Files \(x86\)|Windows|ProgramData)[\\/]"#).unwrap()
         });
-        let expanded: HashSet<_> = paths
+        let expanded: Vec<_> = paths
             .iter()
             .filter_map(
                 |(p, c)| match VIRTUALIZED.replace(p, format!("{}/VirtualStore/${{1}}/", data_local_dir)) {
@@ -573,23 +575,23 @@ fn parse_paths_with(
     }
 
     let paths = if path.contains(p::STORE_GAME_ID) {
-        let mut expanded = HashSet::new();
+        let mut expanded = Vec::new();
 
         for (p, c) in paths {
             match root.store() {
                 Store::Gog => {
                     for id in ids.gog() {
-                        expanded.insert((p.replace(p::STORE_GAME_ID, &id.to_string()), c));
+                        expanded.push((p.replace(p::STORE_GAME_ID, &id.to_string()), c));
                     }
                 }
                 Store::Lutris => {
                     if let Some(id) = ids.lutris.as_ref() {
-                        expanded.insert((p.replace(p::STORE_GAME_ID, id), c));
+                        expanded.push((p.replace(p::STORE_GAME_ID, id), c));
                     }
                 }
                 Store::Steam => {
                     for id in ids.steam(steam_shortcut.map(|x| x.id)) {
-                        expanded.insert((p.replace(p::STORE_GAME_ID, &id.to_string()), c));
+                        expanded.push((p.replace(p::STORE_GAME_ID, &id.to_string()), c));
                     }
                 }
                 _ => continue,
@@ -605,7 +607,6 @@ fn parse_paths_with(
         .into_iter()
         // This excludes `SKIP` and any other unmatched placeholders.
         .filter(|(p, _)| !p.contains('<'))
-        .map(|(p, c)| (StrictPath::relative(p, Some(manifest_dir_globbable.to_string())), c))
         .collect()
 }
 
@@ -641,8 +642,8 @@ pub fn scan_game_for_backup(
     let mut path_tags = HashMap::<StrictPath, BTreeSet<Tag>>::new();
 
     // Add a dummy root for checking paths without `<root>`.
-    let mut roots_to_check: Vec<Root> = vec![Root::new(SKIP, Store::Other)];
-    roots_to_check.extend(roots.iter().cloned());
+    let dummy_root = Root::new(SKIP, Store::Other);
+    let mut prefix_roots: Vec<Root> = Vec::new();
 
     let manifest_dir_globbable = manifest_dir.globbable();
     let all_ids = game.all_ids();
@@ -653,7 +654,7 @@ pub fn scan_game_for_backup(
             continue;
         }
         scan_game_for_backup_add_prefix(
-            &mut roots_to_check,
+            &mut prefix_roots,
             &mut paths_to_check,
             &StrictPath::new(wp),
             !game.registry.is_empty(),
@@ -663,14 +664,14 @@ pub fn scan_game_for_backup(
         // We can add this for Wine prefixes from the CLI because they're
         // typically going to be used for only one or a few games at a time.
         // For other Wine roots, it would trigger for every game.
-        scan_game_for_backup_add_prefix(&mut roots_to_check, &mut paths_to_check, wp, !game.registry.is_empty());
+        scan_game_for_backup_add_prefix(&mut prefix_roots, &mut paths_to_check, wp, !game.registry.is_empty());
     }
     for root in roots {
         for game_info in launchers.get_game(root, name) {
             for candidate in game_info.prefix_candidates() {
                 if game_info.prefix.as_ref() == Some(&candidate) || candidate.exists() {
                     scan_game_for_backup_add_prefix(
-                        &mut roots_to_check,
+                        &mut prefix_roots,
                         &mut paths_to_check,
                         &candidate,
                         !game.registry.is_empty(),
@@ -680,12 +681,16 @@ pub fn scan_game_for_backup(
         }
     }
 
-    for root in roots_to_check {
+    for root in std::iter::once(&dummy_root)
+        .chain(roots.iter())
+        .chain(prefix_roots.iter())
+    {
         log::trace!("[{name}] adding candidates from root: {:?}", root,);
         if root.path().raw().trim().is_empty() {
             continue;
         }
         let root_globbable = root.path().globbable();
+        let precomputed_root_globbable = (!root.is_game_specific()).then_some(root_globbable.as_str());
 
         for (raw_path, path_data) in &game.files {
             log::trace!("[{name}] parsing candidates from: {}", raw_path);
@@ -693,8 +698,8 @@ pub fn scan_game_for_backup(
                 continue;
             }
 
-            let mut candidates = HashSet::new();
-            let mut launcher_entries = launchers.get_game(&root, name).peekable();
+            let mut candidates = Vec::new();
+            let mut launcher_entries = launchers.get_game(root, name).peekable();
 
             if launcher_entries.peek().is_none() {
                 let platform = Os::HOST;
@@ -703,14 +708,14 @@ pub fn scan_game_for_backup(
 
                 for install_dir in install_dirs {
                     log::trace!("[{name}] parsing candidates with install dir: {}", install_dir);
-                    candidates.extend(parse_paths(
+                    candidates.extend(parse_paths_raw(
                         raw_path,
                         path_data,
-                        &root,
+                        root,
                         Some(install_dir),
                         full_install_dir,
                         &all_ids,
-                        manifest_dir,
+                        precomputed_root_globbable,
                         steam_shortcut,
                         platform,
                     ));
@@ -722,14 +727,14 @@ pub fn scan_game_for_backup(
                     let full_install_dir = launcher_entry.install_dir.as_ref();
                     let install_dir = full_install_dir.and_then(|x| root.path().suffix_for(x));
 
-                    candidates.extend(parse_paths(
+                    candidates.extend(parse_paths_raw(
                         raw_path,
                         path_data,
-                        &root,
+                        root,
                         install_dir.as_ref(),
                         full_install_dir,
                         &all_ids,
-                        manifest_dir,
+                        precomputed_root_globbable,
                         steam_shortcut,
                         platform,
                     ));
@@ -737,6 +742,7 @@ pub fn scan_game_for_backup(
             }
 
             for (candidate, case_sensitive) in candidates {
+                let candidate = StrictPath::relative(candidate, Some(manifest_dir_globbable.clone()));
                 log::trace!("[{name}] parsed candidate: {candidate:?}");
                 if !path_data.tags.is_empty() {
                     path_tags
@@ -3927,6 +3933,48 @@ mod tests {
                     .iter()
                     .any(|(p, _)| p == &format!("{}/../../data/epic.sav", epic_root.path().globbable()))
             );
+        }
+    }
+
+    #[test]
+    fn parse_paths_raw_matches_parse_paths_after_dedup() {
+        let manifest_dir = StrictPath::new("/manifest");
+        let manifest_dir_globbable = manifest_dir.globbable();
+        let mut game = Game::default();
+        game.steam.id = Some(100);
+        game.id.steam_extra.insert(200);
+        let ids = game.all_ids();
+        let entry = GameFileEntry::default();
+        let root = Root::new("/steam", Store::Steam);
+        let root_globbable = root.path().globbable();
+
+        for pattern in ["<root>/<game>/save.dat", "C:/Saves/save.dat", "<storeGameId>/slot.dat"] {
+            let expected = parse_paths(
+                pattern,
+                &entry,
+                &root,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Linux,
+            );
+            let actual: HashSet<_> = parse_paths_raw(
+                pattern,
+                &entry,
+                &root,
+                Some("MyGame"),
+                None,
+                &ids,
+                Some(&root_globbable),
+                None,
+                Os::Linux,
+            )
+            .into_iter()
+            .map(|(p, c)| (StrictPath::relative(p, Some(manifest_dir_globbable.clone())), c))
+            .collect();
+            assert_eq!(expected, actual, "{pattern}");
         }
     }
 
