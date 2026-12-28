@@ -1048,34 +1048,32 @@ impl Manifest {
             .collect()
     }
 
+    pub fn resolve_alias(&self, name: &str) -> Option<String> {
+        let mut i = 0;
+        let mut lookup = name;
+        loop {
+            if i >= 100 {
+                return None;
+            }
+
+            let game = self.0.get(lookup)?;
+            match game.alias.as_ref() {
+                Some(alias) => {
+                    lookup = alias.as_str();
+                }
+                None => {
+                    return if i == 0 { None } else { Some(lookup.to_string()) };
+                }
+            }
+
+            i += 1;
+        }
+    }
+
     pub fn aliases(&self) -> HashMap<String, String> {
         self.0
             .keys()
-            .filter_map(|k| {
-                let mut i = 0;
-                let mut lookup = k;
-                loop {
-                    if i >= 100 {
-                        break None;
-                    }
-
-                    let game = self.0.get(lookup)?;
-                    match game.alias.as_ref() {
-                        Some(alias) => {
-                            lookup = alias;
-                        }
-                        None => {
-                            if i == 0 {
-                                break None;
-                            } else {
-                                break Some((k.to_string(), lookup.to_string()));
-                            }
-                        }
-                    }
-
-                    i += 1;
-                }
-            })
+            .filter_map(|k| self.resolve_alias(k).map(|t| (k.clone(), t)))
             .collect()
     }
 }
@@ -2326,6 +2324,44 @@ secondary-game:
                 s("with-registry"),
             ],
             manifest.primary_titles(),
+        );
+    }
+
+    #[test]
+    fn resolve_alias_matches_aliases_map() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            foo: {}
+            bar:
+              alias: foo
+            baz:
+              alias: bar
+            broken:
+              alias: nonexistent
+            self-cycle:
+              alias: self-cycle
+            cycle-a:
+              alias: cycle-b
+            cycle-b:
+              alias: cycle-a
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(None, manifest.resolve_alias("foo"));
+        assert_eq!(None, manifest.resolve_alias("unknown"));
+        assert_eq!(Some(s("foo")), manifest.resolve_alias("bar"));
+        assert_eq!(Some(s("foo")), manifest.resolve_alias("baz"));
+        assert_eq!(None, manifest.resolve_alias("broken"));
+        assert_eq!(None, manifest.resolve_alias("self-cycle"));
+        assert_eq!(None, manifest.resolve_alias("cycle-a"));
+        assert_eq!(None, manifest.resolve_alias("cycle-b"));
+        assert_eq!(
+            hash_map! {
+                s("bar"): s("foo"),
+                s("baz"): s("foo"),
+            },
+            manifest.aliases(),
         );
     }
 
