@@ -251,10 +251,10 @@ fn scan_db(root: &root::Lutris) -> Result<HashMap<spec::Id, Pending>, Error> {
                 };
 
                 let mut pending = Pending {
-                    name: row.name,
-                    slug: row.slug,
+                    name: row.name.filter(|x| !x.trim().is_empty()),
+                    slug: row.slug.filter(|x| !x.trim().is_empty()),
                     prefix: None,
-                    platform: row.platform.as_ref().map(|x| Os::from(x.as_str())),
+                    platform: row.platform.as_deref().filter(|x| !x.trim().is_empty()).map(Os::from),
                     install_dir: None,
                 };
 
@@ -304,17 +304,17 @@ fn read_spec(file: &StrictPath) -> Option<Pending> {
 
 fn scan_spec(spec: spec::Data, spec_path: &StrictPath) -> Option<Pending> {
     let mut pending = Pending {
-        name: spec.name,
-        slug: spec.game_slug,
-        prefix: spec.game.prefix,
+        name: spec.name.filter(|x| !x.trim().is_empty()),
+        slug: spec.game_slug.filter(|x| !x.trim().is_empty()),
+        prefix: spec.game.prefix.filter(|x| !x.raw().trim().is_empty()),
         platform: None,
         install_dir: None,
     };
 
     'wd: {
-        if let Some(working_dir) = spec.game.working_dir {
+        if let Some(working_dir) = spec.game.working_dir.filter(|x| !x.raw().trim().is_empty()) {
             pending.install_dir = Some(working_dir);
-        } else if let Some(exe) = spec.game.exe {
+        } else if let Some(exe) = spec.game.exe.filter(|x| !x.raw().trim().is_empty()) {
             let exe = if exe.is_absolute() {
                 exe
             } else if let Some(prefix) = pending.prefix.as_ref() {
@@ -644,6 +644,29 @@ mod tests {
                 prefix: None,
                 platform: None,
                 install_dir: None,
+            }),
+            scan_spec(spec, &absolute_path("/tmp")),
+        );
+    }
+
+    #[test]
+    fn scan_spec_ignores_empty_working_dir_prefix_and_exe() {
+        let spec = spec::Data {
+            game: spec::Game {
+                exe: Some(absolute_path("/games/foo/game.exe")),
+                prefix: Some(StrictPath::new("   ")),
+                working_dir: Some(StrictPath::new("")),
+            },
+            game_slug: Some("".into()),
+            name: Some("Game".into()),
+        };
+        assert_eq!(
+            Some(Pending {
+                name: Some("Game".into()),
+                slug: None,
+                prefix: None,
+                platform: None,
+                install_dir: Some(absolute_path("/games/foo")),
             }),
             scan_spec(spec, &absolute_path("/tmp")),
         );

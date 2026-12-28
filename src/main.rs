@@ -27,12 +27,12 @@ use ludusavi::{
 /// The logger handle must be retained until the application closes.
 /// https://docs.rs/flexi_logger/0.23.1/flexi_logger/error_info/index.html#write
 fn prepare_logging(debug: bool) -> Result<flexi_logger::LoggerHandle, flexi_logger::FlexiLoggerError> {
+    let log_dir = app_dir().as_std_path_buf()?;
     if debug {
-        flexi_logger::Logger::try_with_str("ludusavi=trace")
-            .unwrap()
+        flexi_logger::Logger::try_with_str("ludusavi=trace")?
             .log_to_file(
                 flexi_logger::FileSpec::default()
-                    .directory(app_dir().as_std_path_buf().unwrap())
+                    .directory(log_dir)
                     .basename("ludusavi_debug")
                     .suppress_timestamp(),
             )
@@ -51,8 +51,8 @@ fn prepare_logging(debug: bool) -> Result<flexi_logger::LoggerHandle, flexi_logg
             .start()
     } else {
         flexi_logger::Logger::try_with_env_or_str("ludusavi=warn")
-            .unwrap()
-            .log_to_file(flexi_logger::FileSpec::default().directory(app_dir().as_std_path_buf().unwrap()))
+            .or_else(|_| flexi_logger::Logger::try_with_str("ludusavi=warn"))?
+            .log_to_file(flexi_logger::FileSpec::default().directory(log_dir))
             .write_mode(flexi_logger::WriteMode::BufferAndFlush)
             .rotate(
                 flexi_logger::Criterion::Size(1024 * 1024 * 10),

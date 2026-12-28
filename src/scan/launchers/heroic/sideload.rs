@@ -57,10 +57,10 @@ pub fn scan(root: &root::Heroic, title_finder: &TitleFinder) -> HashMap<String, 
             app_id,
             raw_title
         );
-        let platform = game.install.platform.as_deref();
+        let platform = game.install.platform.as_deref().filter(|x| !x.trim().is_empty());
         let prefix = find_prefix(&root.path, &game.title, platform, &game.app_name);
         out.entry(official_title).or_default().insert(LauncherGame {
-            install_dir: game.folder_name,
+            install_dir: game.folder_name.filter(|x| !x.raw().trim().is_empty()),
             prefix,
             platform: platform.map(Os::from),
         });
@@ -135,6 +135,38 @@ mod tests {
                 }],
             },
             games,
+        );
+    }
+
+    #[test]
+    fn scan_ignores_empty_folder_name_and_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_path = StrictPath::from(tmp.path());
+        let library_file = root_path.joined(library::PATH);
+        library_file.create_parent_dir().unwrap();
+        library_file
+            .write_with_content(
+                r#"{
+                    "games": [{
+                        "app_name": "app-1",
+                        "title": "game-1",
+                        "install": { "platform": "  " },
+                        "folder_name": ""
+                    }]
+                }"#,
+            )
+            .unwrap();
+
+        let root = root::Heroic { path: root_path };
+        assert_eq!(
+            hash_map! {
+                "game-1".to_string(): hash_set![LauncherGame {
+                    install_dir: None,
+                    prefix: None,
+                    platform: None,
+                }],
+            },
+            scan(&root, &title_finder()),
         );
     }
 }

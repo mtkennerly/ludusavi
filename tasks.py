@@ -223,7 +223,7 @@ def release(ctx):
 
 
 @task
-def release_flatpak(ctx, target="/git/com.github.mtkennerly.ludusavi"):
+def release_flatpak(ctx, target="/dev/com.github.mtkennerly.ludusavi"):
     target = Path(target)
     spec = target / "com.github.mtkennerly.ludusavi.yaml"
     version = get_version()
@@ -246,7 +246,7 @@ def release_flatpak(ctx, target="/git/com.github.mtkennerly.ludusavi"):
 
 
 @task
-def release_winget(ctx, target="/git/_forks/winget-pkgs"):
+def release_winget(ctx, target="/dev/_forks/winget-pkgs"):
     target = Path(target)
     version = get_version()
     changelog = textwrap.indent(latest_changelog(), "  ")

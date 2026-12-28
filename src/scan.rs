@@ -100,7 +100,16 @@ pub fn game_file_target(
                     RedirectKind::Bidirectional => (&redirect.target, &redirect.source),
                 },
             };
-            redirected = redirected.replace(source, target);
+            let candidate = redirected.replace(source, target);
+            if candidate.split_drive().is_some() {
+                redirected = candidate;
+            } else {
+                log::warn!(
+                    "Ignoring redirect producing relative path: {:?} -> {:?}",
+                    redirected,
+                    candidate
+                );
+            }
         }
     }
 
@@ -313,9 +322,9 @@ pub fn parse_paths(
         Store::Steam => {
             if let Some(steam_shortcut) = steam_shortcut
                 && let Some(start_dir) = &steam_shortcut.start_dir
-                && let Ok(start_dir) = start_dir.interpret()
+                && start_dir.interpret().is_ok()
             {
-                add_path!(path.replace(p::BASE, &start_dir));
+                add_path!(path.replace(p::BASE, &start_dir.globbable()));
             }
 
             if Os::HOST == Os::Linux {
@@ -324,8 +333,8 @@ pub fn parse_paths(
                     add_path!(
                         path.replace(p::STORE_USER_ID, "*")
                             .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                            .replace(p::XDG_DATA, &format!("{}../../.local/share", root_globbable))
-                            .replace(p::XDG_CONFIG, &format!("{}../../.config", root_globbable))
+                            .replace(p::XDG_DATA, &format!("{}/../../.local/share", root_globbable))
+                            .replace(p::XDG_CONFIG, &format!("{}/../../.config", root_globbable))
                     );
                 }
 
@@ -875,25 +884,26 @@ pub fn scan_game_for_backup(
     }
 
     // Mark removed files.
-    let current_files: Vec<_> = found_files
+    let path_key = |path: &StrictPath| path.interpret().unwrap_or_else(|_| path.render());
+    let current_files: HashSet<_> = found_files
         .iter()
-        .map(|(scan_key, x)| x.redirected.as_ref().unwrap_or(scan_key).interpret())
+        .map(|(scan_key, x)| path_key(x.redirected.as_ref().unwrap_or(scan_key)))
         .collect();
     // But if a file is only "removed" because now it has a redirect,
     // then the removal isn't very interesting
     // and would lead to duplicate hash keys during reporting.
-    let current_files_with_redirects: Vec<_> = found_files
+    let current_files_with_redirects: HashSet<_> = found_files
         .iter()
         .filter(|(_, x)| x.redirected.is_some())
-        .map(|(scan_key, _)| scan_key.interpret())
+        .map(|(scan_key, _)| path_key(scan_key))
         .collect();
     for (previous_original, previous_effective) in previous_files_for_removal {
-        let original_interpreted = previous_original.interpret();
-        let effective_interpreted = previous_effective.interpret();
-        if !current_files.contains(&effective_interpreted)
-            && !current_files_with_redirects.contains(&effective_interpreted)
-            && !current_files.contains(&original_interpreted)
-            && !current_files_with_redirects.contains(&original_interpreted)
+        let original_key = path_key(previous_original);
+        let effective_key = path_key(previous_effective);
+        if !current_files.contains(&effective_key)
+            && !current_files_with_redirects.contains(&effective_key)
+            && !current_files.contains(&original_key)
+            && !current_files_with_redirects.contains(&original_key)
         {
             found_files.insert(
                 previous_effective.to_owned(),
@@ -3429,7 +3439,7 @@ mod tests {
         // Steam Flatpak root expansion.
         let steam_root = Root::new(format!("/home/user/{}", root::Steam::FLATPAK_SUFFIX), Store::Steam);
         let steam_glob = steam_root.path().globbable();
-        let steam_data = parsed_raw(parse_paths(
+        let steam_data_parsed = parse_paths(
             "<xdgData>/game/save.dat",
             &entry,
             &steam_root,
@@ -3439,9 +3449,16 @@ mod tests {
             &manifest_dir,
             None,
             Os::Linux,
-        ));
-        assert!(steam_data.contains(&(format!("{steam_glob}../../.local/share/game/save.dat"), true)));
-        let steam_config = parsed_raw(parse_paths(
+        );
+        let steam_data = parsed_raw(steam_data_parsed.clone());
+        assert!(steam_data.contains(&(format!("{steam_glob}/../../.local/share/game/save.dat"), true)));
+        assert!(
+            steam_data_parsed
+                .iter()
+                .any(|(path, _)| path.render()
+                    == "/home/user/.var/app/com.valvesoftware.Steam/.local/share/game/save.dat")
+        );
+        let steam_config_parsed = parse_paths(
             "<xdgConfig>/game/cfg.ini",
             &entry,
             &steam_root,
@@ -3451,8 +3468,14 @@ mod tests {
             &manifest_dir,
             None,
             Os::Linux,
-        ));
-        assert!(steam_config.contains(&(format!("{steam_glob}../../.config/game/cfg.ini"), true)));
+        );
+        let steam_config = parsed_raw(steam_config_parsed.clone());
+        assert!(steam_config.contains(&(format!("{steam_glob}/../../.config/game/cfg.ini"), true)));
+        assert!(
+            steam_config_parsed
+                .iter()
+                .any(|(path, _)| path.render() == "/home/user/.var/app/com.valvesoftware.Steam/.config/game/cfg.ini")
+        );
 
         // Default XDG fallback + game Flatpak ID under host home and Store::OtherHome.
         let other_home = Root::new("/alt-home", Store::OtherHome);
@@ -3490,8 +3513,10 @@ mod tests {
     #[test]
     fn parse_paths_steam_shortcut_start_dir() {
         let tmp = tempfile::tempdir().unwrap();
-        let start_dir = StrictPath::from(tmp.path());
-        let interpreted = start_dir.interpret().unwrap();
+        let bracketed_dir = tmp.path().join("Game [1]");
+        std::fs::create_dir_all(&bracketed_dir).unwrap();
+        let start_dir = StrictPath::from(bracketed_dir.as_path());
+        let expected_glob = start_dir.globbable();
         let shortcut = SteamShortcut {
             id: 999,
             start_dir: Some(start_dir),
@@ -3514,7 +3539,8 @@ mod tests {
             Some(&shortcut),
             Os::Windows,
         ));
-        assert!(with_shortcut.contains(&(format!("{interpreted}/save.dat"), false)));
+        assert!(with_shortcut.contains(&(format!("{expected_glob}/save.dat"), false)));
+        assert!(expected_glob.contains("[[]1[]]"));
 
         let without_shortcut = parsed_raw(parse_paths(
             "<base>/save.dat",
@@ -4339,5 +4365,91 @@ mod tests {
                 None
             )
         );
+    }
+
+    #[test]
+    fn game_file_target_ignores_redirect_producing_relative_path() {
+        let original = StrictPath::new("/saves/game/slot1.dat");
+        let redirects = vec![RedirectConfig {
+            kind: RedirectKind::Backup,
+            source: StrictPath::new("/saves"),
+            target: StrictPath::new("relative/saves"),
+        }];
+
+        assert_eq!(
+            None,
+            game_file_target(&original, &redirects, false, ScanKind::Backup, None, None),
+        );
+    }
+
+    #[test]
+    fn scan_game_for_backup_detects_removed_file_with_cross_os_redirect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let save_dir = StrictPath::from(tmp.path().join("saves"));
+        let keep_file = save_dir.joined("keep.dat");
+        keep_file.create_parent_dir().unwrap();
+        keep_file.write_with_content("keep").unwrap();
+
+        let cross_os_target = if Os::HOST == Os::Windows {
+            StrictPath::new("/home/deck/saves")
+        } else {
+            StrictPath::new("C:/Users/Deck/saves")
+        };
+        let redirects = vec![RedirectConfig {
+            kind: RedirectKind::Backup,
+            source: save_dir.clone(),
+            target: cross_os_target.clone(),
+        }];
+
+        let previous = LatestBackup {
+            scan: ScanInfo {
+                game_name: s("game"),
+                found_files: hash_map! {
+                    StrictPath::new("/backup/keep.dat"): ScannedFile {
+                        size: 4,
+                        hash: keep_file.sha1(),
+                        original_path: Some(cross_os_target.joined("keep.dat")),
+                        ..Default::default()
+                    },
+                    StrictPath::new("/backup/deleted.dat"): ScannedFile {
+                        size: 7,
+                        hash: s("deleted-hash"),
+                        original_path: Some(cross_os_target.joined("deleted.dat")),
+                        ..Default::default()
+                    },
+                },
+                ..Default::default()
+            },
+            when: chrono::Utc::now(),
+            registry_content: None,
+        };
+
+        let game = Game {
+            files: btree_map! {
+                save_dir.joined("*").render(): GameFileEntry::default(),
+            },
+            ..Default::default()
+        };
+
+        let scan = scan_game_for_backup(
+            &game,
+            "game",
+            &[],
+            &StrictPath::from(tmp.path()),
+            &Launchers::default(),
+            &BackupFilter::default(),
+            None,
+            &ToggledPaths::default(),
+            &ToggledRegistry::default(),
+            Some(&previous),
+            &redirects,
+            false,
+            &SteamShortcuts::default(),
+            false,
+        );
+
+        let removed = scan.found_files.get(&cross_os_target.joined("deleted.dat"));
+        assert!(removed.is_some_and(|file| file.change == ScanChange::Removed));
+        assert_eq!(ScanChange::Different, scan.overall_change());
     }
 }
