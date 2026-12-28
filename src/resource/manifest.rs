@@ -981,6 +981,9 @@ impl Manifest {
                 if standard.id.flatpak.is_none() {
                     standard.id.flatpak = game.id.flatpak;
                 }
+                if standard.id.lutris.is_none() {
+                    standard.id.lutris = game.id.lutris;
+                }
                 standard.id.gog_extra.extend(game.id.gog_extra);
                 standard.id.steam_extra.extend(game.id.steam_extra);
 
@@ -1527,8 +1530,10 @@ game:
             expanded: false,
         };
 
-        let mut config = Config::default();
-        config.custom_games = vec![custom];
+        let config = Config {
+            custom_games: vec![custom],
+            ..Default::default()
+        };
 
         let mut manifest = Manifest::default();
         manifest.add_custom_games(&config);
@@ -1589,8 +1594,10 @@ game:
             expanded: false,
         };
 
-        let mut config = Config::default();
-        config.custom_games = vec![custom, ignored];
+        let config = Config {
+            custom_games: vec![custom, ignored],
+            ..Default::default()
+        };
 
         let mut manifest = Manifest::load_from_string(
             r#"
@@ -2027,7 +2034,7 @@ game:
             integration: Integration::Override,
         }];
 
-        let mut manifest = Manifest::load_from_string(
+        let manifest = Manifest::load_from_string(
             r#"
             game:
               files:
@@ -2037,6 +2044,33 @@ game:
             "#,
         )
         .unwrap();
+        let mut extend_manifest = manifest.clone();
+        extend_manifest
+            .0
+            .get_mut("game")
+            .unwrap()
+            .sources
+            .insert(Source::Primary);
+        let extend_secondary = dir.path().join("extend-secondary.yaml");
+        std::fs::write(
+            &extend_secondary,
+            r#"
+            game:
+              id:
+                lutris: my-lutris-slug
+            "#,
+        )
+        .unwrap();
+        let mut extend_config = Config::default();
+        extend_config.manifest.secondary = vec![SecondaryManifestConfig::Local {
+            path: StrictPath::from(extend_secondary.as_path()),
+            enable: true,
+            integration: Integration::Extend,
+        }];
+        extend_manifest.load_secondary_manifests(&extend_config);
+        assert_eq!(Some("my-lutris-slug".to_string()), extend_manifest.0["game"].id.lutris);
+
+        let mut manifest = manifest;
         manifest.0.get_mut("game").unwrap().sources.insert(Source::Primary);
 
         manifest.load_secondary_manifests(&config);

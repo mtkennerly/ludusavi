@@ -500,21 +500,18 @@ impl Modal {
                 changes, page, state, ..
             } => {
                 if !changes.is_empty() || !state.idle() {
+                    let max_page = Self::max_cloud_change_page(changes.len());
                     col = col
-                        .push_if(!state.idle(), || {
+                        .push(
                             Row::new()
                                 .spacing(20)
                                 .align_y(Alignment::Center)
                                 .push(text(TRANSLATOR.change_count_label(changes.len())))
-                                .push_if(changes.is_empty(), || text(TRANSLATOR.loading()))
+                                .push_if(!state.idle() && changes.is_empty(), || text(TRANSLATOR.loading()))
                                 .push(Space::new().width(Length::Fill))
                                 .push(button::previous_page(Message::ModalChangePage, *page))
-                                .push(button::next_page(
-                                    Message::ModalChangePage,
-                                    *page,
-                                    changes.len() / CHANGES_PER_PAGE,
-                                ))
-                        })
+                                .push(button::next_page(Message::ModalChangePage, *page, max_page)),
+                        )
                         .push(
                             changes
                                 .iter()
@@ -836,6 +833,10 @@ impl Modal {
 
             area
         })
+    }
+
+    fn max_cloud_change_page(change_count: usize) -> usize {
+        change_count.saturating_sub(1) / CHANGES_PER_PAGE
     }
 }
 
@@ -1334,5 +1335,15 @@ mod tests {
         let mut other = Modal::ActiveScanGames;
         other.set_page(5);
         assert_eq!(other, Modal::ActiveScanGames);
+    }
+
+    #[test]
+    fn max_cloud_change_page_handles_page_boundaries() {
+        assert_eq!(0, Modal::max_cloud_change_page(0));
+        assert_eq!(0, Modal::max_cloud_change_page(1));
+        assert_eq!(0, Modal::max_cloud_change_page(CHANGES_PER_PAGE));
+        assert_eq!(1, Modal::max_cloud_change_page(CHANGES_PER_PAGE + 1));
+        assert_eq!(1, Modal::max_cloud_change_page(CHANGES_PER_PAGE * 2));
+        assert_eq!(2, Modal::max_cloud_change_page(CHANGES_PER_PAGE * 2 + 1));
     }
 }

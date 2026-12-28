@@ -1,38 +1,34 @@
 ---
-$schema: "http://json-schema.org/draft-07/schema#"
+$schema: "https://json-schema.org/draft/2020-12/schema"
 title: ApiOutput
 description: "General output used by commands in `--api` mode"
 type: object
-required:
-  - games
 properties:
   cloud:
-    description: "Each key is the path of a file relative to the cloud folder. Populated by the `cloud` commands."
+    description: "Each key is the path of a file relative to the cloud folder.\nPopulated by the `cloud` commands."
     type: object
     additionalProperties:
-      $ref: "#/definitions/CloudEntry"
+      $ref: "#/$defs/CloudEntry"
   errors:
     description: Any errors.
     anyOf:
-      - $ref: "#/definitions/ApiErrors"
+      - $ref: "#/$defs/ApiErrors"
       - type: "null"
   games:
     description: Each key is the name of a game.
     type: object
     additionalProperties:
-      $ref: "#/definitions/ApiGame"
+      $ref: "#/$defs/ApiGame"
   overall:
     description: "Overall stats, populated by the `backup` and `restore` commands."
     anyOf:
-      - $ref: "#/definitions/OperationStatus"
+      - $ref: "#/$defs/OperationStatus"
       - type: "null"
-definitions:
+required:
+  - games
+$defs:
   ApiBackup:
     type: object
-    required:
-      - locked
-      - name
-      - when
     properties:
       comment:
         type:
@@ -44,11 +40,15 @@ definitions:
         type: string
       os:
         anyOf:
-          - $ref: "#/definitions/Os"
+          - $ref: "#/$defs/Os"
           - type: "null"
       when:
         type: string
         format: date-time
+    required:
+      - name
+      - when
+      - locked
   ApiDump:
     type: object
     properties:
@@ -61,14 +61,14 @@ definitions:
     type: object
     properties:
       cloudConflict:
-        description: "When this field is present, Ludusavi could not automatically synchronize with the cloud because of conflicting data."
+        description: "When this field is present,\nLudusavi could not automatically synchronize with the cloud because of conflicting data."
         anyOf:
-          - $ref: "#/definitions/CloudConflict"
+          - $ref: "#/$defs/CloudConflict"
           - type: "null"
       cloudSyncFailed:
-        description: "When this field is present, Ludusavi tried and failed to automatically synchronize with the cloud."
+        description: "When this field is present,\nLudusavi tried and failed to automatically synchronize with the cloud."
         anyOf:
-          - $ref: "#/definitions/CloudSyncFailed"
+          - $ref: "#/$defs/CloudSyncFailed"
           - type: "null"
       someGamesFailed:
         description: Whether any games failed.
@@ -84,22 +84,15 @@ definitions:
           type: string
   ApiFile:
     type: object
-    required:
-      - bytes
-      - change
-      - duplicatedBy
-      - failed
-      - ignored
     properties:
       bytes:
         description: Size of the file.
         type: integer
         format: uint64
-        minimum: 0.0
+        minimum: 0
       change:
-        description: How this item compares to its previous backup (if doing a new backup) or how its previous backup compares to the current system state (if doing a restore).
-        allOf:
-          - $ref: "#/definitions/ScanChange"
+        description: "How this item compares to its previous backup (if doing a new backup)\nor how its previous backup compares to the current system state (if doing a restore)."
+        $ref: "#/$defs/ScanChange"
       duplicatedBy:
         description: Any other games that also have the same file path.
         type: array
@@ -108,7 +101,7 @@ definitions:
         uniqueItems: true
       error:
         anyOf:
-          - $ref: "#/definitions/SaveError"
+          - $ref: "#/$defs/SaveError"
           - type: "null"
       failed:
         description: Whether this entry failed to process.
@@ -117,82 +110,97 @@ definitions:
         description: Whether this entry was ignored.
         type: boolean
       originalPath:
-        description: "If the file was restored to a redirected location, then this is its original path."
+        description: "If the file was restored to a\nredirected location, then this is its original path."
         type:
           - string
           - "null"
       redirectedPath:
-        description: "If the file was backed up to a redirected location, then this is its location within the backup."
+        description: "If the file was backed up to a redirected location,\nthen this is its location within the backup."
         type:
           - string
           - "null"
+      tags:
+        description: "Manifest tags describing the kind of data, such as `save` or `config`.\nOnly set when backing up, since the tags come from the manifest."
+        type: array
+        items:
+          $ref: "#/$defs/Tag"
+        uniqueItems: true
+    required:
+      - failed
+      - ignored
+      - change
+      - bytes
+      - duplicatedBy
+      - tags
   ApiGame:
     anyOf:
       - description: "Used by the `backup` and `restore` commands."
         type: object
-        required:
-          - change
-          - decision
-          - dump
-          - files
-          - registry
         properties:
           change:
-            description: How this game compares to its previous backup (if doing a new backup) or how its previous backup compares to the current system state (if doing a restore).
-            allOf:
-              - $ref: "#/definitions/ScanChange"
+            description: "How this game compares to its previous backup (if doing a new backup)\nor how its previous backup compares to the current system state (if doing a restore)."
+            $ref: "#/$defs/ScanChange"
           decision:
             description: How Ludusavi decided to handle this game.
-            allOf:
-              - $ref: "#/definitions/OperationStepDecision"
+            $ref: "#/$defs/OperationStepDecision"
           dump:
             description: Raw data.
-            allOf:
-              - $ref: "#/definitions/ApiDump"
+            $ref: "#/$defs/ApiDump"
+          failed:
+            description: Whether this game failed to process.
+            type: boolean
           files:
             description: Each key is a file path.
             type: object
             additionalProperties:
-              $ref: "#/definitions/ApiFile"
+              $ref: "#/$defs/ApiFile"
           registry:
             description: Each key is a registry path.
             type: object
             additionalProperties:
-              $ref: "#/definitions/ApiRegistry"
+              $ref: "#/$defs/ApiRegistry"
+        required:
+          - decision
+          - change
+          - failed
+          - files
+          - registry
+          - dump
       - description: "Used by the `backups` command."
         type: object
-        required:
-          - backupPath
-          - backups
         properties:
           backupPath:
             type: string
           backups:
             type: array
             items:
-              $ref: "#/definitions/ApiBackup"
+              $ref: "#/$defs/ApiBackup"
+        required:
+          - backupPath
+          - backups
+      - description: "Used by the `validate` command."
+        type: object
+        properties:
+          valid:
+            description: Whether the backup is valid.
+            type: boolean
+        required:
+          - valid
       - description: "Used by the `find` command."
         type: object
         properties:
           score:
-            description: "How well the title matches the query. Range: 0.0 to 1.0 (higher is better)."
+            description: "How well the title matches the query.\nRange: 0.0 to 1.0 (higher is better)."
             type:
               - number
               - "null"
             format: double
   ApiRegistry:
     type: object
-    required:
-      - change
-      - duplicatedBy
-      - failed
-      - ignored
-      - values
     properties:
       change:
-        description: How this item compares to its previous backup (if doing a new backup) or how its previous backup compares to the current system state (if doing a restore).
-        allOf:
-          - $ref: "#/definitions/ScanChange"
+        description: "How this item compares to its previous backup (if doing a new backup)\nor how its previous backup compares to the current system state (if doing a restore)."
+        $ref: "#/$defs/ScanChange"
       duplicatedBy:
         description: Any other games that also have the same registry path.
         type: array
@@ -201,7 +209,7 @@ definitions:
         uniqueItems: true
       error:
         anyOf:
-          - $ref: "#/definitions/SaveError"
+          - $ref: "#/$defs/SaveError"
           - type: "null"
       failed:
         description: Whether this entry failed to process.
@@ -213,18 +221,19 @@ definitions:
         description: Any registry values inside of the registry key.
         type: object
         additionalProperties:
-          $ref: "#/definitions/ApiRegistryValue"
-  ApiRegistryValue:
-    type: object
+          $ref: "#/$defs/ApiRegistryValue"
     required:
+      - failed
+      - ignored
       - change
       - duplicatedBy
-      - ignored
+      - values
+  ApiRegistryValue:
+    type: object
     properties:
       change:
-        description: How this item compares to its previous backup (if doing a new backup) or how its previous backup compares to the current system state (if doing a restore).
-        allOf:
-          - $ref: "#/definitions/ScanChange"
+        description: "How this item compares to its previous backup (if doing a new backup)\nor how its previous backup compares to the current system state (if doing a restore)."
+        $ref: "#/$defs/ScanChange"
       duplicatedBy:
         description: Any other games that also have the same registry key+value.
         type: array
@@ -234,52 +243,54 @@ definitions:
       ignored:
         description: Whether this entry was ignored.
         type: boolean
+    required:
+      - ignored
+      - change
+      - duplicatedBy
   CloudConflict:
     type: object
   CloudEntry:
     type: object
-    required:
-      - change
     properties:
       change:
-        description: How this file compares to the cloud version (if doing an upload) or the local version (if doing a download).
-        allOf:
-          - $ref: "#/definitions/ScanChange"
+        description: "How this file compares to the cloud version (if doing an upload)\nor the local version (if doing a download)."
+        $ref: "#/$defs/ScanChange"
+    required:
+      - change
   CloudSyncFailed:
     type: object
   OperationStatus:
     type: object
-    required:
-      - changedGames
-      - processedBytes
-      - processedGames
-      - totalBytes
-      - totalGames
     properties:
       changedGames:
         description: "Total count of `new`, `same`, and `different` games."
-        allOf:
-          - $ref: "#/definitions/ScanChangeCount"
+        $ref: "#/$defs/ScanChangeCount"
       processedBytes:
-        description: "How many bytes were processed. This excludes ignored, failed, and cancelled games."
+        description: "How many bytes were processed.\nThis excludes ignored, failed, and cancelled games."
         type: integer
         format: uint64
-        minimum: 0.0
+        minimum: 0
       processedGames:
-        description: "How many games were processed. This excludes ignored, failed, and cancelled games."
+        description: "How many games were processed.\nThis excludes ignored, failed, and cancelled games."
         type: integer
         format: uint
-        minimum: 0.0
+        minimum: 0
       totalBytes:
         description: How many bytes are used by files associated with found games.
         type: integer
         format: uint64
-        minimum: 0.0
+        minimum: 0
       totalGames:
         description: How many games were found.
         type: integer
         format: uint
-        minimum: 0.0
+        minimum: 0
+    required:
+      - totalGames
+      - totalBytes
+      - processedGames
+      - processedBytes
+      - changedGames
   OperationStepDecision:
     type: string
     enum:
@@ -295,12 +306,12 @@ definitions:
       - other
   SaveError:
     type: object
-    required:
-      - message
     properties:
       message:
         description: "If the entry failed, then this explains why."
         type: string
+    required:
+      - message
   ScanChange:
     type: string
     enum:
@@ -311,20 +322,26 @@ definitions:
       - Unknown
   ScanChangeCount:
     type: object
-    required:
-      - different
-      - new
-      - same
     properties:
       different:
         type: integer
         format: uint
-        minimum: 0.0
+        minimum: 0
       new:
         type: integer
         format: uint
-        minimum: 0.0
+        minimum: 0
       same:
         type: integer
         format: uint
-        minimum: 0.0
+        minimum: 0
+    required:
+      - new
+      - different
+      - same
+  Tag:
+    type: string
+    enum:
+      - save
+      - config
+      - other

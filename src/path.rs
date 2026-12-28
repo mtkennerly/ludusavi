@@ -250,8 +250,8 @@ impl StrictPath {
         self.invalidate_cache();
     }
 
-    pub fn cwd() -> Self {
-        Self::from(std::env::current_dir().unwrap())
+    pub fn cwd() -> std::io::Result<Self> {
+        Ok(Self::from(std::env::current_dir()?))
     }
 
     pub fn reset(&mut self, raw: String) {
@@ -727,17 +727,56 @@ impl StrictPath {
     }
 
     pub fn remove(&self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.is_file() {
-            std::fs::remove_file(self.as_std_path_buf()?)?;
-        } else if self.is_dir() {
-            std::fs::remove_dir_all(self.as_std_path_buf()?)?;
+        let path = self
+            .access()
+            .map_err(|_| std::io::Error::other(format!("Cannot access path: {:?}", self)))?;
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::FileTypeExt;
+                if file_type.is_symlink_dir() {
+                    std::fs::remove_dir(&path)?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            std::fs::remove_file(&path)?;
+        } else if metadata.is_dir() {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    std::fs::remove_dir(&path)?;
+                } else {
+                    std::fs::remove_dir_all(&path)?;
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            std::fs::remove_dir_all(&path)?;
+        } else if metadata.is_file() {
+            std::fs::remove_file(&path)?;
         }
+        self.invalidate_cache();
         Ok(())
     }
 
     pub fn joined(&self, other: impl AsRef<str>) -> Self {
+        let raw = if self.raw.starts_with(r"\\?\") || self.raw.starts_with(r"\\.\") {
+            format!("{}/{}", self.raw, other.as_ref().replace('\\', "/"))
+        } else {
+            format!("{}/{}", self.raw, other.as_ref()).replace('\\', "/")
+        };
         Self {
-            raw: format!("{}/{}", self.raw, other.as_ref()).replace('\\', "/"),
+            raw,
             basis: self.basis.clone(),
             canonical: Arc::new(Mutex::new(None)),
         }
@@ -1063,23 +1102,19 @@ impl StrictPath {
         Ok(())
     }
 
-    /// This splits a path into a drive (e.g., `C:` or `\\?\D:`) and the remainder.
-    /// This is only used during backups to record drives in mapping.yaml,
-    /// so relative paths should have already been filtered out.
-    pub fn split_drive(&self) -> (String, String) {
+    /// This splits a path into a drive (e.g., `C:` or `\\?\D:`) and the remainder,
+    /// returning `None` if the path has no drive/root (e.g., a relative path).
+    pub fn split_drive(&self) -> Option<(String, String)> {
         match self.analyze() {
             Analysis {
                 drive: Some(Drive::Root),
                 parts,
-            } => ("".to_string(), parts.join("/")),
+            } => Some(("".to_string(), parts.join("/"))),
             Analysis {
                 drive: Some(Drive::Windows(id)),
                 parts,
-            } => (id, parts.join("/")),
-            Analysis { drive: None, .. } => {
-                log::error!("Unreachable state: unable to split drive of path: {}", self.raw);
-                unreachable!()
-            }
+            } => Some((id, parts.join("/"))),
+            Analysis { drive: None, .. } => None,
         }
     }
 
@@ -1669,12 +1704,24 @@ mod tests {
 
         #[test]
         fn can_split_drive_for_windows_path() {
-            assert_eq!((s("C:"), s("foo/bar")), StrictPath::new(s("C:/foo/bar")).split_drive());
+            assert_eq!(
+                Some((s("C:"), s("foo/bar"))),
+                StrictPath::new(s("C:/foo/bar")).split_drive()
+            );
         }
 
         #[test]
         fn can_split_drive_for_nonwindows_path() {
-            assert_eq!((s(""), s("foo/bar")), StrictPath::new(s("/foo/bar")).split_drive());
+            assert_eq!(
+                Some((s(""), s("foo/bar"))),
+                StrictPath::new(s("/foo/bar")).split_drive()
+            );
+        }
+
+        #[test]
+        fn split_drive_returns_none_for_relative_path() {
+            assert_eq!(None, StrictPath::new(s("foo/bar")).split_drive());
+            assert_eq!(None, StrictPath::new(s("")).split_drive());
         }
 
         #[test]
@@ -2144,6 +2191,55 @@ mod tests {
 
             let missing = StrictPath::from(tmp.path().join("does-not-exist"));
             missing.remove().unwrap();
+
+            #[cfg(unix)]
+            {
+                let target_file = tmp.path().join("target.txt");
+                std::fs::write(&target_file, b"keep-file").unwrap();
+                let link_file = tmp.path().join("link-to-file");
+                std::os::unix::fs::symlink(&target_file, &link_file).unwrap();
+                StrictPath::from(link_file.as_path()).remove().unwrap();
+                assert!(std::fs::symlink_metadata(&link_file).is_err());
+                assert_eq!(b"keep-file", std::fs::read(&target_file).unwrap().as_slice());
+
+                let target_dir = tmp.path().join("target-dir");
+                std::fs::create_dir_all(&target_dir).unwrap();
+                std::fs::write(target_dir.join("inside.txt"), b"keep-dir").unwrap();
+                let link_dir = tmp.path().join("link-to-dir");
+                std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+                StrictPath::from(link_dir.as_path()).remove().unwrap();
+                assert!(std::fs::symlink_metadata(&link_dir).is_err());
+                assert_eq!(
+                    b"keep-dir",
+                    std::fs::read(target_dir.join("inside.txt")).unwrap().as_slice()
+                );
+
+                let broken_link = tmp.path().join("broken-link");
+                std::os::unix::fs::symlink(tmp.path().join("nonexistent"), &broken_link).unwrap();
+                StrictPath::from(broken_link.as_path()).remove().unwrap();
+                assert!(std::fs::symlink_metadata(&broken_link).is_err());
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let target_dir = tmp.path().join("target-dir");
+                std::fs::create_dir_all(&target_dir).unwrap();
+                std::fs::write(target_dir.join("inside.txt"), b"keep-dir").unwrap();
+                let junction = tmp.path().join("junction-dir");
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&junction)
+                    .arg(&target_dir)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                StrictPath::from(junction.as_path()).remove().unwrap();
+                assert!(std::fs::symlink_metadata(&junction).is_err());
+                assert_eq!(
+                    b"keep-dir",
+                    std::fs::read(target_dir.join("inside.txt")).unwrap().as_slice()
+                );
+            }
         }
 
         #[test]
@@ -2288,6 +2384,19 @@ mod tests {
                 path.access_windows()
             );
             assert_eq!(Err(StrictPathError::Unsupported), path.access_nonwindows());
+
+            let joined = StrictPath::from(r"\\?\UNC\server\share")
+                .joined("foo")
+                .joined(r"bar\baz");
+            assert_eq!(
+                analysis_3(Drive::Windows(r"\\?\UNC\server\share".to_string())),
+                joined.analyze()
+            );
+            assert_eq!(
+                Some((r"\\?\UNC\server\share".to_string(), "foo/bar/baz".to_string())),
+                joined.split_drive()
+            );
+            assert_eq!(r"\\server\share/foo/bar/baz", joined.globbable());
         }
 
         #[test]

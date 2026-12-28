@@ -1,4 +1,59 @@
-## Unreleased
+## v0.32.2 (2026-12-27)
+
+* Fixed:
+  * With the Windows/Wine redirect feature enabled,
+    scanning crashed if the backup folder contained a game no longer in the manifest.
+    ([Contributed by JROtto5](https://github.com/mtkennerly/ludusavi/pull/714))
+  * CLI: Backing up a game that existed in the backup folder
+    but was no longer in the manifest crashed instead of reporting it as unrecognized.
+  * Leaving an empty path in the backup exclusions filter excluded all save files on Linux and macOS.
+  * Creating a differential backup when saves reverted to match the parent full backup was silently skipped,
+    leaving the previous differential as the latest backup.
+  * Restoring Windows `REG_MULTI_SZ` registry values corrupted multi-string entries
+    by writing literal newlines instead of NUL-separated strings.
+  * Removing a symlinked file or folder in the backup directory during cleanup deleted its target
+    instead of only removing the link.
+  * GUI: Closing the app, switching backups, or starting a backup/restore within 1 second
+    of editing a setting or backup comment could discard the unsaved change.
+  * CLI: `ludusavi cloud upload` and `ludusavi cloud download` without explicit games
+    scoped the sync to games in the configured restore path instead of syncing the full folder,
+    and specifying games with `--local` checked the restore path instead of `--local`.
+  * CLI: After resolving a cloud conflict by downloading before a backup or restore,
+    stale pre-download backup metadata was used
+    (which could skip newly downloaded games on restore or bypass downgrade checks on backup).
+  * GUI: Cancelling a backup mid-run still ran the post-backup cloud upload.
+  * GUI: The cloud sync modal hid its change count and pagination controls after finishing,
+    included an empty trailing page, and could stall if another modal opened on top.
+  * CLI: `ludusavi cloud upload --api` and `ludusavi cloud download --api` printed JSON to `stderr` instead of `stdout`.
+  * Configuring an FTP, SMB, or WebDAV cloud remote with a password starting with `-` failed in `rclone obscure`.
+  * On Linux, `<xdgData>` and `<xdgConfig>` paths for Flatpak Steam roots were missing a `/` before `../../`,
+    resolving inside `.steam/` instead of the Flatpak app root.
+  * Symlinked or junctioned game install folders were skipped during generic root scans.
+  * Empty install directory or Wine prefix fields in Lutris, Heroic, and Legendary metadata
+    could expand `<base>` to `/` or override valid Lutris database paths.
+  * On Windows, Epic root auto-detection aborted if a non-manifest or malformed file
+    was present in Epic's manifest directory.
+  * Backup scans with cross-OS backup redirects failed to detect removed files.
+  * For non-Steam games added to Steam as shortcuts,
+    start directories containing glob metacharacters (such as `[` or `]`)
+    were not escaped when expanding `<base>` paths.
+  * Extending a game from a secondary manifest dropped its `id.lutris` field.
+  * CLI: Passing a relative path to `--config` (or an invalid `RUST_LOG` value) crashed on startup.
+  * CLI: `ludusavi wrap --path <dir>` checked existing backups in `config.restore.path` instead of `<dir>`.
+  * CLI: `ludusavi find --restore` failed to match restorable games when queried by an alias.
+  * GUI: Newly appearing directories after switching backups or re-scanning an expanded game could not be collapsed.
+  * GUI: Deleting a row (such as a root, redirect, or custom game entry) while its browse dialog was open
+    crashed when confirming the selection.
+  * A backup redirect with a relative target path (or a `mapping.yaml` with a relative file path)
+    crashed instead of being ignored or reported as invalid.
+  * GUI: Background backup, restore, and validation tasks could hang indefinitely if an unexpected panic occurred.
+
+## v0.32.1 (2026-12-24)
+
+* Fixed:
+  * Compilation failure on Linux when building with `Cargo.lock`.
+
+## v0.32.0 (2026-12-24)
 
 * Added:
   * _Experimental_:
@@ -99,6 +154,13 @@
     Ludusavi could miss some of them.
     This could hide a cloud conflict before a backup, which would then upload anyway.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/695))
+  * Large files that Rclone transferred in several parts (256 MiB and up by default)
+    were missing from the list of changes after a cloud sync.
+    ([Contributed by arturict](https://github.com/mtkennerly/ludusavi/pull/708))
+
+    Other Rclone copy variants (such as unknown-size transfers, server-side copies,
+    or transfers whose destination path differs due to casing or character encoding)
+    are now included as well.
   * On Linux, when a game's path includes a literal `C:` drive,
     it will be mapped to the `drive_c` folder of a Wine prefix being scanned.
   * Wine prefixes configured on custom games that did not already exist in the manifest were ignored on backup.
@@ -177,6 +239,9 @@
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/684))
   * Title normalization now treats `&` and `and` as equivalent when surrounded by spaces.
     ([Contributed by eyJhb](https://github.com/mtkennerly/ludusavi/pull/702))
+  * Updated translations, including partial support for Afrikaans, Greek, and Hungarian,
+    plus experimental support for Hebrew (`he-IL`, via the config file due to RTL display limitations).
+    (Thanks to contributors on the [Crowdin project](https://crowdin.com/project/ludusavi))
 
 ## v0.31.0 (2026-04-04)
 

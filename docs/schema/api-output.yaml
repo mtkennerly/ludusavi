@@ -1,46 +1,45 @@
 ---
-$schema: "http://json-schema.org/draft-07/schema#"
+$schema: "https://json-schema.org/draft/2020-12/schema"
 title: Output
 description: "The full output of the `api` command."
 anyOf:
   - type: object
-    required:
-      - responses
     properties:
       responses:
         description: "Responses to each request, in the same order as the request input."
         type: array
         items:
-          $ref: "#/definitions/Response"
-  - type: object
+          $ref: "#/$defs/Response"
     required:
-      - error
+      - responses
+  - type: object
     properties:
       error:
         description: A top-level error not tied to any particular request.
-        allOf:
-          - $ref: "#/definitions/Error"
-definitions:
+        $ref: "#/$defs/Error"
+    required:
+      - error
+$defs:
   AppUpdate:
     type: object
     properties:
       url:
         description: Release URL to open in browser.
-        default: ""
         type: string
+        default: ""
       version:
         description: New version number.
-        default: ""
         type: string
+        default: ""
   CheckAppUpdate:
     type: object
     properties:
       update:
         description: An available update.
-        default: ~
         anyOf:
-          - $ref: "#/definitions/AppUpdate"
+          - $ref: "#/$defs/AppUpdate"
           - type: "null"
+        default: ~
   EditBackup:
     type: object
   Error:
@@ -48,45 +47,45 @@ definitions:
     properties:
       message:
         description: Human-readable error message.
-        default: ""
         type: string
+        default: ""
   FindTitle:
     type: object
     properties:
       titles:
         description: Any matching titles found.
-        default: []
         type: array
+        default: []
         items:
           type: string
   Response:
     description: A response to an individual request.
     oneOf:
       - type: object
-        required:
-          - error
         properties:
           error:
-            $ref: "#/definitions/Error"
+            $ref: "#/$defs/Error"
         additionalProperties: false
-      - type: object
         required:
-          - findTitle
+          - error
+      - type: object
         properties:
           findTitle:
-            $ref: "#/definitions/FindTitle"
+            $ref: "#/$defs/FindTitle"
         additionalProperties: false
-      - type: object
         required:
-          - checkAppUpdate
+          - findTitle
+      - type: object
         properties:
           checkAppUpdate:
-            $ref: "#/definitions/CheckAppUpdate"
+            $ref: "#/$defs/CheckAppUpdate"
         additionalProperties: false
-      - type: object
         required:
-          - editBackup
+          - checkAppUpdate
+      - type: object
         properties:
           editBackup:
-            $ref: "#/definitions/EditBackup"
+            $ref: "#/$defs/EditBackup"
         additionalProperties: false
+        required:
+          - editBackup
