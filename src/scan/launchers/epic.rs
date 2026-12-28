@@ -49,6 +49,8 @@ mod library {
                 continue;
             };
 
+            // Skip `deleted: true` records rather than removing earlier entries:
+            // an uninstalled game may still have leftover saves or Wine prefixes on disk.
             if game.complete.unwrap_or(true)
                 && !game.deleted.unwrap_or(false)
                 && let Some(id) = &game.item_id
@@ -310,15 +312,22 @@ mod tests {
                 "{\"complete\":true,\"dir\":\"/missing-id\"}\n",
                 "{\"itemId\":\"defaults\",\"dir\":\"/defaults\"}\n",
                 "{\"itemId\":\"valid\",\"complete\":true,\"deleted\":false,\"dir\":\"/valid\",\"platform\":\"Windows\",\"artifactId\":\"art-1\"}\n",
+                "{\"itemId\":\"uninstalled\",\"complete\":true,\"dir\":\"/uninstalled\"}\n",
+                "{\"itemId\":\"uninstalled\",\"deleted\":true}\n",
+                "{\"itemId\":\"reinstalled\",\"complete\":true,\"dir\":\"/old\"}\n",
+                "{\"itemId\":\"reinstalled\",\"deleted\":true}\n",
+                "{\"itemId\":\"reinstalled\",\"complete\":true,\"deleted\":false,\"dir\":\"/new\"}\n",
             ),
         )
         .unwrap();
 
         let loaded = library::load(&StrictPath::from(tmp.path())).unwrap();
-        assert_eq!(2, loaded.len());
+        assert_eq!(4, loaded.len());
         assert!(!loaded.contains_key("header-skipped"));
         assert!(!loaded.contains_key("incomplete"));
         assert!(!loaded.contains_key("deleted"));
+        assert_eq!(Some(StrictPath::new("/uninstalled")), loaded["uninstalled"].dir);
+        assert_eq!(Some(StrictPath::new("/new")), loaded["reinstalled"].dir);
 
         let defaults = &loaded["defaults"];
         assert_eq!(Some(StrictPath::new("/defaults")), defaults.dir);

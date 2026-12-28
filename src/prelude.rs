@@ -244,9 +244,20 @@ fn portable_app_dir(exe: &StrictPath, check_macos_bundle: bool) -> Option<Strict
     portable_app_dir_direct(&resolved, check_macos_bundle)
 }
 
+fn resolve_config_dir(dir: &std::path::Path) -> StrictPath {
+    if dir.is_absolute() {
+        StrictPath::from(dir)
+    } else {
+        StrictPath::relative(
+            dir.to_string_lossy().into_owned(),
+            StrictPath::cwd().ok().map(|x| x.render()),
+        )
+    }
+}
+
 pub fn app_dir() -> StrictPath {
     if let Some(dir) = CONFIG_DIR.lock().unwrap().as_ref() {
-        return StrictPath::from(dir.clone());
+        return resolve_config_dir(dir);
     }
 
     if let Ok(exe) = std::env::current_exe()
@@ -255,7 +266,11 @@ pub fn app_dir() -> StrictPath {
         return dir;
     }
 
-    StrictPath::new(format!("{}/{}", CommonPath::Config.get().unwrap(), APP_DIR_NAME))
+    if let Some(config) = CommonPath::Config.get() {
+        StrictPath::new(format!("{config}/{APP_DIR_NAME}"))
+    } else {
+        StrictPath::relative(APP_DIR_NAME.to_string(), StrictPath::cwd().ok().map(|x| x.render()))
+    }
 }
 
 pub fn filter_map_walkdir(context: &str, e: Result<walkdir::DirEntry, walkdir::Error>) -> Option<walkdir::DirEntry> {
@@ -721,5 +736,12 @@ mod tests {
         assert_eq!("\"unsafe\"", serde_json::to_string(&Security::Unsafe).unwrap());
         assert_eq!(Security::Safe, serde_json::from_str("\"safe\"").unwrap());
         assert_eq!(Security::Unsafe, serde_json::from_str("\"unsafe\"").unwrap());
+    }
+
+    #[test]
+    fn resolve_config_dir_handles_relative_paths() {
+        let resolved = resolve_config_dir(std::path::Path::new("./my-config"));
+        let expected = StrictPath::cwd().unwrap().joined("my-config");
+        assert_eq!(expected.interpret(), resolved.interpret());
     }
 }

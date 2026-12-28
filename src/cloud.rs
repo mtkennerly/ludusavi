@@ -817,7 +817,11 @@ impl Rclone {
     }
 
     fn obscure(&self, credential: &str) -> Result<String, CommandError> {
-        let out = self.run(&["obscure".to_string(), credential.to_string()], &[0], Privacy::Private)?;
+        let out = self.run(
+            &["obscure".to_string(), "--".to_string(), credential.to_string()],
+            &[0],
+            Privacy::Private,
+        )?;
         Ok(out.stdout)
     }
 

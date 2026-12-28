@@ -599,8 +599,8 @@ impl GameLayout {
             if !path.is_absolute() || file.split(['/', '\\']).any(|x| x == "..") {
                 return Err(format!("mapping.yaml: invalid file path: {file}").into());
             }
-            let (drive, _) = path.split_drive();
-            if !self.mapping.drives.values().any(|x| *x == drive) {
+            let drive = path.split_drive().map(|(drive, _)| drive);
+            if !self.mapping.drives.values().any(|x| Some(x) == drive.as_ref()) {
                 return Err(format!("mapping.yaml: no folder for drive of file: {file}").into());
             }
         }
@@ -639,13 +639,23 @@ impl GameLayout {
         let mut files = BTreeMap::new();
         for file in full.files.keys() {
             let original = StrictPath::new(file);
+            let no_drive = || format!("{file}: unable to determine drive");
             let stored = match &mut archive {
                 None => {
-                    let stored = self.mapping.game_file_immutable(&self.path, &original, &full.name);
+                    let stored = self
+                        .mapping
+                        .game_file_immutable(&self.path, &original, &full.name)
+                        .ok_or_else(no_drive)?;
                     check_no_symlinks(&self.path, stored.raw())?;
                     Self::digest_file(&stored)
                 }
-                Some(archive) => Self::digest_zip_member(archive, &self.mapping.game_file_for_zip_immutable(&original)),
+                Some(archive) => {
+                    let stored = self
+                        .mapping
+                        .game_file_for_zip_immutable(&original)
+                        .ok_or_else(no_drive)?;
+                    Self::digest_zip_member(archive, &stored)
+                }
             }
             .map_err(|e| format!("{file}: {e}"))?;
             files.insert(file.clone(), stored);
@@ -783,7 +793,7 @@ mod tests {
         }
 
         fn drives(&self) -> BTreeMap<String, String> {
-            btree_map! { s("drive-0"): self.save.split_drive().0 }
+            btree_map! { s("drive-0"): self.save.split_drive().unwrap().0 }
         }
 
         fn layout(&self) -> GameLayout {
@@ -867,7 +877,9 @@ mod tests {
                 BackupFormat::Simple => {
                     for (file, content) in files {
                         write(
-                            &mapping.game_file_immutable(folder, &StrictPath::new(file), name),
+                            &mapping
+                                .game_file_immutable(folder, &StrictPath::new(file), name)
+                                .unwrap(),
                             content,
                         );
                     }
@@ -878,8 +890,11 @@ mod tests {
                         // Uncompressed, so that tests can find and change the content.
                         let options =
                             zip::write::FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
-                        zip.start_file(mapping.game_file_for_zip_immutable(&StrictPath::new(file)), options)
-                            .unwrap();
+                        zip.start_file(
+                            mapping.game_file_for_zip_immutable(&StrictPath::new(file)).unwrap(),
+                            options,
+                        )
+                        .unwrap();
                         zip.write_all(content.as_bytes()).unwrap();
                     }
                     zip.finish().unwrap();
@@ -1056,7 +1071,8 @@ mod tests {
                     .select(&id("gen-a"))
                     .unwrap()
                     .mapping
-                    .game_file_immutable(&folder, &fx.save, SOLO),
+                    .game_file_immutable(&folder, &fx.save, SOLO)
+                    .unwrap(),
                 BackupFormat::Zip => folder.joined("backup-20260101T000000Z.zip"),
             }
             .as_std_path_buf()
@@ -1120,7 +1136,7 @@ mod tests {
                 let folder = fx.record("gen-a", "content", format);
                 fx.record("gen-b", "sibling", format);
                 let path = match link {
-                    "<save>" => format!("drive-0/{}", fx.save.split_drive().1),
+                    "<save>" => format!("drive-0/{}", fx.save.split_drive().unwrap().1),
                     link => s(link),
                 };
                 let inside = folder.as_std_path_buf().unwrap().join(path);

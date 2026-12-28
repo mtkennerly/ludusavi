@@ -426,6 +426,23 @@ impl Expansion {
         Self(Self::recurse_nodes(nodes))
     }
 
+    pub fn sync(&mut self, nodes: &BTreeMap<TreeNodeKey, FileTreeNode>) {
+        Self::sync_nodes(&mut self.0, nodes);
+    }
+
+    fn sync_nodes(
+        expansion: &mut HashMap<TreeNodeKey, FileTreeStateNode>,
+        nodes: &BTreeMap<TreeNodeKey, FileTreeNode>,
+    ) {
+        for (key, node) in nodes {
+            let state = expansion.entry(key.clone()).or_insert_with(|| FileTreeStateNode {
+                expanded: !node.ignored && node.nodes.len() < 30,
+                nodes: HashMap::new(),
+            });
+            Self::sync_nodes(&mut state.nodes, &node.nodes);
+        }
+    }
+
     fn recurse_nodes(nodes: &BTreeMap<TreeNodeKey, FileTreeNode>) -> HashMap<TreeNodeKey, FileTreeStateNode> {
         let mut expansion = HashMap::<TreeNodeKey, FileTreeStateNode>::new();
 
@@ -493,6 +510,7 @@ impl FileTree {
         scan_kind: ScanKind,
     ) {
         self.nodes = Self::initialize_nodes(scan_info, backup_info, duplicate_detector, config, scan_kind);
+        self.expansion.sync(&self.nodes);
     }
 
     fn initialize_nodes(
@@ -1028,6 +1046,7 @@ mod tests {
             game_name: "Game".to_string(),
             found_files: hash_map! {
                 absolute_path("/small/only.dat"): make_file(5, ScanChange::Same, false),
+                absolute_path("/newly_added/sub/file.dat"): make_file(8, ScanChange::New, false),
             },
             ..Default::default()
         };
@@ -1041,6 +1060,14 @@ mod tests {
         assert!(!tree.nodes.is_empty());
         assert!(!tree.expansion.expanded(&small_keys));
         assert!(tree.expansion.expanded(&large_keys));
+
+        // Newly appearing directories from reset_nodes can be collapsed and re-expanded.
+        let new_dir_keys = vec![root_key.clone(), TreeNodeKey::File("newly_added".to_string())];
+        assert!(tree.expansion.expanded(&new_dir_keys));
+        tree.expand_or_collapse_keys(&new_dir_keys);
+        assert!(!tree.expansion.expanded(&new_dir_keys));
+        tree.expand_or_collapse_keys(&new_dir_keys);
+        assert!(tree.expansion.expanded(&new_dir_keys));
 
         // clear_nodes clears nodes without discarding expansion state.
         tree.clear_nodes();
