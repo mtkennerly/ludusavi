@@ -84,10 +84,14 @@ impl From<&Entry> for Option<winreg::RegValue> {
                 bytes: x.to_reg_value().bytes,
                 vtype: winreg::enums::RegType::REG_EXPAND_SZ,
             }),
-            Entry::MultiSz(x) => Some(winreg::RegValue {
-                bytes: x.to_reg_value().bytes,
-                vtype: winreg::enums::RegType::REG_MULTI_SZ,
-            }),
+            Entry::MultiSz(x) => {
+                let lines: Vec<&str> = if x.is_empty() {
+                    Vec::new()
+                } else {
+                    x.split('\n').collect()
+                };
+                Some(lines.to_reg_value())
+            }
             Entry::Dword(x) => Some(x.to_reg_value()),
             Entry::Qword(x) => Some(x.to_reg_value()),
             Entry::Binary(x) => Some(winreg::RegValue {
@@ -540,7 +544,7 @@ mod tests {
                     s(""): Entry::Sz(s("default-value")),
                     s("sz"): Entry::Sz(s("foo")),
                     s("expandSz"): Entry::ExpandSz(s("%APPDATA%\\baz")),
-                    s("multiSz"): Entry::MultiSz(s("bar")),
+                    s("multiSz"): Entry::MultiSz(s("bar\nbaz")),
                     s("dword"): Entry::Dword(42),
                     s("qword"): Entry::Qword(9001),
                     s("binary"): Entry::Binary(vec![1, 2, 3]),
@@ -567,6 +571,15 @@ mod tests {
             hives.0["HKEY_CURRENT_USER"].0.get(&leaf).cloned(),
             try_read_registry_key("HKEY_CURRENT_USER", &leaf),
         );
+        {
+            let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+            let opened = hkcu.open_subkey(&leaf).unwrap();
+            let raw_multi = opened.get_raw_value("multiSz").unwrap();
+            assert_eq!(winreg::enums::RegType::REG_MULTI_SZ, raw_multi.vtype);
+            assert!(raw_multi.bytes.ends_with(&[0, 0, 0, 0]));
+            let parsed: Vec<String> = opened.get_value("multiSz").unwrap();
+            assert_eq!(vec![s("bar"), s("baz")], parsed);
+        }
 
         // Overwriting an existing value updates it in place.
         let updated = Hives(btree_map! {

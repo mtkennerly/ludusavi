@@ -217,7 +217,11 @@ impl TryFrom<Entry> for regashii::Value {
         match value {
             Entry::Sz(x) => Ok(Value::Sz(x)),
             Entry::ExpandSz(x) => Ok(Value::ExpandSz(x)),
-            Entry::MultiSz(x) => Ok(Value::MultiSz(x.split('\n').map(|x| x.to_string()).collect())),
+            Entry::MultiSz(x) => Ok(Value::MultiSz(if x.is_empty() {
+                vec![]
+            } else {
+                x.split('\n').map(|x| x.to_string()).collect()
+            })),
             Entry::Dword(x) => Ok(Value::Dword(x)),
             Entry::Qword(x) => Ok(Value::Qword(x)),
             Entry::Binary(x) => Ok(Value::Binary(x)),
@@ -674,6 +678,26 @@ HKEY_CURRENT_USER:
                 RegistryItem::new(s(r#"HKCU/fooo"#)),
                 RegistryItem::new(s(r#"HKCU/foo/bar/baz"#)),
             ])
+        );
+    }
+
+    #[test]
+    fn entry_multi_sz_converts_to_and_from_regashii_value() {
+        assert_eq!(
+            Ok(regashii::Value::MultiSz(vec![])),
+            regashii::Value::try_from(Entry::MultiSz(s("")))
+        );
+        assert_eq!(
+            Ok(Entry::MultiSz(s(""))),
+            Entry::try_from(regashii::Value::MultiSz(vec![]))
+        );
+        assert_eq!(
+            Ok(regashii::Value::MultiSz(vec![s("alpha"), s("beta")])),
+            regashii::Value::try_from(Entry::MultiSz(s("alpha\nbeta")))
+        );
+        assert_eq!(
+            Ok(Entry::MultiSz(s("alpha\nbeta"))),
+            Entry::try_from(regashii::Value::MultiSz(vec![s("alpha"), s("beta")]))
         );
     }
 }

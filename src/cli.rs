@@ -294,11 +294,11 @@ fn run_inner(
                 prepare_backup_target(&backup_dir)?;
             }
 
-            let layout = BackupLayout::new(backup_dir.clone());
+            let mut layout = BackupLayout::new(backup_dir.clone());
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
-            let games = match title_finder.evaluate_games(|| manifest.primary_titles(), games) {
+            let games = match title_finder.evaluate_backup_games(|| manifest.primary_titles(), games) {
                 Ok(games) => games,
                 Err(games) => {
                     reporter.trip_unknown_games(games.clone());
@@ -340,7 +340,7 @@ fn run_inner(
                                 Some(direction @ SyncDirection::Download) => {
                                     // We need to download before the new backup
                                     // to keep mapping.yaml in a coherent state.
-                                    if let Err(e) = sync_cloud(
+                                    match sync_cloud(
                                         &config,
                                         &backup_dir,
                                         &config.cloud.path,
@@ -348,17 +348,22 @@ fn run_inner(
                                         Finality::Final,
                                         if games_specified { &games } else { &[] },
                                     ) {
-                                        log::error!(
-                                            "Failed to resolve save conflict pre-backup with direction {direction:?}: {e:?}"
-                                        );
-                                        ui::alert(
-                                            &games,
-                                            gui,
-                                            force && !no_force_cloud_conflict,
-                                            &TRANSLATOR.unable_to_synchronize_with_cloud(),
-                                        )?;
-                                        should_sync_cloud_after = false;
-                                        reporter.trip_cloud_sync_failed();
+                                        Ok(_) => {
+                                            layout = BackupLayout::new(backup_dir.clone());
+                                        }
+                                        Err(e) => {
+                                            log::error!(
+                                                "Failed to resolve save conflict pre-backup with direction {direction:?}: {e:?}"
+                                            );
+                                            ui::alert(
+                                                &games,
+                                                gui,
+                                                force && !no_force_cloud_conflict,
+                                                &TRANSLATOR.unable_to_synchronize_with_cloud(),
+                                            )?;
+                                            should_sync_cloud_after = false;
+                                            reporter.trip_cloud_sync_failed();
+                                        }
                                     }
                                 }
                                 Some(SyncDirection::Upload) => {
@@ -381,7 +386,10 @@ fn run_inner(
 
             let step = |i, name| {
                 log::trace!("step {i} / {}: {name}", games.len());
-                let game = &manifest.0[name];
+                let Some(game) = manifest.0.get(name) else {
+                    log::warn!("[{name}] missing from manifest during backup; skipping");
+                    return None;
+                };
 
                 let wine_ctx = prefix_candidates.for_game(name, &config);
                 let previous = layout.latest_backup(
@@ -602,7 +610,7 @@ fn run_inner(
                 return Ok(());
             }
 
-            let layout = BackupLayout::new(restore_dir.clone());
+            let mut layout = BackupLayout::new(restore_dir.clone());
 
             if backup.is_some() && games.len() != 1 {
                 return Err(Error::CliBackupIdWithMultipleGames);
@@ -610,10 +618,10 @@ fn run_inner(
             let backup_id = backup.as_ref().map(|x| BackupId::Named(x.clone()));
 
             let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+            let mut title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
-            let games = match title_finder.evaluate_games(|| layout.restorable_game_set(), games) {
+            let mut games = match title_finder.evaluate_games(|| layout.restorable_game_set(), games) {
                 Ok(games) => games,
                 Err(games) => {
                     reporter.trip_unknown_games(games.clone());
@@ -621,7 +629,6 @@ fn run_inner(
                     return Err(Error::CliUnrecognizedGames { games });
                 }
             };
-            let prefix_candidates = semantic::PrefixCandidates::scan(&config, &manifest, &title_finder, &games);
 
             let cloud_sync = negatable_flag(
                 cloud_sync && !preview,
@@ -644,7 +651,7 @@ fn run_inner(
                         if !changes.is_empty() {
                             match ui::ask_cloud_conflict(&games, gui, force && !no_force_cloud_conflict, preview)? {
                                 Some(direction) => {
-                                    if let Err(e) = sync_cloud(
+                                    match sync_cloud(
                                         &config,
                                         &restore_dir,
                                         &config.cloud.path,
@@ -652,16 +659,27 @@ fn run_inner(
                                         Finality::Final,
                                         if games_specified { &games } else { &[] },
                                     ) {
-                                        log::error!(
-                                            "Failed to resolve save conflict pre-restore with direction {direction:?}: {e:?}"
-                                        );
-                                        ui::alert(
-                                            &games,
-                                            gui,
-                                            force && !no_force_cloud_conflict,
-                                            &TRANSLATOR.unable_to_synchronize_with_cloud(),
-                                        )?;
-                                        reporter.trip_cloud_sync_failed();
+                                        Ok(_) if direction == SyncDirection::Download => {
+                                            layout = BackupLayout::new(restore_dir.clone());
+                                            title_finder =
+                                                TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                                            if !games_specified {
+                                                games = layout.restorable_game_set().into_iter().collect();
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            log::error!(
+                                                "Failed to resolve save conflict pre-restore with direction {direction:?}: {e:?}"
+                                            );
+                                            ui::alert(
+                                                &games,
+                                                gui,
+                                                force && !no_force_cloud_conflict,
+                                                &TRANSLATOR.unable_to_synchronize_with_cloud(),
+                                            )?;
+                                            reporter.trip_cloud_sync_failed();
+                                        }
                                     }
                                 }
                                 None => {
@@ -675,6 +693,8 @@ fn run_inner(
                     }
                 }
             }
+
+            let prefix_candidates = semantic::PrefixCandidates::scan(&config, &manifest, &title_finder, &games);
 
             let step = |i, name| {
                 log::trace!("step {i} / {}: {name}", games.len());
@@ -1164,14 +1184,12 @@ fn run_inner(
                 let finality = if preview { Finality::Preview } else { Finality::Final };
                 let direction = SyncDirection::Upload;
 
-                let layout = BackupLayout::new(config.restore.path.clone());
                 let games = if games.is_empty() {
-                    layout.restorable_game_set().into_iter().collect()
+                    vec![]
                 } else {
                     let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-                    let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-                    let games = match title_finder.evaluate_games(BTreeSet::new, games) {
-                        Ok(games) => games,
+                    let (games, title_finder) = match resolve_cloud_games(&config, &manifest, &local, games) {
+                        Ok(result) => result,
                         Err(games) => {
                             let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
                             reporter.trip_unknown_games(games.clone());
@@ -1180,7 +1198,7 @@ fn run_inner(
                         }
                     };
                     exit_manifest = Some(manifest);
-                    exit_title_finder = Some(title_finder);
+                    exit_title_finder = title_finder;
                     games
                 };
 
@@ -1214,14 +1232,12 @@ fn run_inner(
                 let finality = if preview { Finality::Preview } else { Finality::Final };
                 let direction = SyncDirection::Download;
 
-                let layout = BackupLayout::new(config.restore.path.clone());
                 let games = if games.is_empty() {
-                    layout.restorable_game_set().into_iter().collect()
+                    vec![]
                 } else {
                     let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-                    let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-                    let games = match title_finder.evaluate_games(BTreeSet::new, games) {
-                        Ok(games) => games,
+                    let (games, title_finder) = match resolve_cloud_games(&config, &manifest, &local, games) {
+                        Ok(result) => result,
                         Err(games) => {
                             let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
                             reporter.trip_unknown_games(games.clone());
@@ -1230,7 +1246,7 @@ fn run_inner(
                         }
                     };
                     exit_manifest = Some(manifest);
-                    exit_title_finder = Some(title_finder);
+                    exit_title_finder = title_finder;
                     games
                 };
 
@@ -1269,7 +1285,8 @@ fn run_inner(
             commands,
         } => {
             let manifest = load_manifest(&config, &mut cache, no_manifest_update, try_manifest_update)?;
-            let layout = BackupLayout::new(config.restore.path.clone());
+            let restore_dir = path.clone().unwrap_or_else(|| config.restore.path.clone());
+            let layout = BackupLayout::new(restore_dir);
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
             let preview = false;
 
@@ -1510,7 +1527,7 @@ fn run_inner(
 
             let layout = BackupLayout::new(backup_dir.clone());
             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-            let games = match title_finder.evaluate_games(|| manifest.primary_titles(), requested) {
+            let games = match title_finder.evaluate_backup_games(|| manifest.primary_titles(), requested) {
                 Ok(games) => games,
                 Err(games) => {
                     return Err(Error::CliUnrecognizedGames { games });
@@ -1640,12 +1657,14 @@ fn run_inner(
                     }
                 }
 
-                let sleep_until = Instant::now() + poll_duration;
-                while Instant::now() < sleep_until {
+                let sleep_until = Instant::now().checked_add(poll_duration);
+                while sleep_until.is_none_or(|until| Instant::now() < until) {
                     if interrupted.load(Ordering::Relaxed) {
                         break;
                     }
-                    let remaining = sleep_until.saturating_duration_since(Instant::now());
+                    let remaining = sleep_until
+                        .map(|until| until.saturating_duration_since(Instant::now()))
+                        .unwrap_or(sleep_step);
                     std::thread::sleep(remaining.min(sleep_step));
                 }
             }
@@ -1730,6 +1749,22 @@ fn cloud_progress_bar() -> ProgressBar {
     let bar = ProgressBar::new(100).with_style(style);
     bar.enable_steady_tick(PROGRESS_BAR_REFRESH_INTERVAL);
     bar
+}
+
+fn resolve_cloud_games(
+    config: &Config,
+    manifest: &Manifest,
+    local: &StrictPath,
+    games: Vec<String>,
+) -> Result<(Vec<String>, Option<TitleFinder>), Vec<String>> {
+    if games.is_empty() {
+        return Ok((vec![], None));
+    }
+
+    let layout = BackupLayout::new(local.clone());
+    let title_finder = TitleFinder::new(config, manifest, layout.restorable_game_set());
+    let games = title_finder.evaluate_games(BTreeSet::new, games)?;
+    Ok((games, Some(title_finder)))
 }
 
 fn sync_cloud(
@@ -1973,6 +2008,53 @@ mod tests {
         assert_eq!(
             vec!["only-lutris".to_string()],
             unrecognized_find_queries(vec![], None, None, Some("only-lutris".to_string())),
+        );
+    }
+
+    #[test]
+    fn resolve_cloud_games_keeps_empty_unscoped_and_uses_local_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let restore_dir = StrictPath::from(tmp.path().join("restore"));
+        let local_dir = StrictPath::from(tmp.path().join("local"));
+
+        restore_dir
+            .joined("RestoreOnlyGame/mapping.yaml")
+            .create_parent_dir()
+            .unwrap();
+        restore_dir
+            .joined("RestoreOnlyGame/mapping.yaml")
+            .write_with_content(
+                "name: RestoreOnlyGame\nbackups:\n  - name: \".\"\n    when: \"2026-01-01T00:00:00Z\"\n",
+            )
+            .unwrap();
+        local_dir
+            .joined("LocalOnlyGame/mapping.yaml")
+            .create_parent_dir()
+            .unwrap();
+        local_dir
+            .joined("LocalOnlyGame/mapping.yaml")
+            .write_with_content("name: LocalOnlyGame\nbackups:\n  - name: \".\"\n    when: \"2026-01-01T00:00:00Z\"\n")
+            .unwrap();
+
+        let mut config = Config::default();
+        config.restore.path = restore_dir;
+        let manifest = Manifest::default();
+
+        // Empty games list must remain empty (full sync), not scoped to restore_dir or local_dir.
+        let (unscoped, finder) = resolve_cloud_games(&config, &manifest, &local_dir, vec![]).unwrap();
+        assert!(unscoped.is_empty());
+        assert!(finder.is_none());
+
+        // Explicit game lookup uses `local_dir`, not `config.restore.path`.
+        let (scoped, finder) =
+            resolve_cloud_games(&config, &manifest, &local_dir, vec!["LocalOnlyGame".to_string()]).unwrap();
+        assert_eq!(vec!["LocalOnlyGame".to_string()], scoped);
+        assert!(finder.is_some());
+
+        assert_eq!(
+            Err(vec!["RestoreOnlyGame".to_string()]),
+            resolve_cloud_games(&config, &manifest, &local_dir, vec!["RestoreOnlyGame".to_string()])
+                .map(|(games, _)| games),
         );
     }
 }

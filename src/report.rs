@@ -705,7 +705,7 @@ pub fn report_cloud_changes(changes: &[CloudChange], api: bool) {
             .iter()
             .map(|x| (x.path.clone(), CloudEntry { change: x.change }))
             .collect();
-        eprintln!("{}", serde_json::to_string_pretty(&output).unwrap());
+        println!("{}", serde_json::to_string_pretty(&output).unwrap());
         return;
     }
 

@@ -487,28 +487,39 @@ impl IndividualMapping {
         }
     }
 
-    pub fn game_file(&mut self, base: &StrictPath, original_file: &StrictPath, backup: &str) -> StrictPath {
-        let (drive, plain_path) = original_file.split_drive();
+    pub fn game_file(&mut self, base: &StrictPath, original_file: &StrictPath, backup: &str) -> Option<StrictPath> {
+        let (drive, plain_path) = original_file.split_drive()?;
         let drive_folder = self.drive_folder_name(&drive);
-        StrictPath::relative(format!("{backup}/{drive_folder}/{plain_path}"), base.interpret().ok())
+        Some(StrictPath::relative(
+            format!("{backup}/{drive_folder}/{plain_path}"),
+            base.interpret().ok(),
+        ))
     }
 
-    pub fn game_file_immutable(&self, base: &StrictPath, original_file: &StrictPath, backup: &str) -> StrictPath {
-        let (drive, plain_path) = original_file.split_drive();
+    pub fn game_file_immutable(
+        &self,
+        base: &StrictPath,
+        original_file: &StrictPath,
+        backup: &str,
+    ) -> Option<StrictPath> {
+        let (drive, plain_path) = original_file.split_drive()?;
         let drive_folder = self.drive_folder_name_immutable(&drive);
-        StrictPath::relative(format!("{backup}/{drive_folder}/{plain_path}"), base.interpret().ok())
+        Some(StrictPath::relative(
+            format!("{backup}/{drive_folder}/{plain_path}"),
+            base.interpret().ok(),
+        ))
     }
 
-    fn game_file_for_zip(&mut self, original_file: &StrictPath) -> String {
-        let (drive, plain_path) = original_file.split_drive();
+    fn game_file_for_zip(&mut self, original_file: &StrictPath) -> Option<String> {
+        let (drive, plain_path) = original_file.split_drive()?;
         let drive_folder = self.drive_folder_name(&drive);
-        format!("{drive_folder}/{plain_path}").replace('\\', "/")
+        Some(format!("{drive_folder}/{plain_path}").replace('\\', "/"))
     }
 
-    fn game_file_for_zip_immutable(&self, original_file: &StrictPath) -> String {
-        let (drive, plain_path) = original_file.split_drive();
+    fn game_file_for_zip_immutable(&self, original_file: &StrictPath) -> Option<String> {
+        let (drive, plain_path) = original_file.split_drive()?;
         let drive_folder = self.drive_folder_name_immutable(&drive);
-        format!("{drive_folder}/{plain_path}").replace('\\', "/")
+        Some(format!("{drive_folder}/{plain_path}").replace('\\', "/"))
     }
 
     fn latest_backup(&self) -> Option<(&FullBackup, Option<&DifferentialBackup>)> {
@@ -993,9 +1004,18 @@ impl GameLayout {
             let ignorable_path = redirected.as_ref().unwrap_or(&original_path);
             match backup.format() {
                 BackupFormat::Simple => {
-                    let scan_key = self
+                    let Some(scan_key) = self
                         .mapping
-                        .game_file_immutable(&self.path, &original_path, &backup.name);
+                        .game_file_immutable(&self.path, &original_path, &backup.name)
+                    else {
+                        log::warn!(
+                            "[{}] skipping relative mapping key in backup '{}': {}",
+                            self.mapping.name,
+                            backup.name,
+                            mapping_key
+                        );
+                        continue;
+                    };
 
                     restorables.insert(
                         scan_key,
@@ -1017,7 +1037,16 @@ impl GameLayout {
                     );
                 }
                 BackupFormat::Zip => {
-                    let scan_key = StrictPath::new(self.mapping.game_file_for_zip_immutable(&original_path));
+                    let Some(zip_key) = self.mapping.game_file_for_zip_immutable(&original_path) else {
+                        log::warn!(
+                            "[{}] skipping relative mapping key in zip backup '{}': {}",
+                            self.mapping.name,
+                            backup.name,
+                            mapping_key
+                        );
+                        continue;
+                    };
+                    let scan_key = StrictPath::new(zip_key);
 
                     restorables.insert(
                         scan_key,
@@ -1070,9 +1099,18 @@ impl GameLayout {
             let ignorable_path = redirected.as_ref().unwrap_or(&original_path);
             match backup.format() {
                 BackupFormat::Simple => {
-                    let scan_key = self
+                    let Some(scan_key) = self
                         .mapping
-                        .game_file_immutable(&self.path, &original_path, &backup.name);
+                        .game_file_immutable(&self.path, &original_path, &backup.name)
+                    else {
+                        log::warn!(
+                            "[{}] skipping relative mapping key in backup '{}': {}",
+                            self.mapping.name,
+                            backup.name,
+                            mapping_key
+                        );
+                        continue;
+                    };
 
                     restorables.insert(
                         scan_key,
@@ -1094,7 +1132,16 @@ impl GameLayout {
                     );
                 }
                 BackupFormat::Zip => {
-                    let scan_key = StrictPath::new(self.mapping.game_file_for_zip_immutable(&original_path));
+                    let Some(zip_key) = self.mapping.game_file_for_zip_immutable(&original_path) else {
+                        log::warn!(
+                            "[{}] skipping relative mapping key in zip backup '{}': {}",
+                            self.mapping.name,
+                            backup.name,
+                            mapping_key
+                        );
+                        continue;
+                    };
+                    let scan_key = StrictPath::new(zip_key);
 
                     restorables.insert(
                         scan_key,
@@ -1268,6 +1315,20 @@ impl GameLayout {
         }
     }
 
+    fn backup_needed(&self, backup: &Backup) -> bool {
+        match backup {
+            Backup::Full(_) => backup.needed(),
+            Backup::Differential(diff) => {
+                backup.needed()
+                    || self
+                        .mapping
+                        .latest_backup()
+                        .and_then(|(_, latest_diff)| latest_diff)
+                        .is_some_and(|prev| prev.files != diff.files || prev.registry != diff.registry)
+            }
+        }
+    }
+
     fn plan_backup(
         &self,
         scan: &ScanInfo,
@@ -1289,7 +1350,7 @@ impl GameLayout {
             }
         };
 
-        if backup.needed() {
+        if self.backup_needed(&backup) {
             BackupPlan::Ready { backup, registry }
         } else if registry.is_failed() {
             BackupPlan::Failed(BackupInfo {
@@ -1449,9 +1510,22 @@ impl GameLayout {
                 continue;
             }
 
-            let target_file = self
+            let Some(target_file) = self
                 .mapping
-                .game_file(&self.path, file.effective(scan_key), backup.name());
+                .game_file(&self.path, file.effective(scan_key), backup.name())
+            else {
+                let effective = file.effective(scan_key);
+                log::error!(
+                    "[{}] unable to determine drive for path: {:?}",
+                    self.mapping.name,
+                    effective
+                );
+                backup_info.failed_files.insert(
+                    scan_key.clone(),
+                    BackupError::Raw(format!("Unable to determine drive for path: {}", effective.raw())),
+                );
+                continue;
+            };
             if scan_key.same_content(&target_file) {
                 log::info!(
                     "[{}] already matches: {:?} -> {:?}",
@@ -1599,7 +1673,20 @@ impl GameLayout {
                 continue;
             }
 
-            let target_file_id = self.mapping.game_file_for_zip(file.effective(scan_key));
+            let Some(target_file_id) = self.mapping.game_file_for_zip(file.effective(scan_key)) else {
+                let effective = file.effective(scan_key);
+                log::error!(
+                    "[{}] unable to determine drive for path: {:?}",
+                    self.mapping.name,
+                    effective
+                );
+                fail_file(
+                    scan_key,
+                    &mut backup_info,
+                    format!("Unable to determine drive for path: {}", effective.raw()),
+                );
+                continue;
+            };
 
             let mtime = match scan_key.get_mtime_zip() {
                 Ok(x) => x,
@@ -2017,7 +2104,7 @@ impl GameLayout {
                 // only the mapping is skipped here. The very first backup is still
                 // recorded, so an install with nothing to lose keeps what was readable.
                 let keep_previous = failed && !self.mapping.backups.is_empty();
-                if !keep_previous && backup.needed() {
+                if !keep_previous && self.backup_needed(&backup) {
                     self.insert_backup(backup.clone());
                     if !failed {
                         self.forget_excess_backups(retention);
@@ -2606,14 +2693,20 @@ impl GameLayout {
         for file in files {
             let original = StrictPath::new(file);
             if let Some(archive) = &mut archive {
-                let stored = self.mapping.game_file_for_zip_immutable(&original);
+                let Some(stored) = self.mapping.game_file_for_zip_immutable(&original) else {
+                    return false;
+                };
                 let Ok(member) = archive.by_name(&stored) else {
                     return false;
                 };
                 if Self::read_zip_member(member, &mut std::io::sink()).is_err() {
                     return false;
                 }
-            } else if !self.mapping.game_file_immutable(&self.path, &original, name).is_file() {
+            } else if !self
+                .mapping
+                .game_file_immutable(&self.path, &original, name)
+                .is_some_and(|stored| stored.is_file())
+            {
                 return false;
             }
         }
@@ -3069,7 +3162,7 @@ mod tests {
         }
 
         fn drives() -> BTreeMap<String, String> {
-            let (drive, _) = StrictPath::cwd().split_drive();
+            let (drive, _) = StrictPath::cwd().unwrap().split_drive().unwrap();
             let folder = IndividualMapping::new_drive_folder_name(&drive);
             btree_map! { folder: drive }
         }
@@ -5295,7 +5388,7 @@ children: []
             assert_eq!(1, layout.mapping.backups.len());
 
             let base = layout.path.clone();
-            let target = layout.mapping.game_file(&base, &bad, SOLO);
+            let target = layout.mapping.game_file(&base, &bad, SOLO).unwrap();
             assert_eq!(b"bad", std::fs::read(target.interpret().unwrap()).unwrap().as_slice());
 
             make_bad_unreadable(tmp.path());
@@ -5401,7 +5494,7 @@ children: []
                     };
                     let retired = layout.path.joined(oldest);
                     let payload = match chosen {
-                        BackupFormat::Simple => previous.game_file_immutable(&layout.path, &good, oldest),
+                        BackupFormat::Simple => previous.game_file_immutable(&layout.path, &good, oldest).unwrap(),
                         BackupFormat::Zip => retired.clone(),
                     };
                     let bytes = std::fs::read(payload.as_std_path_buf().unwrap()).unwrap();
@@ -5573,8 +5666,8 @@ children: []
             good.write_with_content("changed").unwrap();
             let mut scan = scan_with_good_content(&good, &bad, "changed");
             scan.found_files.get_mut(&bad).unwrap().change = ScanChange::Removed;
-            let a = previous.game_file_immutable(&layout.path, &good, SOLO);
-            let b = previous.game_file_immutable(&layout.path, &bad, SOLO);
+            let a = previous.game_file_immutable(&layout.path, &good, SOLO).unwrap();
+            let b = previous.game_file_immutable(&layout.path, &bad, SOLO).unwrap();
             let info = layout.back_up(&scan, &when(1), &formats, retention, false).unwrap();
             assert_publication_failed(&scan, &info);
             assert_eq!("good", a.try_read().unwrap());
@@ -5598,7 +5691,7 @@ children: []
             let tmp = tempfile::tempdir().unwrap();
             let (good, bad) = save_files(tmp.path());
             let mut layout = game_layout(tmp.path());
-            let file = layout.mapping.game_file(&layout.path, &good, SOLO);
+            let file = layout.mapping.game_file(&layout.path, &good, SOLO).unwrap();
             file.create_parent_dir().unwrap();
             file.write_with_content("legacy").unwrap();
             layout.save().unwrap();
@@ -5636,7 +5729,7 @@ children: []
                 .unwrap();
 
             let base = layout.path.clone();
-            let good_target = layout.mapping.game_file(&base, &good, SOLO);
+            let good_target = layout.mapping.game_file(&base, &good, SOLO).unwrap();
             assert_eq!(
                 b"good",
                 std::fs::read(good_target.interpret().unwrap()).unwrap().as_slice()
@@ -5679,7 +5772,7 @@ children: []
                 .unwrap();
 
             let base = layout.path.clone();
-            let third_target = layout.mapping.game_file(&base, &third, SOLO);
+            let third_target = layout.mapping.game_file(&base, &third, SOLO).unwrap();
             assert_eq!(
                 b"keep",
                 std::fs::read(third_target.interpret().unwrap()).unwrap().as_slice()
@@ -5773,7 +5866,7 @@ children: []
                 "the first backup's readable files were not recorded"
             );
             let base = layout.path.clone();
-            let good_target = layout.mapping.game_file(&base, &good, SOLO);
+            let good_target = layout.mapping.game_file(&base, &good, SOLO).unwrap();
             assert_eq!(
                 b"good",
                 std::fs::read(good_target.interpret().unwrap()).unwrap().as_slice(),
@@ -5833,7 +5926,7 @@ children: []
                 .unwrap();
 
             let base = layout.path.clone();
-            let good_target = layout.mapping.game_file(&base, &good, SOLO);
+            let good_target = layout.mapping.game_file(&base, &good, SOLO).unwrap();
             let target_pb = good_target.as_std_path_buf().unwrap();
             let mut perms = std::fs::metadata(&target_pb).unwrap().permissions();
             perms.set_readonly(true);
@@ -5882,7 +5975,7 @@ children: []
             assert!(info.discarded);
             assert!(partial_files(tmp.path()).is_empty());
             let base = layout.path.clone();
-            let extra_target = layout.mapping.game_file(&base, &extra, SOLO);
+            let extra_target = layout.mapping.game_file(&base, &extra, SOLO).unwrap();
             assert!(
                 !extra_target.popped().exists(),
                 "newly created empty subdir should be removed on failure"
@@ -7895,6 +7988,54 @@ backups:
                 assert!(!b.exists());
                 assert_eq!(b"c1", read_bytes(&c).as_slice());
 
+                // Revert completely back to Full (a=v1, b=b1, c absent):
+                // Diff 4 has empty files & registry=None, but must still be recorded
+                // so Latest overrides Diff 3 and restores Full's exact state.
+                write_file(&b, b"b1");
+                c.remove().unwrap();
+                let scan_revert_all = ScanInfo {
+                    game_name: s("game"),
+                    found_files: hash_map! {
+                        a.clone(): scanned_file(&a, ScanChange::Same),
+                        b.clone(): scanned_file(&b, ScanChange::New),
+                    },
+                    ..Default::default()
+                };
+                assert!(
+                    reloaded
+                        .back_up(
+                            &scan_revert_all,
+                            &timestamp("2024-06-15T12:04:00Z"),
+                            &formats,
+                            Retention::new(1, 4),
+                            false,
+                        )
+                        .unwrap()
+                        .successful()
+                );
+                let full_after = &reloaded.mapping.backups[0];
+                assert_eq!(4, full_after.children.len());
+                let diff4 = &full_after.children[3];
+                assert!(diff4.files.is_empty());
+                assert!(diff4.registry.is_none());
+                assert!(!reloaded.path.joined(&diff4.name).exists());
+                assert!(reloaded.validate(BackupId::Latest));
+
+                save_dir.remove().unwrap();
+                let restore_latest = reloaded.scan_for_restoration(
+                    "game",
+                    &BackupId::Latest,
+                    &[],
+                    false,
+                    &Default::default(),
+                    &Default::default(),
+                    None,
+                );
+                assert!(reloaded.restore(&restore_latest, &Default::default()).successful());
+                assert_eq!(b"v1", read_bytes(&a).as_slice());
+                assert_eq!(b"b1", read_bytes(&b).as_slice());
+                assert!(!c.exists());
+
                 // Restore Diff 3: only a=v1 (from full).
                 save_dir.remove().unwrap();
                 let restore3 = reloaded.scan_for_restoration(
@@ -7973,7 +8114,7 @@ backups:
                     "missing member" => {
                         let mut zip = zip::ZipWriter::new(archive.create().unwrap());
                         zip.start_file(
-                            layout.mapping.game_file_for_zip_immutable(&a),
+                            layout.mapping.game_file_for_zip_immutable(&a).unwrap(),
                             zip::write::FileOptions::<()>::default(),
                         )
                         .unwrap();
@@ -7999,8 +8140,8 @@ backups:
             let mut layout = BackupLayout::new(root.joined("backups")).game_layout("game");
             let inherited = root.joined("inherited.sav");
             let changed = root.joined("changed.sav");
-            let parent_copy = layout.mapping.game_file(&layout.path, &inherited, "full");
-            let child_copy = layout.mapping.game_file(&layout.path, &changed, "diff");
+            let parent_copy = layout.mapping.game_file(&layout.path, &inherited, "full").unwrap();
+            let child_copy = layout.mapping.game_file(&layout.path, &changed, "diff").unwrap();
             write_file(&parent_copy, b"old-a");
             write_file(&child_copy, b"old-b");
             layout.mapping.backups.push_back(FullBackup {
@@ -8143,7 +8284,7 @@ backups:
             let (mut layout, a, b) = two_file_zip(&StrictPath::from(tmp.path()));
             let archive = layout.path.joined(&layout.mapping.backups[0].name);
             let original = read_bytes(&archive);
-            let child_copy = layout.mapping.game_file(&layout.path, &a, "diff");
+            let child_copy = layout.mapping.game_file(&layout.path, &a, "diff").unwrap();
             write_file(&child_copy, b"newer");
             let full = layout.mapping.backups.back_mut().unwrap();
             full.children.push_back(DifferentialBackup {
@@ -8177,7 +8318,7 @@ backups:
             // A missing replaced parent file also fails validation.
             let mut zip = zip::ZipWriter::new(archive.create().unwrap());
             let options = zip::write::FileOptions::<()>::default();
-            zip.start_file(layout.mapping.game_file_for_zip_immutable(&b), options)
+            zip.start_file(layout.mapping.game_file_for_zip_immutable(&b).unwrap(), options)
                 .unwrap();
             zip.write_all(b"bravo payload").unwrap();
             zip.finish().unwrap();
@@ -8190,7 +8331,7 @@ backups:
             let root = StrictPath::from(tmp.path());
             let mut layout = BackupLayout::new(root.joined("backups")).game_layout("game");
             let save = root.joined("save.dat");
-            let stored = layout.mapping.game_file(&layout.path, &save, "full");
+            let stored = layout.mapping.game_file(&layout.path, &save, "full").unwrap();
             write_file(&stored, b"backup");
             let registry = layout.path.joined("full").joined("registry.yaml");
             layout.mapping.backups.push_back(FullBackup {
@@ -8279,8 +8420,8 @@ backups:
                     .unwrap()
                     .successful()
             );
-            let stored_keep = layout.mapping.game_file(&layout.path, &keep_file, SOLO);
-            let stored_obsolete = layout.mapping.game_file(&layout.path, &obsolete_file, SOLO);
+            let stored_keep = layout.mapping.game_file(&layout.path, &keep_file, SOLO).unwrap();
+            let stored_obsolete = layout.mapping.game_file(&layout.path, &obsolete_file, SOLO).unwrap();
             assert!(stored_keep.is_file());
             assert!(stored_obsolete.is_file());
 
@@ -9107,6 +9248,43 @@ backups:
                 Ok(vec![s("Linked Game"), s("Colon_ Name")]),
                 layout.cloud_game_folders(games.iter()),
             );
+        }
+
+        #[test]
+        fn relative_mapping_file_keys_do_not_panic_during_scan_or_validation() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = StrictPath::from(tmp.path());
+
+            write_file(
+                &base.joined("Relative Game/mapping.yaml"),
+                br#"---
+name: Relative Game
+drives:
+  drive-0: ""
+backups:
+  - name: "."
+    when: "2026-01-01T00:00:00Z"
+    files:
+      relative/save.dat:
+        hash: "abc"
+        size: 3
+"#,
+            );
+
+            let layout = BackupLayout::new(base);
+            assert!(!layout.validate_game("Relative Game", BackupId::Latest));
+
+            let mut game_layout = layout.game_layout("Relative Game");
+            let scan = game_layout.scan_for_restoration(
+                "Relative Game",
+                &BackupId::Latest,
+                &[],
+                false,
+                &ToggledPaths::default(),
+                &ToggledRegistry::default(),
+                None,
+            );
+            assert!(scan.found_files.is_empty());
         }
     }
 }

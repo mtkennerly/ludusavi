@@ -89,7 +89,7 @@ impl Monitor {
                 "Game process exited; scheduling backup in {}s: {game}",
                 self.exit_delay.as_secs()
             );
-            self.pending.insert(game.clone(), now + self.exit_delay);
+            self.pending.insert(game.clone(), now);
         }
         for game in &running {
             if self.pending.remove(game).is_some() {
@@ -106,7 +106,10 @@ impl Monitor {
     pub fn ready(&self, now: Instant) -> Vec<String> {
         self.pending
             .iter()
-            .filter(|(_, ready)| **ready <= now)
+            .filter(|(_, exited_at)| {
+                now.checked_duration_since(**exited_at)
+                    .is_some_and(|elapsed| elapsed >= self.exit_delay)
+            })
             .map(|(game, _)| game.clone())
             .collect()
     }
@@ -2107,6 +2110,12 @@ mod tests {
         monitor.consume("A");
         assert!(monitor.ready(t0 + Duration::from_secs(6)).is_empty());
         assert_eq!(vec!["B".to_string()], monitor.ready(t0 + Duration::from_secs(7)));
+
+        // Huge exit delays do not panic by overflowing Instant + Duration.
+        monitor.set_exit_delay(Duration::from_secs(u64::MAX));
+        monitor.observe(BTreeSet::from(["Huge".to_string()]), t0);
+        monitor.observe(BTreeSet::new(), t0 + Duration::from_secs(1));
+        assert!(monitor.ready(t0 + Duration::from_secs(10)).is_empty());
     }
 
     #[test]
