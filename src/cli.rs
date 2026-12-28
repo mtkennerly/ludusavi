@@ -311,6 +311,11 @@ fn run_inner(
                     return Err(Error::CliUnrecognizedGames { games });
                 }
             };
+            let title_finder = if games_specified {
+                title_finder.for_subjects(&games)
+            } else {
+                title_finder
+            };
 
             let launchers = Launchers::scan(&roots, &manifest, &games, &title_finder, None);
             let filter = config.backup.filter.clone();
@@ -634,6 +639,9 @@ fn run_inner(
                     return Err(Error::CliUnrecognizedGames { games });
                 }
             };
+            if games_specified {
+                title_finder = title_finder.for_subjects(&games);
+            }
 
             let cloud_sync = negatable_flag(
                 cloud_sync && !preview,
@@ -671,7 +679,9 @@ fn run_inner(
                                                 Arc::clone(&manifest),
                                                 layout.restorable_game_set(),
                                             );
-                                            if !games_specified {
+                                            if games_specified {
+                                                title_finder = title_finder.for_subjects(&games);
+                                            } else {
                                                 games = layout.restorable_game_set().into_iter().collect();
                                             }
                                         }
