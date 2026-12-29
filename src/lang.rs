@@ -919,6 +919,10 @@ impl Translator {
         translate("button-ignore")
     }
 
+    pub fn use_placeholder_button(&self) -> String {
+        translate("button-use-placeholder")
+    }
+
     pub fn no_roots_are_configured(&self) -> String {
         translate("no-roots-are-configured")
     }
