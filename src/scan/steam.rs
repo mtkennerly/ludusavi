@@ -1,6 +1,11 @@
 use std::{collections::HashMap, path::Path};
 
-use crate::{path::CommonPath, prelude::StrictPath, resource::manifest::Os, scan::TitleFinder};
+use crate::{
+    path::CommonPath,
+    prelude::StrictPath,
+    resource::manifest::{Manifest, Os},
+    scan::{TitleFinder, launchers::find_parent_install_dirs},
+};
 
 pub fn compatdata_subpath(id: u32) -> String {
     format!("steamapps/compatdata/{id}/pfx")
@@ -10,7 +15,7 @@ fn shortcut_path(raw: &str) -> &Path {
     Path::new(raw.trim_matches('"'))
 }
 
-fn is_home_or_root(start_dir: &StrictPath, home: Option<&StrictPath>) -> bool {
+pub fn is_home_or_root(start_dir: &StrictPath, home: Option<&StrictPath>) -> bool {
     start_dir.parent().is_none()
         || home.is_some_and(|home| {
             let start_dir = start_dir.interpret().unwrap_or_else(|_| start_dir.render());
@@ -30,11 +35,19 @@ pub struct SteamShortcuts(HashMap<String, SteamShortcut>);
 pub struct SteamShortcut {
     pub id: u32,
     pub start_dir: Option<StrictPath>,
+    /// Parents of the `start_dir` that are named like the game's install folder.
+    pub parent_install_dirs: Vec<StrictPath>,
     pub exe: Option<StrictPath>,
 }
 
+impl SteamShortcut {
+    pub fn install_dirs(&self) -> impl Iterator<Item = &StrictPath> {
+        self.start_dir.iter().chain(&self.parent_install_dirs)
+    }
+}
+
 impl SteamShortcuts {
-    pub fn scan(title_finder: &TitleFinder) -> Self {
+    pub fn scan(manifest: &Manifest, title_finder: &TitleFinder) -> Self {
         let mut instance = Self::default();
 
         let steam = match steamlocate::SteamDir::locate() {
@@ -82,12 +95,25 @@ impl SteamShortcuts {
                     }
                     true
                 });
+            let parent_install_dirs = start_dir
+                .as_ref()
+                .zip(manifest.0.get(&official_title))
+                .map(|(start_dir, game)| find_parent_install_dirs(start_dir, &official_title, game))
+                .unwrap_or_default();
+            if !parent_install_dirs.is_empty() {
+                log::debug!(
+                    "[{}] found install folders above Steam shortcut start directory: {:?}",
+                    official_title,
+                    parent_install_dirs
+                );
+            }
             let exe = shortcut_path(&shortcut.executable);
             instance.0.insert(
                 official_title,
                 SteamShortcut {
                     id: shortcut.app_id,
                     start_dir,
+                    parent_install_dirs,
                     exe: if exe.is_absolute() {
                         Some(StrictPath::from(exe))
                     } else {

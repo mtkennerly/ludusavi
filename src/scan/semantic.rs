@@ -138,7 +138,7 @@ impl PrefixCandidates {
         let roots = config.expanded_roots();
         let launchers = Launchers::scan_prefixes(&roots, title_finder, None);
         let steam_shortcuts = if roots.iter().any(|root| root.store() == Store::Steam) {
-            SteamShortcuts::scan(title_finder)
+            SteamShortcuts::scan(manifest, title_finder)
         } else {
             SteamShortcuts::default()
         };
@@ -631,6 +631,7 @@ mod tests {
                 SteamShortcut {
                     id: 4000000001,
                     start_dir: None,
+                    parent_install_dirs: vec![],
                     exe: None,
                 },
             ),

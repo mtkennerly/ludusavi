@@ -405,11 +405,11 @@ impl Index {
         }
 
         for (game_name, shortcut) in steam_shortcuts.iter() {
-            if let Some(start_dir) = &shortcut.start_dir {
+            for install_dir in shortcut.install_dirs() {
                 install_dirs_by_game
                     .entry(game_name.to_string())
                     .or_default()
-                    .push(start_dir.clone());
+                    .push(install_dir.clone());
             }
         }
 
@@ -940,37 +940,46 @@ mod tests {
 
         let config = Config::default();
         let launchers = Launchers::scan_dirs(&[], &manifest, &[]);
-        let shortcuts = SteamShortcuts::with(
-            "My Game",
-            crate::scan::SteamShortcut {
-                id: 12345,
-                start_dir: Some(StrictPath::from(install_dir.clone())),
-                exe: None,
-            },
-        );
+        for (start_dir, parent_install_dirs) in [
+            (install_dir.clone(), vec![]),
+            (
+                install_dir.join("Binaries"),
+                vec![StrictPath::from(install_dir.clone())],
+            ),
+        ] {
+            let shortcuts = SteamShortcuts::with(
+                "My Game",
+                crate::scan::SteamShortcut {
+                    id: 12345,
+                    start_dir: Some(StrictPath::from(start_dir)),
+                    parent_install_dirs,
+                    exe: None,
+                },
+            );
 
-        let index = Index::build(
-            &config,
-            &manifest,
-            &[],
-            &launchers,
-            &shortcuts,
-            &BTreeSet::new(),
-            None,
-            false,
-        );
-        assert_eq!(index.match_steam_id(12345), Some("My Game"));
-        assert_eq!(index.match_exe_path(&install_dir.join("MyGame.exe")), vec!["My Game"]);
-        assert_eq!(
-            index.match_exe_path(&install_dir.join("Binaries").join("RealGame.exe")),
-            vec!["My Game"]
-        );
-        assert!(
-            index
-                .match_exe_path(&install_dir.join("UnityCrashHandler64.exe"))
-                .is_empty()
-        );
-        assert!(index.match_exe_path(&install_dir.join("unins000.exe")).is_empty());
+            let index = Index::build(
+                &config,
+                &manifest,
+                &[],
+                &launchers,
+                &shortcuts,
+                &BTreeSet::new(),
+                None,
+                false,
+            );
+            assert_eq!(index.match_steam_id(12345), Some("My Game"));
+            assert_eq!(index.match_exe_path(&install_dir.join("MyGame.exe")), vec!["My Game"]);
+            assert_eq!(
+                index.match_exe_path(&install_dir.join("Binaries").join("RealGame.exe")),
+                vec!["My Game"]
+            );
+            assert!(
+                index
+                    .match_exe_path(&install_dir.join("UnityCrashHandler64.exe"))
+                    .is_empty()
+            );
+            assert!(index.match_exe_path(&install_dir.join("unins000.exe")).is_empty());
+        }
     }
 
     #[test]
@@ -1825,6 +1834,7 @@ mod tests {
             SteamShortcut {
                 id: 10,
                 start_dir: Some(StrictPath::new("/")),
+                parent_install_dirs: vec![],
                 exe: None,
             },
         );
@@ -1848,6 +1858,7 @@ mod tests {
             SteamShortcut {
                 id: 11,
                 start_dir: Some(StrictPath::new("C:/")),
+                parent_install_dirs: vec![],
                 exe: None,
             },
         );
@@ -2048,6 +2059,7 @@ mod tests {
         let shortcut = SteamShortcut {
             id: 777,
             start_dir: None,
+            parent_install_dirs: vec![],
             exe: None,
         };
         assert!(!game_has_data_to_back_up(

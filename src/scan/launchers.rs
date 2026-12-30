@@ -5,16 +5,61 @@ pub mod heroic;
 mod legendary;
 mod lutris;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{
+    path::CommonPath,
     prelude::StrictPath,
     resource::{
         config::Root,
-        manifest::{Manifest, Os},
+        manifest::{Game, Manifest, Os},
     },
-    scan::TitleFinder,
+    scan::{TitleFinder, steam::is_home_or_root},
 };
+
+/// Some launchers only track the folder where a game starts (e.g., its working directory),
+/// which may be a subfolder of the actual install folder, such as `<base>/Binaries/Win64`.
+/// This finds any parent folders with the same name as one of the game's known install folders,
+/// aside from differences in case, spaces, and punctuation.
+pub fn find_parent_install_dirs(start_dir: &StrictPath, title: &str, game: &Game) -> Vec<StrictPath> {
+    fn simplify(name: &str) -> String {
+        name.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    // The manifest may have a nested folder, like `Series/Episode 1`.
+    let known: Vec<Vec<String>> = std::iter::once(vec![simplify(title)])
+        .chain(
+            game.install_dir
+                .keys()
+                .map(|dir| dir.split(['/', '\\']).map(simplify).collect()),
+        )
+        .filter(|parts: &Vec<String>| parts.iter().all(|part| !part.is_empty()))
+        .collect();
+
+    let home = CommonPath::Home.get().map(StrictPath::new);
+    // Innermost first. We stay inside of any Wine prefix, since that folder may be named like the game too.
+    let parents: Vec<(String, StrictPath)> = std::iter::successors(Some(start_dir.clone()), StrictPath::parent)
+        .take_while(|dir| !is_home_or_root(dir, home.as_ref()))
+        .map(|dir| (dir.leaf_lexical().unwrap_or_default(), dir))
+        .take_while(|(name, _)| name != "drive_c")
+        .skip(1)
+        .map(|(name, dir)| (simplify(&name), dir))
+        .collect();
+
+    (0..parents.len())
+        .filter(|i| {
+            let candidate = &parents[*i..];
+            known.iter().any(|parts| {
+                parts.len() <= candidate.len()
+                    && parts.iter().rev().zip(candidate).all(|(part, (name, _))| part == name)
+            })
+        })
+        .map(|i| parents[i].1.clone())
+        .collect()
+}
 
 #[derive(Clone, Default, Debug)]
 pub struct Launchers {
@@ -63,6 +108,30 @@ impl LauncherGame {
         }
         candidates.push(prefix.clone());
         candidates
+    }
+}
+
+fn add_parent_install_dirs(games: &mut HashMap<String, HashSet<LauncherGame>>, manifest: &Manifest) {
+    for (title, entries) in games {
+        let Some(game) = manifest.0.get(title) else {
+            continue;
+        };
+        let mut parents = vec![];
+        for entry in entries.iter() {
+            let Some(start_dir) = &entry.install_dir else {
+                continue;
+            };
+            for install_dir in find_parent_install_dirs(start_dir, title, game) {
+                log::debug!("[{title}] found install folder {install_dir:?} above {start_dir:?}");
+                parents.push(LauncherGame {
+                    install_dir: Some(install_dir),
+                    // The original entry already covers the prefix.
+                    prefix: None,
+                    platform: entry.platform,
+                });
+            }
+        }
+        entries.extend(parents);
     }
 }
 
@@ -135,6 +204,12 @@ impl Launchers {
                 !v.is_empty()
             });
             log::debug!("launcher games found ({:?}): {:#?}", root, found);
+            if let Some((manifest, _)) = generic_input
+                && matches!(root, Root::Faugus(_) | Root::Heroic(_) | Root::Lutris(_))
+            {
+                // These launchers may only know the executable or working directory (e.g., for sideloaded games).
+                add_parent_install_dirs(&mut found, manifest);
+            }
             if !found.is_empty() {
                 let root_games = instance.games.entry(root.clone()).or_default();
                 for (game, entries) in found {
@@ -158,9 +233,125 @@ mod tests {
 
     use super::*;
     use crate::{
-        resource::{ResourceFile, config::root},
+        resource::{
+            ResourceFile,
+            config::root,
+            manifest::{GameInstallDirEntry, Store},
+        },
         testing::repo,
     };
+
+    #[test]
+    fn parent_install_dirs() {
+        for (start_dir, title, install_dirs, expected) in [
+            // Different punctuation, case, and spacing:
+            (
+                "/games/FOO Bar BAZ/Project/Binaries/Win64",
+                "Something Else",
+                vec!["Foo Bar! Baz"],
+                vec!["/games/FOO Bar BAZ"],
+            ),
+            ("/games/foo_bar/bin", "Foo: Bar", vec![], vec!["/games/foo_bar"]),
+            ("C:/Games/Foo Bar/bin", "Foo: Bar", vec![], vec!["C:/Games/Foo Bar"]),
+            // More than one possibility:
+            (
+                "/games/Foo/Foo/bin",
+                "Foo",
+                vec![],
+                vec!["/games/Foo/Foo", "/games/Foo"],
+            ),
+            // Nested install folder:
+            (
+                "/games/Trilogy/Episode 1/bin",
+                "Foo",
+                vec!["Trilogy/Episode 1"],
+                vec!["/games/Trilogy/Episode 1"],
+            ),
+            ("/games/Episode 1/bin", "Foo", vec!["Trilogy/Episode 1"], vec![]),
+            // Wine prefix with a known name:
+            (
+                "/games/foo-bar/drive_c/Foo Bar/bin",
+                "Foo: Bar",
+                vec![],
+                vec!["/games/foo-bar/drive_c/Foo Bar"],
+            ),
+            ("/games/foo-bar/drive_c", "Foo: Bar", vec![], vec![]),
+            // No parent with a known name:
+            ("/games/Foo", "Foo", vec![], vec![]),
+            ("/games/Foo 2/bin", "Foo", vec!["Foo 3"], vec![]),
+            ("/games/---/bin", "!!!", vec!["..."], vec![]),
+        ] {
+            let game = Game {
+                install_dir: install_dirs
+                    .into_iter()
+                    .map(|x| (x.to_string(), GameInstallDirEntry {}))
+                    .collect(),
+                ..Default::default()
+            };
+            assert_eq!(
+                expected.into_iter().map(StrictPath::new).collect::<Vec<_>>(),
+                find_parent_install_dirs(&StrictPath::new(start_dir), title, &game),
+                "{start_dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_install_dirs_stops_at_home() {
+        let home = StrictPath::new(CommonPath::Home.get().unwrap());
+        let title = home.leaf_lexical().unwrap();
+
+        assert_eq!(
+            vec![home.joined(&title).rendered()],
+            find_parent_install_dirs(&home.joined(&title).joined("bin"), &title, &Game::default()),
+        );
+    }
+
+    #[test]
+    fn scan_adds_parent_install_dir_when_game_starts_in_subfolder() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("games")).unwrap();
+        std::fs::write(
+            tmp.path().join("games/foo-bar.yml"),
+            r#"
+            name: Foo Bar
+            game:
+              exe: /games/Foo Bar/bin/foo.exe
+              prefix: /prefixes/foo-bar
+            "#,
+        )
+        .unwrap();
+        let manifest = Manifest::load_from_string(
+            r#"
+            "Foo: Bar":
+              files:
+                <base>/save.dat: {}
+            "#,
+        )
+        .unwrap();
+        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let root = Root::new(StrictPath::from(tmp.path()), Store::Lutris);
+        let title = "Foo: Bar".to_string();
+        let roots = std::slice::from_ref(&root);
+
+        let launchers = Launchers::scan(roots, &manifest, std::slice::from_ref(&title), &title_finder, None);
+
+        assert_eq!(
+            BTreeSet::from([
+                LauncherGame {
+                    install_dir: Some(StrictPath::new("/games/Foo Bar")),
+                    prefix: None,
+                    platform: Some(Os::Windows),
+                },
+                LauncherGame {
+                    install_dir: Some(StrictPath::new("/games/Foo Bar/bin")),
+                    prefix: Some(StrictPath::new("/prefixes/foo-bar")),
+                    platform: Some(Os::Windows),
+                },
+            ]),
+            launchers.get_game(&root, &title).cloned().collect::<BTreeSet<_>>(),
+        );
+    }
 
     fn game_with_prefix(prefix: StrictPath) -> LauncherGame {
         LauncherGame {

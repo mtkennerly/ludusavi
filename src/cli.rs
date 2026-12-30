@@ -311,7 +311,7 @@ fn run_inner(
             let filter = config.backup.filter.clone();
             let toggled_paths = config.backup.toggled_paths.clone();
             let toggled_registry = config.backup.toggled_registry.clone();
-            let steam_shortcuts = SteamShortcuts::scan(&title_finder);
+            let steam_shortcuts = SteamShortcuts::scan(&manifest, &title_finder);
             let prefix_candidates =
                 semantic::PrefixCandidates::new(&config, &manifest, &roots, &launchers, &steam_shortcuts, &games);
 
@@ -1550,7 +1550,7 @@ fn run_inner(
                     None => manifest.processable_titles().cloned().collect(),
                 };
                 let launchers = Launchers::scan(&roots, manifest, &subjects, &title_finder, None);
-                let shortcuts = SteamShortcuts::scan(&title_finder);
+                let shortcuts = SteamShortcuts::scan(manifest, &title_finder);
                 watch::Index::build(
                     config,
                     manifest,
