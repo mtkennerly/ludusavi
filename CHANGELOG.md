@@ -3,6 +3,20 @@
 * Added:
   * In the GUI, you can now [back up enabled games when their files change](/docs/help/backup-automation.md#file-changes).
     This works independently of game exit detection.
+* Fixed:
+  * The `<storeGameId>` placeholder was not expanded for GOG Galaxy roots.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/724))
+* Changed:
+  * Multi-game backup scans are faster by indexing each Steam root's `userdata`
+    and `steamapps/compatdata` folders once instead of checking missing Steam ID
+    folders for every game.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/717))
+  * Scanning several types of roots is faster by normalizing installed folder names
+    once per scan and skipping fuzzy scoring for folders that cannot match.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/718))
+  * Loading the manifest cache is faster by checking `manifest.yaml`'s size and
+    modification time instead of reading and hashing the full file on every run.
+    ([Prototyped by beallio](https://github.com/mtkennerly/ludusavi/pull/719))
 
 ## v0.32.2 (2026-12-27)
 

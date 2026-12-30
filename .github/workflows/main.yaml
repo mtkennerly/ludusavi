@@ -55,7 +55,7 @@ jobs:
         run: bash tests/package-macos-app.sh
       - if: ${{ matrix.artifact-name == 'mac' }}
         run: >
-          scripts/package-macos-app.sh
+          bash scripts/package-macos-app.sh
           target/${{ matrix.rust-target }}/release/${{ matrix.artifact-file }}
           ${{ env.LUDUSAVI_VERSION }}
           target/${{ matrix.rust-target }}/release/ludusavi-v${{ env.LUDUSAVI_VERSION }}-${{ matrix.artifact-name }}
@@ -99,6 +99,7 @@ jobs:
       - if: ${{ matrix.os != 'windows-latest' }}
         run: |
           cd tests/root3/game5 && ln -s data data-symlink
+      - run: cargo build --no-default-features
       - run: cargo test
 
   lint:

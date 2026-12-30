@@ -9,7 +9,10 @@ use std::{
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use super::{Config, Launchers, Manifest, Os, Root, SteamShortcuts, StrictPath, path_key, std_path_key};
-use crate::{prelude::app_dir, scan::backup_candidates};
+use crate::{
+    prelude::app_dir,
+    scan::{SteamIndex, backup_candidates},
+};
 
 const QUIET: Duration = Duration::from_secs(10);
 
@@ -104,16 +107,28 @@ impl Changes {
         let base = app_dir();
         let destination = path_key(&config.backup.path, Os::HOST)?;
         let filter = &config.backup.filter;
-        let mut watched = BTreeSet::new();
-        for (name, game) in manifest.processable_games() {
-            if !(recent.contains(name) || backups.contains(name))
-                || !config.is_game_enabled_for_backup(name)
-                || filter.excludes(false, backups.contains(name), &game.cloud)
-            {
-                continue;
-            }
-            watched.insert(name.clone());
-            let candidates = backup_candidates(game, name, roots, &base, launchers, filter, None, shortcuts.get(name));
+        let games: Vec<_> = manifest
+            .processable_games()
+            .filter(|(name, game)| {
+                (recent.contains(*name) || backups.contains(*name))
+                    && config.is_game_enabled_for_backup(name)
+                    && !filter.excludes(false, backups.contains(*name), &game.cloud)
+            })
+            .collect();
+        let names: Vec<_> = games.iter().map(|(name, _)| name.to_string()).collect();
+        let steam_index = SteamIndex::scan(roots, &base, &names, manifest, shortcuts);
+        for (name, game) in games {
+            let candidates = backup_candidates(
+                game,
+                name,
+                roots,
+                &base,
+                launchers,
+                filter,
+                None,
+                shortcuts.get(name),
+                &steam_index,
+            );
             for (paths, _) in candidates.matches(filter) {
                 for path in paths {
                     if !filter.is_path_ignored(&path) && !config.backup.toggled_paths.is_ignored(name, &path) {
@@ -146,7 +161,7 @@ impl Changes {
                 log::warn!("Unable to watch {}: {error}", dir.display());
             }
         }
-        self.reconcile(paths, watched, config);
+        self.reconcile(paths, names.into_iter().collect(), config);
         Some(watcher)
     }
 
