@@ -11,6 +11,9 @@
   * Scanning several types of roots is faster by normalizing installed folder names
     once per scan and skipping fuzzy scoring for folders that cannot match.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/718))
+  * Loading the manifest cache is faster by checking `manifest.yaml`'s size and
+    modification time instead of reading and hashing the full file on every run.
+    ([Prototyped by beallio](https://github.com/mtkennerly/ludusavi/pull/719))
 
 ## v0.32.2 (2026-12-27)
 

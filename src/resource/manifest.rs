@@ -523,34 +523,44 @@ impl Manifest {
         app_dir().joined("cache/manifest.bin")
     }
 
-    fn cache_key(content: &[u8]) -> String {
-        use sha1::Digest;
-        format!(
-            "{}:{}:{:x}",
+    fn cache_key(metadata: &std::fs::Metadata) -> Option<String> {
+        let mtime = metadata.modified().ok()?;
+        let (sign, duration) = match mtime.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => ("", duration),
+            Err(err) => ("-", err.duration()),
+        };
+        Some(format!(
+            "{}:{}:{}:{sign}{}.{}",
             env!("CARGO_PKG_VERSION"),
             env!("LUDUSAVI_MANIFEST_SCHEMA_HASH"),
-            sha1::Sha1::digest(content)
-        )
+            metadata.len(),
+            duration.as_secs(),
+            duration.subsec_nanos(),
+        ))
     }
 
-    fn save_cache_for_content(cache_path: &StrictPath, content: &str, manifest: Manifest) -> Manifest {
-        Self::save_cache_with_key(cache_path, &Self::cache_key(content.as_bytes()), manifest)
+    fn save_cache_for_path(path: &StrictPath, cache_path: &StrictPath, manifest: &Manifest) {
+        match path.metadata().ok().and_then(|meta| Self::cache_key(&meta)) {
+            Some(key) => Self::save_cache_with_key(cache_path, &key, manifest),
+            None => log::warn!("Unable to determine manifest cache key: {path:?}"),
+        }
     }
 
-    fn save_cache_with_key(cache_path: &StrictPath, key: &str, manifest: Manifest) -> Manifest {
-        if let Err(e) = Self::save_cache(cache_path, key, &manifest) {
+    fn save_cache_with_key(cache_path: &StrictPath, key: &str, manifest: &Manifest) {
+        if let Err(e) = Self::save_cache(cache_path, key, manifest) {
             log::warn!("Unable to write manifest cache: {cache_path:?} - {e}");
         }
-        manifest
     }
 
     fn load_cached(path: &StrictPath, cache_path: &StrictPath) -> Result<Self, crate::prelude::AnyError> {
-        if !path.exists() {
-            return Ok(Self::default().initialize());
-        }
-        let raw = path.as_std_path_buf().and_then(std::fs::read)?;
-        let key = Self::cache_key(&raw);
-        if let Ok(bytes) = cache_path.as_std_path_buf().and_then(std::fs::read)
+        let metadata = match path.metadata() {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default().initialize()),
+            Err(e) => return Err(e.into()),
+        };
+        let key = Self::cache_key(&metadata);
+        if let Some(key) = &key
+            && let Ok(bytes) = cache_path.as_std_path_buf().and_then(std::fs::read)
             && let Some(body) = bytes
                 .strip_prefix(key.as_bytes())
                 .and_then(|rest| rest.strip_prefix(b"\n"))
@@ -559,9 +569,16 @@ impl Manifest {
             return Ok(manifest);
         }
 
+        let raw = path.as_std_path_buf().and_then(std::fs::read)?;
+        let post_key = path.metadata().ok().and_then(|meta| Self::cache_key(&meta));
         let content = String::from_utf8(raw)?;
         let manifest = Self::load_from_string(&content)?;
-        Ok(Self::save_cache_with_key(cache_path, &key, manifest))
+        if let Some(key) = key.as_deref()
+            && post_key.as_deref() == Some(key)
+        {
+            Self::save_cache_with_key(cache_path, key, &manifest);
+        }
+        Ok(manifest)
     }
 
     /// Readers must never see a partial or mixed file, so publish a complete temporary file by rename.
@@ -717,7 +734,7 @@ impl Manifest {
                 })?;
 
                 if primary {
-                    Self::save_cache_for_content(&Self::cache_path(), &manifest_string, manifest);
+                    Self::save_cache_for_path(&path, &Self::cache_path(), &manifest);
                 }
 
                 let new_etag = res
@@ -1137,17 +1154,41 @@ game:
     }
 
     #[test]
-    fn changed_manifest_invalidates_cache_even_with_same_size_and_mtime() {
+    fn matching_cache_key_skips_reading_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        yaml.write_with_content(":::not valid yaml:::").unwrap();
+        let key = Manifest::cache_key(&yaml.metadata().unwrap()).unwrap();
+        let cached = Manifest::load_from_string("cached: {}\n").unwrap();
+        Manifest::save_cache(&cache, &key, &cached).unwrap();
+
+        assert_eq!(cached, Manifest::load_cached(&yaml, &cache).unwrap());
+    }
+
+    #[test]
+    fn changed_size_or_mtime_invalidates_cache() {
         let dir = tempfile::tempdir().unwrap();
         let (yaml, cache) = cache_paths(&dir);
         yaml.write_with_content("first: {}\n").unwrap();
         Manifest::load_cached(&yaml, &cache).unwrap();
-        let old_time = filetime::FileTime::from_last_modification_time(&yaml.metadata().unwrap());
-        yaml.write_with_content("other: {}\n").unwrap();
-        filetime::set_file_mtime(yaml.as_std_path_buf().unwrap(), old_time).unwrap();
 
-        let expected = Manifest::load_from_string("other: {}\n").unwrap();
-        assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
+        // Size change invalidates even if mtime is preserved.
+        let old_time = filetime::FileTime::from_last_modification_time(&yaml.metadata().unwrap());
+        yaml.write_with_content("second: {}\n").unwrap();
+        filetime::set_file_mtime(yaml.as_std_path_buf().unwrap(), old_time).unwrap();
+        assert_eq!(
+            Manifest::load_from_string("second: {}\n").unwrap(),
+            Manifest::load_cached(&yaml, &cache).unwrap(),
+        );
+
+        // Mtime change invalidates even if size is unchanged.
+        yaml.write_with_content("thirds: {}\n").unwrap();
+        let newer_time = filetime::FileTime::from_unix_time(old_time.unix_seconds() + 1, old_time.nanoseconds());
+        filetime::set_file_mtime(yaml.as_std_path_buf().unwrap(), newer_time).unwrap();
+        assert_eq!(
+            Manifest::load_from_string("thirds: {}\n").unwrap(),
+            Manifest::load_cached(&yaml, &cache).unwrap(),
+        );
     }
 
     #[test]
@@ -1161,8 +1202,16 @@ game:
         assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
 
         let stale = Manifest::load_from_string("stale: {}\n").unwrap();
-        Manifest::save_cache(&cache, "0.0.0:0000000000000000:deadbeef", &stale).unwrap();
-        assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
+        let valid_key = Manifest::cache_key(&yaml.metadata().unwrap()).unwrap();
+        let parts: Vec<&str> = valid_key.splitn(4, ':').collect();
+        assert_eq!(4, parts.len());
+        for bad_key in [
+            format!("{}-wrong:{}:{}:{}", parts[0], parts[1], parts[2], parts[3]),
+            format!("{}:{}-wrong:{}:{}", parts[0], parts[1], parts[2], parts[3]),
+        ] {
+            Manifest::save_cache(&cache, &bad_key, &stale).unwrap();
+            assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
+        }
 
         std::fs::remove_file(cache.as_std_path_buf().unwrap()).unwrap();
         std::fs::create_dir(cache.as_std_path_buf().unwrap()).unwrap();
@@ -2429,19 +2478,18 @@ secondary-game:
     }
 
     #[test]
-    fn save_cache_for_content_populates_cache_hit_for_load_cached() {
+    fn save_cache_for_path_populates_cache_hit_for_load_cached() {
         let dir = tempfile::tempdir().unwrap();
         let (yaml, cache) = cache_paths(&dir);
         let content = "game:\n  files:\n    <home>/save.dat: {}\n";
         yaml.write_with_content(content).unwrap();
 
         let parsed = Manifest::load_from_string(content).unwrap();
-        let returned = Manifest::save_cache_for_content(&cache, content, parsed.clone());
-        assert_eq!(parsed, returned);
+        Manifest::save_cache_for_path(&yaml, &cache, &parsed);
         assert!(cache.exists());
 
         let (key, stored) = decode_cache(&std::fs::read(cache.as_std_path_buf().unwrap()).unwrap());
-        assert_eq!(Manifest::cache_key(content.as_bytes()), key);
+        assert_eq!(Manifest::cache_key(&yaml.metadata().unwrap()).unwrap(), key);
         assert_eq!(parsed, stored);
         assert_eq!(parsed, Manifest::load_cached(&yaml, &cache).unwrap());
     }
