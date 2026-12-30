@@ -316,11 +316,14 @@ pub fn parse_paths(
             }
         }
         Store::Steam => {
-            if let Some(steam_shortcut) = steam_shortcut
-                && let Some(start_dir) = &steam_shortcut.start_dir
-                && start_dir.interpret().is_ok()
-            {
-                add_path!(path.replace(p::BASE, &start_dir.globbable()));
+            for install_dir in steam_shortcut.iter().flat_map(|x| x.install_dirs()) {
+                if install_dir.interpret().is_ok() {
+                    add_path!(
+                        path.replace(p::BASE, &install_dir.globbable())
+                            .replace(p::STORE_USER_ID, "*")
+                            .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
+                    );
+                }
             }
 
             if Os::HOST == Os::Linux {
@@ -2558,6 +2561,7 @@ mod tests {
         let shortcut = SteamShortcut {
             id: 4000000001,
             start_dir: None,
+            parent_install_dirs: vec![],
             exe: None,
         };
 
@@ -3188,6 +3192,7 @@ mod tests {
         let shortcut = SteamShortcut {
             id: 202,
             start_dir: None,
+            parent_install_dirs: vec![],
             exe: None,
         };
         let entry = GameFileEntry::default();
@@ -3564,9 +3569,12 @@ mod tests {
         std::fs::create_dir_all(&bracketed_dir).unwrap();
         let start_dir = StrictPath::from(bracketed_dir.as_path());
         let expected_glob = start_dir.globbable();
+        let parent_dir = StrictPath::from(tmp.path());
+        let expected_parent_glob = parent_dir.globbable();
         let shortcut = SteamShortcut {
             id: 999,
             start_dir: Some(start_dir),
+            parent_install_dirs: vec![parent_dir],
             exe: None,
         };
         let root = Root::new("/steam", Store::Steam);
@@ -3575,18 +3583,24 @@ mod tests {
         let ids = game.all_ids();
         let entry = GameFileEntry::default();
 
-        let with_shortcut = parsed_raw(parse_paths(
-            "<base>/save.dat",
-            &entry,
-            &root,
-            Some("game"),
-            None,
-            &ids,
-            &manifest_dir,
-            Some(&shortcut),
-            Os::Windows,
-        ));
-        assert!(with_shortcut.contains(&(format!("{expected_glob}/save.dat"), false)));
+        for (path, expected) in [
+            ("<base>/save.dat", "save.dat"),
+            ("<base>/<storeUserId>/save.dat", "*/save.dat"),
+        ] {
+            let with_shortcut = parsed_raw(parse_paths(
+                path,
+                &entry,
+                &root,
+                Some("game"),
+                None,
+                &ids,
+                &manifest_dir,
+                Some(&shortcut),
+                Os::Windows,
+            ));
+            assert!(with_shortcut.contains(&(format!("{expected_glob}/{expected}"), false)));
+            assert!(with_shortcut.contains(&(format!("{expected_parent_glob}/{expected}"), false)));
+        }
         assert!(expected_glob.contains("[[]1[]]"));
 
         let without_shortcut = parsed_raw(parse_paths(
@@ -3615,6 +3629,7 @@ mod tests {
         let shortcut = SteamShortcut {
             id: 300,
             start_dir: None,
+            parent_install_dirs: vec![],
             exe: None,
         };
         let root = Root::new("/steam", Store::Steam);
@@ -3993,6 +4008,7 @@ mod tests {
             SteamShortcut {
                 id: 4444,
                 start_dir: None,
+                parent_install_dirs: vec![],
                 exe: None,
             },
         );

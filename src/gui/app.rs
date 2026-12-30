@@ -665,7 +665,7 @@ impl App {
                             let roots = config.expanded_roots();
                             let layout = BackupLayout::new(config.backup.path.clone());
                             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-                            let steam = SteamShortcuts::scan(&title_finder);
+                            let steam = SteamShortcuts::scan(&manifest, &title_finder);
                             let steam_index =
                                 Arc::new(SteamIndex::scan(&roots, &app_dir(), &subjects, &manifest, &steam));
                             let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
@@ -1680,7 +1680,7 @@ impl App {
                                 let title_finder = TitleFinder::new(&config, &manifest, existing_backups.clone());
                                 let subjects: Vec<_> = manifest.processable_titles().cloned().collect();
                                 let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
-                                let shortcuts = SteamShortcuts::scan(&title_finder);
+                                let shortcuts = SteamShortcuts::scan(&manifest, &title_finder);
                                 Arc::new(watch::Index::build(
                                     &config,
                                     &manifest,

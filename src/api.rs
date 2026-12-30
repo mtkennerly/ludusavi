@@ -54,7 +54,7 @@ impl Ludusavi {
 
         let title_finder = TitleFinder::new(config, manifest, layout.restorable_game_set());
 
-        let steam_shortcuts = SteamShortcuts::scan(&title_finder);
+        let steam_shortcuts = SteamShortcuts::scan(manifest, &title_finder);
 
         (layout, title_finder, steam_shortcuts)
     }

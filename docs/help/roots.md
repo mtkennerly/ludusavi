@@ -17,11 +17,18 @@ along with the root's type:
   then Ludusavi will also back up any Proton save data for those games.
   This requires the shortcut name in Steam to match the title by which Ludusavi knows the game
   (i.e., the title of its PCGamingWiki article).
+
+  Ludusavi treats the shortcut's start directory as the game's install folder.
+  If that's just a subfolder (e.g., `Some Game/Binaries/Win64`),
+  then Ludusavi will also check any parent folder named like the game or its usual install folder.
 * For a Heroic root, this should be the folder containing the `gog_store`
   and `GamesConfig` subdirectories.
 
   Ludusavi can find GOG, Epic, Amazon, and sideloaded game saves in Heroic's game install folders.
   On Linux, Ludusavi can also find saves in Heroic's Wine, Proton, and Lutris prefixes.
+
+  If a sideloaded game starts in a subfolder of its install folder,
+  then Ludusavi will also check any parent folder named like the game or its usual install folder.
 
   When using Wine prefixes with Heroic, Ludusavi will back up the `*.reg` files
   if the game is known to have registry-based saves.
@@ -32,8 +39,14 @@ along with the root's type:
   Ludusavi expects the game YAML files to contain a few fields,
   particularly `name` and either `game.working_dir` or `game.exe`.
   Games will be skipped if they don't have the necessary fields.
+
+  If the game starts in a subfolder of its install folder,
+  then Ludusavi will also check any parent folder named like the game or its usual install folder.
 * For a Faugus root, this should be the folder containing `games.json`.
   That's typically `~/.config/faugus-launcher` or `~/.var/app/io.github.Faugus.faugus-launcher/config/faugus-launcher`.
+
+  If the game starts in a subfolder of its install folder,
+  then Ludusavi will also check any parent folder named like the game or its usual install folder.
 * For an Epic root, this should either be:
 
   * the folder you chose as the "install location" for your games (original 2018 launcher)

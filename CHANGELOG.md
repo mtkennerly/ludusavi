@@ -3,6 +3,15 @@
 * Fixed:
   * The `<storeGameId>` placeholder was not expanded for GOG Galaxy roots.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/724))
+  * If a non-Steam shortcut, Lutris game, Faugus game, or sideloaded Heroic game
+    started in a subfolder of its install folder (e.g., `Some Game/Binaries/Win64`),
+    then Ludusavi treated the subfolder as the install folder and missed any saves outside of it.
+    Now, Ludusavi also checks parent folders named like the game or its usual install folder.
+  * For non-Steam shortcuts, Ludusavi missed any saves in the install folder
+    that were organized by store user ID (e.g., `<base>/SaveGame/<storeUserId>`).
+  * Title normalization did not recognize a game when only one of the titles had a `!` or `?`
+    (e.g., `Foo Bar` instead of `Foo: Bar!`).
+    If a title matches including the punctuation, then that match still takes priority.
 * Changed:
   * Multi-game backup scans are faster by indexing each Steam root's `userdata`
     and `steamapps/compatdata` folders once instead of checking missing Steam ID
