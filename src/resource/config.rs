@@ -1766,9 +1766,108 @@ impl Config {
         #[cfg(not(target_os = "windows"))]
         let detected_epic = vec![];
 
+        #[cfg(target_os = "windows")]
+        let detected_windows_stores: Vec<(String, Store)> = {
+            let home = CommonPath::Home.get().map(str::to_owned);
+            let mut excluded: Vec<&str> = vec![pf32.as_str(), pf64.as_str()];
+            if let Some(home) = home.as_deref() {
+                excluded.push(home);
+            }
+
+            let mut roots = vec![];
+            let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+
+            // Ubisoft Connect / Uplay:
+            let mut uplay_launcher_dirs = vec![];
+            for key_path in [r"SOFTWARE\WOW6432Node\Ubisoft\Launcher", r"SOFTWARE\Ubisoft\Launcher"] {
+                if let Ok(key) = hklm.open_subkey(key_path)
+                    && let Ok(dir) = key.get_value::<String, &str>("InstallDir")
+                {
+                    uplay_launcher_dirs.push(dir);
+                }
+            }
+            let mut uplay_game_paths = vec![];
+            for key_path in [
+                r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs",
+                r"SOFTWARE\Ubisoft\Launcher\Installs",
+            ] {
+                if let Ok(installs) = hklm.open_subkey(key_path) {
+                    for subkey_name in installs.enum_keys().flatten() {
+                        if let Ok(game_key) = installs.open_subkey(&subkey_name)
+                            && let Ok(dir) = game_key.get_value::<String, &str>("InstallDir")
+                        {
+                            uplay_game_paths.push(dir);
+                        }
+                    }
+                }
+            }
+            roots.extend(detect_uplay_roots(&uplay_launcher_dirs, &uplay_game_paths, &excluded));
+
+            // EA App:
+            if let Some(local_app_data) = CommonPath::DataLocal.get() {
+                let ea_desktop_dir = std::path::Path::new(local_app_data)
+                    .join("Electronic Arts")
+                    .join("EA Desktop");
+                roots.extend(detect_ea_app_roots_in(&ea_desktop_dir, &excluded));
+            }
+            let mut ea_game_paths = vec![];
+            for key_path in [r"SOFTWARE\WOW6432Node\EA Games", r"SOFTWARE\EA Games"] {
+                if let Ok(games_key) = hklm.open_subkey(key_path) {
+                    for subkey_name in games_key.enum_keys().flatten() {
+                        if let Ok(game_key) = games_key.open_subkey(&subkey_name)
+                            && let Ok(dir) = game_key.get_value::<String, &str>("Install Dir")
+                        {
+                            ea_game_paths.push(dir);
+                        }
+                    }
+                }
+            }
+            roots.extend(detect_parent_roots_from_install_paths(
+                &ea_game_paths,
+                Store::Ea,
+                &excluded,
+            ));
+
+            // Origin:
+            let program_data = std::env::var("PROGRAMDATA").unwrap_or_else(|_| "C:/ProgramData".to_string());
+            let origin_xml = std::path::Path::new(program_data.trim_end_matches(['\\', '/']))
+                .join("Origin")
+                .join("local.xml");
+            if let Some(origin_root) = detect_origin_root_in(&origin_xml, &excluded) {
+                roots.push(origin_root);
+            }
+
+            // Microsoft Store / Xbox:
+            const DRIVE_FIXED: u32 = 3;
+            let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+            for i in 0..26u8 {
+                if (mask & (1 << i)) == 0 {
+                    continue;
+                }
+                let drive = (b'A' + i) as char;
+                let root_w: Vec<u16> = format!("{drive}:\\\0").encode_utf16().collect();
+                let drive_type = unsafe {
+                    windows::Win32::Storage::FileSystem::GetDriveTypeW(windows::core::PCWSTR(root_w.as_ptr()))
+                };
+                if drive_type != DRIVE_FIXED {
+                    continue;
+                }
+                let marker = format!("{drive}:\\.GamingRoot");
+                if let Ok(bytes) = std::fs::read(&marker)
+                    && let Some(xbox_root) = parse_gaming_root_bytes(drive, &bytes, &excluded)
+                {
+                    roots.push(xbox_root);
+                }
+            }
+
+            roots
+        };
+        #[cfg(not(target_os = "windows"))]
+        let detected_windows_stores: Vec<(String, Store)> = vec![];
+
         let mut checked = HashSet::<StrictPath>::new();
         let mut roots = vec![];
-        for (path, store) in [candidates, detected_steam, detected_epic].concat() {
+        for (path, store) in [candidates, detected_steam, detected_epic, detected_windows_stores].concat() {
             let Ok(sp) = StrictPath::new(path).interpreted() else {
                 continue;
             };
@@ -2384,6 +2483,217 @@ fn detect_epic_roots_in(manifest_dir: &std::path::Path) -> Vec<(String, Store)> 
     }
 
     install_dirs.into_iter().map(|x| (x, Store::Epic)).collect()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_root_path(raw: &str, excluded_dirs: &[&str]) -> Option<String> {
+    use typed_path::{Utf8WindowsComponent, Utf8WindowsPath, Utf8WindowsPrefix};
+
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let win_path = trimmed.replace('/', "\\");
+    let mut has_supported_prefix = false;
+    let mut has_root_dir = false;
+    let mut has_normal = false;
+
+    for component in Utf8WindowsPath::new(&win_path).components() {
+        match component {
+            Utf8WindowsComponent::Prefix(prefix) => {
+                has_supported_prefix =
+                    matches!(prefix.kind(), Utf8WindowsPrefix::Disk(_) | Utf8WindowsPrefix::UNC(_, _));
+            }
+            Utf8WindowsComponent::RootDir => has_root_dir = true,
+            Utf8WindowsComponent::Normal(_) => has_normal = true,
+            Utf8WindowsComponent::CurDir | Utf8WindowsComponent::ParentDir => return None,
+        }
+    }
+
+    if !(has_supported_prefix && has_root_dir && has_normal) {
+        return None;
+    }
+
+    let normalized = win_path.replace('\\', "/");
+    let normalized_lower = normalized.to_ascii_lowercase();
+    for excluded in excluded_dirs {
+        let excluded_normalized = excluded
+            .trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !excluded_normalized.is_empty() && normalized_lower == excluded_normalized {
+            return None;
+        }
+    }
+
+    Some(normalized)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_parent_roots_from_install_paths(
+    install_paths: &[String],
+    store: Store,
+    excluded_dirs: &[&str],
+) -> Vec<(String, Store)> {
+    let mut seen = HashSet::new();
+    let mut roots = vec![];
+
+    for raw in install_paths {
+        let normalized = raw.trim().replace('\\', "/").trim_end_matches('/').to_string();
+        let Some((parent, leaf)) = normalized.rsplit_once('/') else {
+            continue;
+        };
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            continue;
+        }
+        let Some(root) = normalize_windows_root_path(parent, excluded_dirs) else {
+            continue;
+        };
+        if seen.insert(root.to_ascii_lowercase()) {
+            roots.push((root, store));
+        }
+    }
+
+    roots.sort_by(|(a, _), (b, _)| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    roots
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_uplay_roots(
+    launcher_dirs: &[String],
+    install_paths: &[String],
+    excluded_dirs: &[&str],
+) -> Vec<(String, Store)> {
+    let mut seen = HashSet::new();
+    let mut roots = vec![];
+
+    for raw in launcher_dirs {
+        if let Some(root) = normalize_windows_root_path(raw, excluded_dirs)
+            && seen.insert(root.to_ascii_lowercase())
+        {
+            roots.push((root, Store::Uplay));
+        }
+    }
+
+    for (root, store) in detect_parent_roots_from_install_paths(install_paths, Store::Uplay, excluded_dirs) {
+        if seen.insert(root.to_ascii_lowercase()) {
+            roots.push((root, store));
+        }
+    }
+
+    roots
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_ea_app_roots_in(ea_desktop_dir: &std::path::Path, excluded_dirs: &[&str]) -> Vec<(String, Store)> {
+    let Ok(entries) = std::fs::read_dir(ea_desktop_dir) else {
+        return vec![];
+    };
+
+    let mut ini_paths: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_file() {
+                return None;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !(file_name.starts_with("user_") && file_name.ends_with(".ini")) {
+                return None;
+            }
+            Some((file_name, entry.path()))
+        })
+        .collect();
+    ini_paths.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    let mut seen = HashSet::new();
+    let mut roots = vec![];
+
+    for (_, path) in ini_paths {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in content.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if !key.trim().eq_ignore_ascii_case("user.downloadinplacedir") {
+                continue;
+            }
+            if let Some(root) = normalize_windows_root_path(value, excluded_dirs)
+                && seen.insert(root.to_ascii_lowercase())
+            {
+                roots.push((root, Store::Ea));
+            }
+        }
+    }
+
+    roots.sort_by(|(a, _), (b, _)| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    roots
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_origin_root_in(local_xml_path: &std::path::Path, excluded_dirs: &[&str]) -> Option<(String, Store)> {
+    use std::sync::LazyLock;
+
+    static RE_SETTING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)<Setting\b[^>]*>").unwrap());
+    static RE_KEY: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"(?i)\bkey\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+    static RE_VALUE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"(?i)\bvalue\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+
+    let content = std::fs::read_to_string(local_xml_path).ok()?;
+    for tag in RE_SETTING.find_iter(&content) {
+        let raw_tag = tag.as_str();
+        let Some(key_caps) = RE_KEY.captures(raw_tag) else {
+            continue;
+        };
+        let key = key_caps.get(1).or_else(|| key_caps.get(2))?.as_str();
+        if !key.eq_ignore_ascii_case("DownloadInPlaceDir") {
+            continue;
+        }
+        let Some(val_caps) = RE_VALUE.captures(raw_tag) else {
+            continue;
+        };
+        let value = val_caps.get(1).or_else(|| val_caps.get(2))?.as_str();
+        let unescaped = value
+            .replace("&amp;", "&")
+            .replace("&apos;", "'")
+            .replace("&quot;", "\"");
+        let root = normalize_windows_root_path(&unescaped, excluded_dirs)?;
+        return Some((root, Store::Origin));
+    }
+
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_gaming_root_bytes(drive_letter: char, bytes: &[u8], excluded_dirs: &[&str]) -> Option<(String, Store)> {
+    if !drive_letter.is_ascii_alphabetic() || bytes.len() < 10 || &bytes[0..4] != b"RGBX" {
+        return None;
+    }
+
+    let mut units = Vec::new();
+    for chunk in bytes[8..].chunks_exact(2) {
+        let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+
+    let rel = String::from_utf16(&units).ok()?;
+    let rel = rel.replace('\\', "/");
+    let rel = rel.trim().trim_matches('/');
+    if rel.is_empty() || rel.contains(':') {
+        return None;
+    }
+
+    let full = format!("{}:/{rel}", drive_letter.to_ascii_uppercase());
+    let root = normalize_windows_root_path(&full, excluded_dirs)?;
+    Some((root, Store::Microsoft))
 }
 
 #[cfg(test)]
@@ -4406,5 +4716,176 @@ customGames:
         toggled.toggle("game", &forward, None);
         assert!(!toggled.is_ignored("game", &forward, None));
         assert!(toggled.0.is_empty());
+    }
+
+    #[test]
+    fn detect_uplay_roots_includes_launcher_and_filtered_game_parents() {
+        let excluded = ["C:/Program Files (x86)", "C:/Program Files", "C:/Users/Alice"];
+        let launcher_dirs: Vec<String> = [
+            r"D:\Ubisoft\Ubisoft Game Launcher\",
+            r"C:\Program Files (x86)",
+            r"D:\",
+            r"d:\ubisoft\ubisoft game launcher",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let game_paths: Vec<String> = [
+            r"E:\Games\Ubisoft\AC Odyssey\",
+            r"e:\games\ubisoft\Far Cry 6",
+            r"D:\Ubisoft\Ubisoft Game Launcher\SubGame",
+            r"D:\DirectOnDrive",
+            r"C:\Program Files (x86)\DirectGame",
+            r"Relative\Game",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        assert_eq!(
+            vec![
+                ("D:/Ubisoft/Ubisoft Game Launcher".to_string(), Store::Uplay),
+                ("E:/Games/Ubisoft".to_string(), Store::Uplay),
+            ],
+            detect_uplay_roots(&launcher_dirs, &game_paths, &excluded),
+        );
+    }
+
+    #[test]
+    fn detect_ea_app_roots_parses_user_inis_and_skips_unrelated_and_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let excluded = ["C:/Program Files (x86)", "C:/Program Files", "C:/Users/Alice"];
+
+        std::fs::write(tmp.path().join("other.ini"), "user.downloadinplacedir=D:\\Ignored\\\n").unwrap();
+        std::fs::write(
+            tmp.path().join("user_111.ini"),
+            "# comment\nuser.other=1\nuser.downloadinplacedir=D:\\Games\\EA Games\\\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("user_222.ini"),
+            "USER.DOWNLOADINPLACEDIR = d:/games/ea games\nuser.downloadinplacedir=E:\\EA Library\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("user_333.ini"),
+            "user.downloadinplacedir=D:\\\nuser.downloadinplacedir=C:\\Users\\Alice\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec![
+                ("D:/Games/EA Games".to_string(), Store::Ea),
+                ("E:/EA Library".to_string(), Store::Ea),
+            ],
+            detect_ea_app_roots_in(tmp.path(), &excluded),
+        );
+
+        let install_paths: Vec<String> = [
+            r"F:\EA Custom\Game 1\",
+            r"f:\ea custom\Game 2",
+            r"D:\DirectGame",
+            r"C:\Program Files\DirectGame",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            vec![("F:/EA Custom".to_string(), Store::Ea)],
+            detect_parent_roots_from_install_paths(&install_paths, Store::Ea, &excluded),
+        );
+    }
+
+    #[test]
+    fn detect_origin_root_parses_local_xml_in_any_attribute_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xml_path = tmp.path().join("local.xml");
+        let excluded = ["C:/Program Files (x86)", "C:/Program Files", "C:/Users/Alice"];
+
+        // Missing file.
+        assert_eq!(None, detect_origin_root_in(&xml_path, &excluded));
+
+        // `value` before `key` with XML entity escaping.
+        std::fs::write(
+            &xml_path,
+            r#"<Settings><Setting value="D:\Games\Origin &amp; EA\" key="DownloadInPlaceDir" type="10"/></Settings>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Some(("D:/Games/Origin & EA".to_string(), Store::Origin)),
+            detect_origin_root_in(&xml_path, &excluded),
+        );
+
+        // `key` before `value` with single quotes.
+        std::fs::write(
+            &xml_path,
+            r#"<Settings><Setting key='DownloadInPlaceDir' value='E:\Origin Games'/></Settings>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Some(("E:/Origin Games".to_string(), Store::Origin)),
+            detect_origin_root_in(&xml_path, &excluded),
+        );
+
+        // Invalid / unrelated XML entries.
+        for content in [
+            r#"<Settings><Setting key="DownloadInPlaceDir" value="D:\"/></Settings>"#,
+            r#"<Settings><Setting key="DownloadInPlaceDir" value="C:\Program Files"/></Settings>"#,
+            r#"<Settings><Setting key="OtherSetting" value="E:\Ignored"/></Settings>"#,
+        ] {
+            std::fs::write(&xml_path, content).unwrap();
+            assert_eq!(
+                None,
+                detect_origin_root_in(&xml_path, &excluded),
+                "expected None for {content}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_gaming_root_bytes_validates_magic_utf16le_and_relative_paths() {
+        let excluded = ["C:/Program Files (x86)", "C:/Program Files", "C:/Users/Alice"];
+        let encode = |magic: &[u8; 4], path: &str| -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(magic);
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            for unit in path.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes
+        };
+
+        assert_eq!(
+            Some(("D:/XboxGames".to_string(), Store::Microsoft)),
+            parse_gaming_root_bytes('d', &encode(b"RGBX", "XboxGames"), &excluded),
+        );
+        assert_eq!(
+            Some(("E:/Games/XboxGames".to_string(), Store::Microsoft)),
+            parse_gaming_root_bytes('E', &encode(b"RGBX", r"Games\XboxGames\"), &excluded),
+        );
+
+        assert_eq!(
+            None,
+            parse_gaming_root_bytes('D', &encode(b"NOPE", "XboxGames"), &excluded)
+        );
+        assert_eq!(None, parse_gaming_root_bytes('D', b"RGBX\x01\x00\x00\x00", &excluded));
+        assert_eq!(None, parse_gaming_root_bytes('D', &encode(b"RGBX", ""), &excluded));
+        assert_eq!(
+            None,
+            parse_gaming_root_bytes('D', &encode(b"RGBX", r"..\Other"), &excluded)
+        );
+        assert_eq!(
+            None,
+            parse_gaming_root_bytes('D', &encode(b"RGBX", r"C:\XboxGames"), &excluded)
+        );
+        assert_eq!(
+            None,
+            parse_gaming_root_bytes('1', &encode(b"RGBX", "XboxGames"), &excluded)
+        );
+        assert_eq!(
+            None,
+            parse_gaming_root_bytes('C', &encode(b"RGBX", "Program Files"), &excluded)
+        );
     }
 }
