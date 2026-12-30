@@ -1,3 +1,9 @@
+## Unreleased
+
+* Fixed:
+  * The `<storeGameId>` placeholder was not expanded for GOG Galaxy roots.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/724))
+
 ## v0.32.2 (2026-12-27)
 
 * Fixed:
