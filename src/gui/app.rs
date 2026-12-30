@@ -4145,16 +4145,27 @@ impl App {
         }
     }
 
+    fn map_subscription_event(
+        event: iced::Event,
+        status: iced::event::Status,
+        window: iced::window::Id,
+    ) -> Option<Message> {
+        match event {
+            iced::Event::Keyboard(event @ keyboard::Event::ModifiersChanged(_)) => Some(Message::KeyboardEvent(event)),
+            iced::Event::Keyboard(event) if status == iced::event::Status::Ignored => {
+                Some(Message::KeyboardEvent(event))
+            }
+            iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::CloseRequested),
+            iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+            iced::Event::Window(iced::window::Event::Closed) => Some(Message::WindowClosed(window)),
+            _ => None,
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             iced::system::theme_changes().map(Message::SystemThemeChanged),
-            iced::event::listen_with(|event, _status, window| match event {
-                iced::Event::Keyboard(event) => Some(Message::KeyboardEvent(event)),
-                iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::CloseRequested),
-                iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
-                iced::Event::Window(iced::window::Event::Closed) => Some(Message::WindowClosed(window)),
-                _ => None,
-            }),
+            iced::event::listen_with(Self::map_subscription_event),
             rclone_monitor::run().map(Message::RcloneMonitor),
             single_instance::subscription().map(Message::Activate),
             tray::subscription().map(Message::Tray),
@@ -7591,5 +7602,30 @@ mod tests {
             }
             other => panic!("expected ConfirmCloudSync, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn captured_keyboard_events_are_ignored_except_modifiers() {
+        let window = iced::window::Id::unique();
+        let tab = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        assert!(App::map_subscription_event(tab.clone(), iced::event::Status::Captured, window).is_none());
+        assert!(matches!(
+            App::map_subscription_event(tab, iced::event::Status::Ignored, window),
+            Some(Message::KeyboardEvent(_))
+        ));
+
+        let modifiers = iced::Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT));
+        assert!(matches!(
+            App::map_subscription_event(modifiers, iced::event::Status::Captured, window),
+            Some(Message::KeyboardEvent(_))
+        ));
     }
 }
