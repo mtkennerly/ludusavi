@@ -320,7 +320,11 @@ pub fn parse_paths(
                 && let Some(start_dir) = &steam_shortcut.start_dir
                 && start_dir.interpret().is_ok()
             {
-                add_path!(path.replace(p::BASE, &start_dir.globbable()));
+                add_path!(
+                    path.replace(p::BASE, &start_dir.globbable())
+                        .replace(p::STORE_USER_ID, "*")
+                        .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
+                );
             }
 
             if Os::HOST == Os::Linux {
@@ -3525,18 +3529,23 @@ mod tests {
         let ids = game.all_ids();
         let entry = GameFileEntry::default();
 
-        let with_shortcut = parsed_raw(parse_paths(
-            "<base>/save.dat",
-            &entry,
-            &root,
-            Some("game"),
-            None,
-            &ids,
-            &manifest_dir,
-            Some(&shortcut),
-            Os::Windows,
-        ));
-        assert!(with_shortcut.contains(&(format!("{expected_glob}/save.dat"), false)));
+        for (path, expected) in [
+            ("<base>/save.dat", "save.dat"),
+            ("<base>/<storeUserId>/save.dat", "*/save.dat"),
+        ] {
+            let with_shortcut = parsed_raw(parse_paths(
+                path,
+                &entry,
+                &root,
+                Some("game"),
+                None,
+                &ids,
+                &manifest_dir,
+                Some(&shortcut),
+                Os::Windows,
+            ));
+            assert!(with_shortcut.contains(&(format!("{expected_glob}/{expected}"), false)));
+        }
         assert!(expected_glob.contains("[[]1[]]"));
 
         let without_shortcut = parsed_raw(parse_paths(

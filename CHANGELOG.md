@@ -1,3 +1,9 @@
+## Unreleased
+
+* Fixed:
+  * For non-Steam shortcuts, Ludusavi missed any saves in the install folder
+    that were organized by store user ID (e.g., `<base>/SaveGame/<storeUserId>`).
+
 ## v0.32.2 (2026-12-27)
 
 * Fixed:
