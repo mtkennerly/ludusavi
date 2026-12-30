@@ -375,7 +375,7 @@ mod tests {
     }
 
     fn title_finder() -> TitleFinder {
-        TitleFinder::new(&Default::default(), &manifest(), Default::default())
+        TitleFinder::new(&Default::default(), manifest(), Default::default())
     }
 
     #[test]
@@ -549,7 +549,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let finder = TitleFinder::new(&Default::default(), manifest, Default::default());
 
         // Matching slug takes precedence over a name that also matches another game.
         let by_slug = Pending {

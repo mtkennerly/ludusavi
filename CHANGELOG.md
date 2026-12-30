@@ -14,6 +14,9 @@
   * Loading the manifest cache is faster by checking `manifest.yaml`'s size and
     modification time instead of reading and hashing the full file on every run.
     ([Prototyped by beallio](https://github.com/mtkennerly/ludusavi/pull/719))
+  * Operations for specific games are faster by building title lookup tables lazily
+    and skipping full-manifest title normalization for unrelated launcher entries.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/720))
 
 ## v0.32.2 (2026-12-27)
 

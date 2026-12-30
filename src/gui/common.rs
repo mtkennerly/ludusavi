@@ -84,7 +84,7 @@ pub enum BackupPhase {
     Load,
     RegisterCommands {
         subjects: Vec<String>,
-        manifest: Manifest,
+        manifest: Arc<Manifest>,
         layout: Box<BackupLayout>,
         roots: Arc<Vec<Root>>,
         steam: SteamShortcuts,

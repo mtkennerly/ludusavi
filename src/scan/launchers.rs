@@ -289,7 +289,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
         let subjects: Vec<_> = manifest.0.keys().cloned().collect();
 
         let epic_v2_root = Root::Epic(root::Epic {
@@ -470,7 +470,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
         let subjects: Vec<_> = manifest.0.keys().cloned().collect();
         let epic_root = Root::Epic(root::Epic {
             path: StrictPath::from(epic_dir.as_path()),
@@ -530,7 +530,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
 
         let epic_v2_root = Root::Epic(root::Epic {
             path: format!("{}/tests/launchers/epic-v2", repo()).into(),

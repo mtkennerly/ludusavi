@@ -664,7 +664,12 @@ impl App {
 
                             let roots = config.expanded_roots();
                             let layout = BackupLayout::new(config.backup.path.clone());
-                            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                            let manifest = Arc::new(manifest);
+                            let mut title_finder =
+                                TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set());
+                            if games.is_some() || (!previewed_games.is_empty() && all_scanned) {
+                                title_finder = title_finder.for_subjects(&subjects);
+                            }
                             let steam = SteamShortcuts::scan(&title_finder);
                             let steam_index =
                                 Arc::new(SteamIndex::scan(&roots, &app_dir(), &subjects, &manifest, &steam));
@@ -685,7 +690,7 @@ impl App {
                             log::error!("Backup load task failed: {error}");
                             (
                                 vec![],
-                                Manifest::default(),
+                                Arc::new(Manifest::default()),
                                 BackupLayout::new(backup_path),
                                 Arc::new(vec![]),
                                 SteamShortcuts::default(),
@@ -1135,8 +1140,10 @@ impl App {
                             let prefix_candidates = candidate_scan_input
                                 .map(|(config, mut manifest)| {
                                     manifest.incorporate_extensions(&config);
+                                    let manifest = Arc::new(manifest);
                                     let title_finder =
-                                        TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                                        TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set())
+                                            .for_subjects(&restorables);
                                     semantic::PrefixCandidates::scan(&config, &manifest, &title_finder, &restorables)
                                 })
                                 .unwrap_or_default();
@@ -1674,10 +1681,12 @@ impl App {
                         async move {
                             tokio::task::spawn_blocking(move || {
                                 manifest.incorporate_extensions(&config);
+                                let manifest = Arc::new(manifest);
                                 let roots = config.expanded_roots();
                                 let layout = BackupLayout::new(config.backup.path.clone());
                                 let existing_backups = layout.restorable_game_set();
-                                let title_finder = TitleFinder::new(&config, &manifest, existing_backups.clone());
+                                let title_finder =
+                                    TitleFinder::new(&config, Arc::clone(&manifest), existing_backups.clone());
                                 let subjects: Vec<_> = manifest.processable_titles().cloned().collect();
                                 let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
                                 let shortcuts = SteamShortcuts::scan(&title_finder);

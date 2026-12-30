@@ -1065,32 +1065,22 @@ impl Manifest {
             .collect()
     }
 
-    pub fn resolve_alias(&self, name: &str) -> Option<String> {
-        let mut i = 0;
-        let mut lookup = name;
-        loop {
-            if i >= 100 {
-                return None;
-            }
-
+    pub fn resolve_alias(&self, name: &str) -> Option<&str> {
+        let mut lookup = self.0.get(name)?.alias.as_deref()?;
+        for _ in 1..100 {
             let game = self.0.get(lookup)?;
-            match game.alias.as_ref() {
-                Some(alias) => {
-                    lookup = alias.as_str();
-                }
-                None => {
-                    return if i == 0 { None } else { Some(lookup.to_string()) };
-                }
+            match game.alias.as_deref() {
+                Some(alias) => lookup = alias,
+                None => return Some(lookup),
             }
-
-            i += 1;
         }
+        None
     }
 
     pub fn aliases(&self) -> HashMap<String, String> {
         self.0
             .keys()
-            .filter_map(|k| self.resolve_alias(k).map(|t| (k.clone(), t)))
+            .filter_map(|k| self.resolve_alias(k).map(|t| (k.clone(), t.to_string())))
             .collect()
     }
 }
@@ -2399,8 +2389,8 @@ secondary-game:
 
         assert_eq!(None, manifest.resolve_alias("foo"));
         assert_eq!(None, manifest.resolve_alias("unknown"));
-        assert_eq!(Some(s("foo")), manifest.resolve_alias("bar"));
-        assert_eq!(Some(s("foo")), manifest.resolve_alias("baz"));
+        assert_eq!(Some("foo"), manifest.resolve_alias("bar"));
+        assert_eq!(Some("foo"), manifest.resolve_alias("baz"));
         assert_eq!(None, manifest.resolve_alias("broken"));
         assert_eq!(None, manifest.resolve_alias("self-cycle"));
         assert_eq!(None, manifest.resolve_alias("cycle-a"));

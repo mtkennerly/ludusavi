@@ -188,7 +188,7 @@ mod tests {
     }
 
     fn title_finder() -> TitleFinder {
-        TitleFinder::new(&Default::default(), &manifest(), Default::default())
+        TitleFinder::new(&Default::default(), manifest(), Default::default())
     }
 
     #[test]
@@ -351,15 +351,14 @@ mod tests {
 
         let root = root::Heroic { path: heroic_dir };
         let subject = "game-2".to_string();
-        let lazy = || TitleFinder::lazy(&Default::default(), std::sync::Arc::new(manifest()), Default::default());
 
-        let full = scan(&root, &lazy(), Some(&legendary_dir));
+        let full = scan(&root, &title_finder(), Some(&legendary_dir));
         assert!(full.contains_key("game-1"));
         assert_eq!(None, full.get(&subject));
 
         let limited = scan(
             &root,
-            &lazy().for_subjects(std::slice::from_ref(&subject)),
+            &title_finder().for_subjects(std::slice::from_ref(&subject)),
             Some(&legendary_dir),
         );
         assert_eq!(None, limited.get(&subject));
@@ -377,10 +376,10 @@ mod tests {
                 }"#,
             )
             .unwrap();
-        let full = scan(&root, &lazy(), Some(&legendary_dir));
+        let full = scan(&root, &title_finder(), Some(&legendary_dir));
         let limited = scan(
             &root,
-            &lazy().for_subjects(std::slice::from_ref(&subject)),
+            &title_finder().for_subjects(std::slice::from_ref(&subject)),
             Some(&legendary_dir),
         );
         assert!(full.contains_key(&subject));

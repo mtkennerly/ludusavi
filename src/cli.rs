@@ -300,7 +300,7 @@ fn run_inner(
             }
 
             let mut layout = BackupLayout::new(backup_dir.clone());
-            let title_finder = TitleFinder::lazy(&config, Arc::clone(&manifest), layout.restorable_game_set());
+            let title_finder = TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
             let games = match title_finder.evaluate_backup_games(|| manifest.primary_titles(), games) {
@@ -630,7 +630,7 @@ fn run_inner(
             let backup_id = backup.as_ref().map(|x| BackupId::Named(x.clone()));
 
             let manifest = Arc::new(load_manifest(&config, &mut cache, true, false).unwrap_or_default());
-            let mut title_finder = TitleFinder::lazy(&config, Arc::clone(&manifest), layout.restorable_game_set());
+            let mut title_finder = TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
             let mut games = match title_finder.evaluate_games(|| layout.restorable_game_set(), games) {
@@ -676,7 +676,7 @@ fn run_inner(
                                     ) {
                                         Ok(_) if direction == SyncDirection::Download => {
                                             layout = BackupLayout::new(restore_dir.clone());
-                                            title_finder = TitleFinder::lazy(
+                                            title_finder = TitleFinder::new(
                                                 &config,
                                                 Arc::clone(&manifest),
                                                 layout.restorable_game_set(),
@@ -877,7 +877,7 @@ fn run_inner(
 
                 let layout = BackupLayout::new(restore_dir.clone());
                 let manifest = Arc::new(load_manifest(&config, &mut cache, true, false).unwrap_or_default());
-                let title_finder = TitleFinder::lazy(&config, Arc::clone(&manifest), layout.restorable_game_set());
+                let title_finder = TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set());
 
                 let Some(game) = title_finder.find_one_by_name(&game) else {
                     return Err(Error::GameIsUnrecognized);
@@ -916,7 +916,7 @@ fn run_inner(
                     layout.restorable_game_set().into_iter().collect()
                 } else {
                     let manifest = Arc::new(load_manifest(&config, &mut cache, true, false).unwrap_or_default());
-                    let title_finder = TitleFinder::lazy(&config, Arc::clone(&manifest), layout.restorable_game_set());
+                    let title_finder = TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set());
                     let games = match title_finder.evaluate_games(BTreeSet::new, games) {
                         Ok(games) => games,
                         Err(games) => {
@@ -958,7 +958,7 @@ fn run_inner(
             reporter.suppress_overall();
 
             let layout = BackupLayout::new(path.clone());
-            let mut aliases = None;
+            let mut manifest = None;
             let selected =
                 evaluate_games_with(layout.validatable_game_set(), parse_games(games), |name, discovered| {
                     if let Some(found) = discovered.get(name) {
@@ -967,17 +967,15 @@ fn run_inner(
                     if let Some(found) = layout.find_invalid_game(name) {
                         return Some(found);
                     }
-                    let aliases = aliases.get_or_insert_with(|| {
-                        load_manifest(&config, &mut cache, true, false)
-                            .unwrap_or_default()
-                            .aliases()
-                    });
-                    let target = aliases.get(name)?;
+                    let manifest = manifest
+                        .get_or_insert_with(|| load_manifest(&config, &mut cache, true, false).unwrap_or_default());
+                    let target = manifest.resolve_alias(name)?;
                     discovered
                         .get(target)
                         .cloned()
                         .or_else(|| layout.find_invalid_game(target))
                 });
+            exit_manifest = manifest.map(Arc::new);
             let games = match selected {
                 Ok(games) => games,
                 Err(games) => {
@@ -1041,7 +1039,7 @@ fn run_inner(
             };
             let layout = BackupLayout::new(restore_dir.clone());
 
-            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+            let title_finder = TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set());
             let found = title_finder.find(TitleQuery {
                 multiple,
                 names: names.clone(),
@@ -1319,7 +1317,7 @@ fn run_inner(
             )?);
             let restore_dir = path.clone().unwrap_or_else(|| config.restore.path.clone());
             let layout = BackupLayout::new(restore_dir);
-            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+            let title_finder = TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set());
             let preview = false;
 
             let force_backup = force || force_backup;
@@ -1563,7 +1561,7 @@ fn run_inner(
             }
 
             let layout = BackupLayout::new(backup_dir.clone());
-            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+            let title_finder = TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set());
             let games = match title_finder.evaluate_backup_games(|| manifest.primary_titles(), requested) {
                 Ok(games) => games,
                 Err(games) => {
@@ -1573,11 +1571,10 @@ fn run_inner(
 
             let only_games: Option<HashSet<String>> = games_specified.then(|| games.into_iter().collect());
 
-            let build_index = |config: &Config, manifest: &Manifest| {
+            let build_index = |config: &Config, manifest: &Arc<Manifest>| {
                 let roots = config.expanded_roots();
                 let layout = BackupLayout::new(backup_dir.clone());
                 let existing_backups = layout.restorable_game_set();
-                let title_finder = TitleFinder::new(config, manifest, existing_backups.clone());
                 let subjects: Vec<_> = match &only_games {
                     Some(set) => manifest
                         .processable_titles()
@@ -1586,6 +1583,10 @@ fn run_inner(
                         .collect(),
                     None => manifest.processable_titles().cloned().collect(),
                 };
+                let mut title_finder = TitleFinder::new(config, Arc::clone(manifest), existing_backups.clone());
+                if games_specified {
+                    title_finder = title_finder.for_subjects(&subjects);
+                }
                 let launchers = Launchers::scan(&roots, manifest, &subjects, &title_finder, None);
                 let shortcuts = SteamShortcuts::scan(&title_finder);
                 watch::Index::build(
@@ -1712,13 +1713,13 @@ fn run_inner(
             TRANSLATOR.set_language(Language::English);
 
             let manifest = match load_manifest(&config, &mut cache, no_manifest_update, try_manifest_update) {
-                Ok(x) => x,
+                Ok(x) => Arc::new(x),
                 Err(e) => {
                     api::abort_error(e);
                 }
             };
 
-            match api::process(input, &config, &manifest) {
+            match api::process(input, &config, Arc::clone(&manifest)) {
                 Ok(data) => {
                     let output = serde_json::to_string_pretty(&data).unwrap();
                     println!("{output}");
@@ -1727,7 +1728,7 @@ fn run_inner(
                     api::abort_message(e);
                 }
             }
-            exit_manifest = Some(Arc::new(manifest));
+            exit_manifest = Some(manifest);
         }
         Subcommand::Schema { format, kind } => {
             let serialized = render_schema(format.unwrap_or_default(), &kind);
@@ -1799,7 +1800,7 @@ fn resolve_cloud_games(
     }
 
     let layout = BackupLayout::new(local.clone());
-    let title_finder = TitleFinder::lazy(config, manifest, layout.restorable_game_set());
+    let title_finder = TitleFinder::new(config, manifest, layout.restorable_game_set());
     let games = title_finder.evaluate_games(BTreeSet::new, games)?;
     Ok((games, Some(title_finder)))
 }
