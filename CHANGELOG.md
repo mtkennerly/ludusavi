@@ -7,6 +7,9 @@
     Now, Ludusavi also checks parent folders named like the game or its usual install folder.
   * For non-Steam shortcuts, Ludusavi missed any saves in the install folder
     that were organized by store user ID (e.g., `<base>/SaveGame/<storeUserId>`).
+  * Title normalization did not recognize a game when only one of the titles had a `!` or `?`
+    (e.g., `Foo Bar` instead of `Foo: Bar!`).
+    If a title matches including the punctuation, then that match still takes priority.
 
 ## v0.32.2 (2026-12-27)
 

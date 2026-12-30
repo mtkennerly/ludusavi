@@ -22,6 +22,9 @@ static RE_YEAR_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" \(\d+\)$
 static RE_SYMBOLS_GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[™®©:-]"#).unwrap());
 static RE_SYMBOLS_NO_GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"['"‘’“”]"#).unwrap());
 static RE_SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#" {2,}"#).unwrap());
+/// Launchers and folder names often leave these out,
+/// but we can't always ignore them because there are pairs of games like `Foo` and `Foo!`.
+const OPTIONAL_PUNCTUATION: &[char] = &['!', '?'];
 
 pub fn normalize_title(title: &str) -> String {
     let normalized = title.to_lowercase();
@@ -33,6 +36,17 @@ pub fn normalize_title(title: &str) -> String {
     let normalized = RE_SYMBOLS_NO_GAP.replace_all(&normalized, "");
     let normalized = RE_SPACES.replace_all(&normalized, " ");
     normalized.trim().replace(" & ", " and ")
+}
+
+/// Takes the output of `normalize_title`.
+/// Returns `None` if there's no optional punctuation or if nothing else would be left.
+fn strip_optional_punctuation(normalized: &str) -> Option<String> {
+    if !normalized.contains(OPTIONAL_PUNCTUATION) {
+        return None;
+    }
+    let stripped = normalized.replace(OPTIONAL_PUNCTUATION, "");
+    let stripped = RE_SPACES.replace_all(stripped.trim(), " ");
+    (!stripped.is_empty()).then(|| stripped.to_string())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,23 +108,50 @@ impl TitleFinder {
     }
 
     fn normalized_titles(&self) -> &HashMap<String, String> {
-        self.normalized.get_or_init(|| {
-            let mut normalized: HashMap<String, String> = HashMap::with_capacity(self.games.len());
-            for title in self.games.keys() {
-                match normalized.entry(normalize_title(title)) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(title.clone());
-                    }
-                    Entry::Occupied(mut entry) => {
-                        let key = entry.key();
-                        if strsim::jaro_winkler(title, key) > strsim::jaro_winkler(entry.get(), key) {
-                            entry.get_mut().clone_from(title);
-                        }
+        fn add(titles: &mut HashMap<String, String>, key: String, title: &String) {
+            match titles.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(title.clone());
+                }
+                Entry::Occupied(mut entry) => {
+                    let key = entry.key();
+                    let old = strsim::jaro_winkler(entry.get(), key);
+                    let new = strsim::jaro_winkler(title, key);
+                    // The games are unordered, so a tie needs a stable winner.
+                    if new > old || (new == old && title < entry.get()) {
+                        entry.get_mut().clone_from(title);
                     }
                 }
             }
+        }
+
+        self.normalized.get_or_init(|| {
+            let mut normalized: HashMap<String, String> = HashMap::with_capacity(self.games.len());
+            let mut stripped: HashMap<String, String> = HashMap::new();
+            for title in self.games.keys() {
+                let key = normalize_title(title);
+                if let Some(key) = strip_optional_punctuation(&key) {
+                    add(&mut stripped, key, title);
+                }
+                add(&mut normalized, key, title);
+            }
+            for (key, title) in stripped {
+                // If `Foo` and `Foo!` are different games, then "foo" is always the first one.
+                normalized.entry(key).or_insert(title);
+            }
             normalized
         })
+    }
+
+    /// Returns the matching title and the normalized form that it matched.
+    fn find_normalized(&self, name: &str) -> Option<(&String, String)> {
+        let titles = self.normalized_titles();
+        let key = normalize_title(name);
+        if let Some(found) = titles.get(&key) {
+            return Some((found, key));
+        }
+        let key = strip_optional_punctuation(&key)?;
+        titles.get(&key).map(|found| (found, key))
     }
 
     fn eligible(&self, game: &str, backup: bool, restore: bool) -> bool {
@@ -293,10 +334,8 @@ impl TitleFinder {
                 }
 
                 if normalized && !names.is_empty() {
-                    let normalized_titles = self.normalized_titles();
                     for name in &names {
-                        let key = normalize_title(name);
-                        if let Some(found) = normalized_titles.get(&key)
+                        if let Some((found, key)) = self.find_normalized(name)
                             && self.eligible(found, backup, restore)
                         {
                             let score = strsim::jaro_winkler(found, &key);
@@ -594,6 +633,54 @@ mod tests {
                 ..Default::default()
             }),
         );
+    }
+
+    #[test]
+    fn can_find_normalized_title_with_different_punctuation() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            "Foo: Bar! Baz": {}
+            "Who's There?": {}
+            Plain: {}
+            Pair: {}
+            Pair!: {}
+            Tie!: {}
+            Tie?: {}
+            "!?": {}
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+
+        for (query, expected) in [
+            // Punctuation missing from the query:
+            ("FOO Bar Baz", Some("Foo: Bar! Baz")),
+            ("Whos There", Some("Who's There?")),
+            // Punctuation missing from the manifest:
+            ("Plain!", Some("Plain")),
+            // Different punctuation:
+            ("Foo Bar Baz!", Some("Foo: Bar! Baz")),
+            // Titles that only differ by punctuation:
+            ("PAIR", Some("Pair")),
+            ("PAIR!", Some("Pair!")),
+            ("PAIR?", Some("Pair")),
+            ("TIE", Some("Tie!")),
+            ("TIE?", Some("Tie?")),
+            // Nothing but punctuation:
+            ("!?", Some("!?")),
+            ("?!", None),
+            // Unrelated:
+            ("Foo Bar", None),
+        ] {
+            assert_eq!(
+                expected.map(str::to_string),
+                finder.find_one_by_normalized_name(query),
+                "{query}"
+            );
+        }
+
+        // It isn't used unless normalization is requested.
+        assert_eq!(None, finder.find_one_by_name("Plain!"));
     }
 
     #[test]
