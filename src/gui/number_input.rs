@@ -363,16 +363,14 @@ where
                     if is_valid_draft(trimmed, &self.range) {
                         let normalized = trimmed.to_string();
                         state.draft = Some(normalized.clone());
-                        if normalized == raw {
-                            self.current_text = normalized;
-                        } else {
-                            self.reset_text_input(&normalized);
+                        self.reset_text_input(&normalized);
+                        if normalized != raw {
                             tree.children[0]
                                 .state
                                 .downcast_mut::<text_input::State<Renderer::Paragraph>>()
                                 .move_cursor_to_end();
-                            shell.invalidate_layout();
                         }
+                        shell.invalidate_layout();
 
                         if let Some(draft) = state.draft.as_deref()
                             && let Ok(parsed) = draft.parse::<i32>()

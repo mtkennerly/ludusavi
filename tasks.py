@@ -246,7 +246,7 @@ def release_flatpak(ctx, target="/dev/com.github.mtkennerly.ludusavi"):
 
 
 @task
-def release_winget(ctx, target="/dev/_forks/winget-pkgs"):
+def release_winget(ctx, target="/dev/_forks/winget-pkgs", edit=False):
     target = Path(target)
     version = get_version()
     changelog = textwrap.indent(latest_changelog(), "  ")
@@ -262,9 +262,12 @@ def release_winget(ctx, target="/dev/_forks/winget-pkgs"):
         spec_content = spec_content.replace("Moniker: ludusavi", f"Moniker: ludusavi\nReleaseNotes: |-\n{changelog}\nReleaseNotesUrl: https://github.com/mtkennerly/ludusavi/releases/tag/v{version}")
         spec.write_bytes(spec_content.encode("utf-8"))
 
+        if edit:
+            ctx.run(f'code --wait {spec}')
+
         ctx.run(f"winget validate --manifest manifests/m/mtkennerly/ludusavi/{version}")
         ctx.run("git add .")
-        ctx.run(f'git commit -m "mtkennerly.ludusavi version {version}"')
+        ctx.run(f'git commit -m "Update: mtkennerly.ludusavi to {version}"')
         ctx.run("git push origin HEAD")
 
 

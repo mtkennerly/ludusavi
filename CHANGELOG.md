@@ -1,6 +1,8 @@
 ## Unreleased
 
 * Fixed:
+  * The `<storeGameId>` placeholder was not expanded for GOG Galaxy roots.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/724))
   * If a non-Steam shortcut, Lutris game, Faugus game, or sideloaded Heroic game
     started in a subfolder of its install folder (e.g., `Some Game/Binaries/Win64`),
     then Ludusavi treated the subfolder as the install folder and missed any saves outside of it.
