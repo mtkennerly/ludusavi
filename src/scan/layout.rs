@@ -2542,7 +2542,7 @@ impl GameLayout {
     }
 
     fn find_irrelevant_backup_files(&self, backup: &str, relevant_files: &[StrictPath]) -> Vec<StrictPath> {
-        let relevant_files: Vec<_> = relevant_files.iter().filter_map(|x| x.interpret().ok()).collect();
+        let relevant_files: HashSet<_> = relevant_files.iter().filter_map(|x| x.interpret().ok()).collect();
         let mut irrelevant_files = vec![];
 
         let Ok(walk_path) = self.path.joined(backup).interpret() else {
@@ -2553,7 +2553,7 @@ impl GameLayout {
             let Ok(path) = self.path.joined(format.filename()).interpreted() else {
                 continue;
             };
-            if !relevant_files.contains(&path.raw().into()) && path.is_file() {
+            if !relevant_files.contains(path.raw()) && path.is_file() {
                 irrelevant_files.push(path);
             }
         }

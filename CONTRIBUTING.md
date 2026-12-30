@@ -42,9 +42,10 @@ These are optional:
 The master icon is `assets/icon.kra`, which you can edit using
 [Krita](https://krita.org/en) and then export into the other formats.
 
-To regenerate the Mac icon, first install `rsvg-convert` (from librsvg) and Pillow,
+To regenerate the Mac icon, first install `resvg` and Pillow,
 then run:
 ```bash
+cargo install resvg --locked
 python3 -m pip install pillow
 python3 scripts/generate-macos-icon.py assets/icon.svg assets/icon.icns
 ```
