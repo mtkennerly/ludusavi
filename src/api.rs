@@ -7,8 +7,8 @@ use crate::{
     prelude::{Error, app_dir},
     report,
     scan::{
-        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
-        TitleMatch, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
+        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamIndex, SteamShortcuts,
+        TitleFinder, TitleMatch, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
     },
 };
 
@@ -141,6 +141,7 @@ impl Ludusavi {
 
         let mut duplicate_detector = DuplicateDetector::default();
         let launchers = Launchers::scan(&roots, &self.manifest, &games, &self.title_finder, None);
+        let steam_index = SteamIndex::scan(&roots, &app_dir(), &games, &self.manifest, &self.steam_shortcuts);
         let prefix_candidates = semantic::PrefixCandidates::new(
             &self.config,
             &self.manifest,
@@ -251,6 +252,7 @@ impl Ludusavi {
                 self.config.restore.reverse_redirects,
                 &self.steam_shortcuts,
                 self.config.backup.only_constructive,
+                &steam_index,
             );
             let ignored = !&self.config.is_game_enabled_for_backup(name) && !games_specified && !include_disabled;
             let decision = if ignored {

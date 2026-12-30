@@ -34,6 +34,7 @@ pub fn scan(
 ) -> HashMap<String, HashSet<LauncherGame>> {
     let mut games = HashMap::<String, HashSet<LauncherGame>>::new();
     let mut installed_ids = HashSet::<String>::new();
+    let mut unmatched_installed = Vec::<(String, String)>::new();
 
     for game in get_installed(root, legendary) {
         let Some(official_title) = title_finder.find_one_by_normalized_name(&game.title) else {
@@ -48,6 +49,7 @@ pub fn scan(
                     game.title, game.app_name
                 );
             }
+            unmatched_installed.push((game.app_name, game.title));
             continue;
         };
 
@@ -82,6 +84,15 @@ pub fn scan(
             );
             continue;
         };
+
+        // The finder may skip titles unrelated to its subjects,
+        // but an installed entry for any known game still takes precedence.
+        if unmatched_installed
+            .iter()
+            .any(|(app, title)| *app == id && title_finder.recognizes_normalized_name(title))
+        {
+            continue;
+        }
 
         log::trace!(
             "Detected game from library: {} | app: {}, raw title: {}",
@@ -309,5 +320,70 @@ mod tests {
             },
             scan(&root, &title_finder(), Some(&legendary_dir)),
         );
+    }
+
+    #[test]
+    fn scan_with_subjects_prefers_installed_title_over_store_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = StrictPath::from(tmp.path());
+        let heroic_dir = base.joined("heroic");
+        let legendary_dir = base.joined("legendary");
+
+        let installed_file = legendary_dir.joined("installed.json");
+        installed_file.create_parent_dir().unwrap();
+        installed_file
+            .write_with_content(
+                r#"{
+                    "app-1": {
+                        "app_name": "app-1",
+                        "install_path": "/games/game-1",
+                        "platform": "Windows",
+                        "title": "GAME-1"
+                    }
+                }"#,
+            )
+            .unwrap();
+        let library_file = heroic_dir.joined("store_cache/legendary_library.json");
+        library_file.create_parent_dir().unwrap();
+        library_file
+            .write_with_content(r#"{ "library": [{ "app_name": "app-1", "title": "game-2" }] }"#)
+            .unwrap();
+
+        let root = root::Heroic { path: heroic_dir };
+        let subject = "game-2".to_string();
+        let lazy = || TitleFinder::lazy(&Default::default(), std::sync::Arc::new(manifest()), Default::default());
+
+        let full = scan(&root, &lazy(), Some(&legendary_dir));
+        assert!(full.contains_key("game-1"));
+        assert_eq!(None, full.get(&subject));
+
+        let limited = scan(
+            &root,
+            &lazy().for_subjects(std::slice::from_ref(&subject)),
+            Some(&legendary_dir),
+        );
+        assert_eq!(None, limited.get(&subject));
+
+        // An installed title that no known game matches does not hide the library entry.
+        installed_file
+            .write_with_content(
+                r#"{
+                    "app-1": {
+                        "app_name": "app-1",
+                        "install_path": "/games/game-1",
+                        "platform": "Windows",
+                        "title": "Unlisted Title"
+                    }
+                }"#,
+            )
+            .unwrap();
+        let full = scan(&root, &lazy(), Some(&legendary_dir));
+        let limited = scan(
+            &root,
+            &lazy().for_subjects(std::slice::from_ref(&subject)),
+            Some(&legendary_dir),
+        );
+        assert!(full.contains_key(&subject));
+        assert_eq!(full.get(&subject), limited.get(&subject));
     }
 }

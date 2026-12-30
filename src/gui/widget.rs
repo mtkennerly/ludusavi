@@ -117,8 +117,10 @@ pub fn number_input<'a>(
     range: RangeInclusive<i32>,
     change: impl Fn(i32) -> Message + 'a,
 ) -> Element<'a> {
-    let decrement = (&value > range.start()).then(|| (change)(value - 1));
-    let increment = (&value < range.end()).then(|| (change)(value + 1));
+    let decrement =
+        (&value > range.start()).then(|| (change)(value.saturating_sub(1).clamp(*range.start(), *range.end())));
+    let increment =
+        (&value < range.end()).then(|| (change)(value.saturating_add(1).clamp(*range.start(), *range.end())));
 
     Container::new(
         Row::<'a>::new()

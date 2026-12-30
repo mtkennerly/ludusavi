@@ -37,8 +37,8 @@ use crate::{
         manifest::Manifest,
     },
     scan::{
-        BackupId, Launchers, ScanChange, ScanKind, SteamShortcuts, TitleFinder, game_filter, layout::BackupLayout,
-        prepare_backup_target, registry::RegistryItem, scan_game_for_backup, semantic,
+        BackupId, Launchers, ScanChange, ScanKind, SteamIndex, SteamShortcuts, TitleFinder, game_filter,
+        layout::BackupLayout, prepare_backup_target, registry::RegistryItem, scan_game_for_backup, semantic,
     },
     watch,
 };
@@ -709,9 +709,19 @@ impl App {
                             let existing = layouts.iter().flat_map(|(_, l)| l.restorable_game_set()).collect();
                             let title_finder = TitleFinder::new(&config, &manifest, existing);
                             let steam = SteamShortcuts::scan(&title_finder);
+                            let steam_index =
+                                Arc::new(SteamIndex::scan(&roots, &app_dir(), &subjects, &manifest, &steam));
                             let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
 
-                            (subjects, manifest, layouts, steam, launchers)
+                            (
+                                subjects,
+                                manifest,
+                                layouts,
+                                Arc::new(roots),
+                                steam,
+                                steam_index,
+                                launchers,
+                            )
                         })
                         .await
                         .unwrap_or_else(|error| {
@@ -720,17 +730,21 @@ impl App {
                                 vec![],
                                 Manifest::default(),
                                 vec![],
+                                Arc::new(vec![]),
                                 SteamShortcuts::default(),
+                                Arc::new(SteamIndex::default()),
                                 Launchers::default(),
                             )
                         })
                     },
-                    move |(subjects, manifest, layouts, steam, heroic)| {
+                    move |(subjects, manifest, layouts, roots, steam, steam_index, heroic)| {
                         Message::Backup(BackupPhase::RegisterCommands {
                             subjects,
                             manifest,
                             layouts,
+                            roots,
                             steam,
+                            steam_index,
                             launchers: heroic,
                         })
                     },
@@ -740,7 +754,9 @@ impl App {
                 subjects,
                 manifest,
                 layouts,
+                roots,
                 steam,
+                steam_index,
                 launchers,
             } => {
                 log::info!("beginning backup with {} steps", subjects.len());
@@ -777,7 +793,6 @@ impl App {
                 }
 
                 let config = self.backup_snapshot();
-                let roots = std::sync::Arc::new(config.expanded_roots());
                 let layouts = Arc::new(layouts);
                 let launchers = std::sync::Arc::new(launchers);
                 let filter = std::sync::Arc::new(config.backup.filter.clone());
@@ -800,6 +815,7 @@ impl App {
                     let layouts = layouts.clone();
                     let filter = filter.clone();
                     let steam_shortcuts = steam_shortcuts.clone();
+                    let steam_index = steam_index.clone();
                     let cancel_flag = self.operation_should_cancel.clone();
                     let title = key.clone();
                     let key_for_error = key.clone();
@@ -849,6 +865,7 @@ impl App {
                                         config.restore.reverse_redirects,
                                         &steam_shortcuts,
                                         config.backup.only_constructive,
+                                        &steam_index,
                                     );
                                     partition.filter(&mut scan_info);
                                     let backup_info = if !preview && (single || config.is_game_enabled_for_backup(&key))
@@ -4269,16 +4286,27 @@ impl App {
         }
     }
 
+    fn map_subscription_event(
+        event: iced::Event,
+        status: iced::event::Status,
+        window: iced::window::Id,
+    ) -> Option<Message> {
+        match event {
+            iced::Event::Keyboard(event @ keyboard::Event::ModifiersChanged(_)) => Some(Message::KeyboardEvent(event)),
+            iced::Event::Keyboard(event) if status == iced::event::Status::Ignored => {
+                Some(Message::KeyboardEvent(event))
+            }
+            iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::CloseRequested),
+            iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+            iced::Event::Window(iced::window::Event::Closed) => Some(Message::WindowClosed(window)),
+            _ => None,
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             iced::system::theme_changes().map(Message::SystemThemeChanged),
-            iced::event::listen_with(|event, _status, window| match event {
-                iced::Event::Keyboard(event) => Some(Message::KeyboardEvent(event)),
-                iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::CloseRequested),
-                iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
-                iced::Event::Window(iced::window::Event::Closed) => Some(Message::WindowClosed(window)),
-                _ => None,
-            }),
+            iced::event::listen_with(Self::map_subscription_event),
             rclone_monitor::run().map(Message::RcloneMonitor),
             single_instance::subscription().map(Message::Activate),
             tray::subscription().map(Message::Tray),
@@ -4439,7 +4467,9 @@ mod tests {
                 subjects: vec!["Example".into()],
                 manifest: manifest.clone(),
                 layouts: app.config.backup.layouts(),
+                roots: Arc::new(app.config.expanded_roots()),
                 steam: Default::default(),
+                steam_index: Default::default(),
                 launchers: Default::default(),
             });
             let mut stream = into_stream(task).unwrap();
@@ -7887,5 +7917,30 @@ mod tests {
             }
             other => panic!("expected ConfirmCloudSync, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn captured_keyboard_events_are_ignored_except_modifiers() {
+        let window = iced::window::Id::unique();
+        let tab = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        assert!(App::map_subscription_event(tab.clone(), iced::event::Status::Captured, window).is_none());
+        assert!(matches!(
+            App::map_subscription_event(tab, iced::event::Status::Ignored, window),
+            Some(Message::KeyboardEvent(_))
+        ));
+
+        let modifiers = iced::Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT));
+        assert!(matches!(
+            App::map_subscription_event(modifiers, iced::event::Status::Captured, window),
+            Some(Message::KeyboardEvent(_))
+        ));
     }
 }

@@ -75,6 +75,7 @@ pub fn run(flags: Flags, config: Config) {
         eprintln!("Failed to initialize GUI: {e:?}");
 
         rfd::MessageDialog::new()
+            .set_title(crate::lang::TRANSLATOR.app_name())
             .set_level(rfd::MessageLevel::Error)
             .set_description(e.to_string())
             .set_buttons(rfd::MessageButtons::Ok)

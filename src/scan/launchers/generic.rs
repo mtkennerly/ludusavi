@@ -3,9 +3,8 @@ use std::collections::{HashMap, HashSet};
 use fuzzy_matcher::FuzzyMatcher;
 use rayon::prelude::*;
 
-use crate::prelude::INVALID_FILE_CHARS;
-
 use crate::{
+    prelude::INVALID_FILE_CHARS,
     resource::{config::Root, manifest::Manifest},
     scan::launchers::LauncherGame,
 };
@@ -19,26 +18,83 @@ fn make_fuzzy_matcher() -> fuzzy_matcher::skim::SkimMatcherV2 {
         })
 }
 
-fn fuzzy_match(
-    matcher: &fuzzy_matcher::skim::SkimMatcherV2,
-    reference: &str,
-    candidate: &str,
-    ideal: Option<i64>,
-) -> Option<i64> {
-    if reference == candidate {
-        return Some(i64::MAX);
-    }
+struct InstalledDir {
+    raw: String,
+    normalized: String,
+    lowered: Vec<char>,
+}
 
+impl InstalledDir {
+    fn new(raw: String) -> Self {
+        let normalized = normalize_install_dir(&raw);
+        let lowered = lower_chars(&normalized);
+        Self {
+            raw,
+            normalized,
+            lowered,
+        }
+    }
+}
+
+fn lower_chars(value: &str) -> Vec<char> {
+    value.chars().map(|c| c.to_ascii_lowercase()).collect()
+}
+
+fn fill_lower_chars(value: &str, buffer: &mut Vec<char>) {
+    buffer.clear();
+    buffer.extend(value.chars().map(|c| c.to_ascii_lowercase()));
+}
+
+fn may_fuzzy_match(choice_lower: &[char], pattern_lower: &[char]) -> bool {
+    // Mirrors fuzzy-matcher's `cheap_matches` with ASCII-only case folding,
+    // so skipped pairs are exactly the pairs where `fuzzy_match` returns None.
+    if pattern_lower.len() > choice_lower.len() {
+        return false;
+    }
+    let mut pattern = pattern_lower.iter();
+    let mut expected = match pattern.next() {
+        Some(&c) => c,
+        None => return true,
+    };
+    for &choice in choice_lower {
+        if choice == expected {
+            match pattern.next() {
+                Some(&next) => expected = next,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
+fn normalize_install_dir(candidate: &str) -> String {
     // A space-consolidating regex would be better, but is too much of a performance hit.
     // Also, this is used for files/folders, so we can always ignore illegal characters.
-    let candidate = candidate
+    candidate
         .replace(['_', '-'], " ")
         .replace(INVALID_FILE_CHARS, " ")
         .replace("    ", " ")
         .replace("   ", " ")
-        .replace("  ", " ");
+        .replace("  ", " ")
+}
 
-    let actual = matcher.fuzzy_match(reference, &candidate);
+fn fuzzy_match(
+    matcher: &fuzzy_matcher::skim::SkimMatcherV2,
+    reference: &str,
+    lowered_reference: &[char],
+    candidate: &InstalledDir,
+    ideal: &mut Option<Option<i64>>,
+) -> Option<i64> {
+    if reference == candidate.raw {
+        return Some(i64::MAX);
+    }
+
+    if !may_fuzzy_match(lowered_reference, &candidate.lowered) {
+        return None;
+    }
+
+    let ideal = *ideal.get_or_insert_with(|| matcher.fuzzy_match(reference, reference));
+    let actual = matcher.fuzzy_match(reference, &candidate.normalized);
     if let (Some(ideal), Some(actual)) = (ideal, actual) {
         if actual == ideal {
             return Some(i64::MAX);
@@ -71,10 +127,11 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
         })
         .unwrap_or_default();
     log::debug!("actual install folders: {}", actual_dirs.join(" | "));
+    let actual_dirs: Vec<_> = actual_dirs.into_iter().map(InstalledDir::new).collect();
 
     let scores: Vec<_> = subjects
         .into_par_iter()
-        .filter_map(|name| {
+        .map_init(Vec::new, |lowered_expected_dir, name| {
             // Restore scans pass titles from the backup folder, which may no longer be in the manifest.
             let expected_install_dirs = manifest
                 .0
@@ -97,23 +154,28 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
                     continue;
                 }
 
-                let ideal = matcher.fuzzy_match(expected_dir, expected_dir);
+                if actual_dirs.is_empty() {
+                    continue;
+                }
+
+                fill_lower_chars(expected_dir, lowered_expected_dir);
+                let mut ideal = None;
                 for actual_dir in &actual_dirs {
-                    let score = fuzzy_match(&matcher, expected_dir, actual_dir, ideal);
+                    let score = fuzzy_match(&matcher, expected_dir, lowered_expected_dir, actual_dir, &mut ideal);
                     if let Some(score) = score {
                         if score == i64::MAX {
-                            log::trace!("[{name}] exact install dir match: {actual_dir}");
-                            exact.insert(actual_dir);
+                            log::trace!("[{name}] exact install dir match: {}", actual_dir.raw);
+                            exact.insert(&actual_dir.raw);
                             break;
                         } else if exact.is_empty() {
                             if let Some((previous, _)) = best_fuzzy {
                                 if score > previous {
-                                    log::trace!("[{name}] score {score} beats previous {previous}: {actual_dir}");
-                                    best_fuzzy = Some((score, actual_dir));
+                                    log::trace!("[{name}] score {score} beats previous {previous}: {}", actual_dir.raw);
+                                    best_fuzzy = Some((score, &actual_dir.raw));
                                 }
                             } else {
-                                log::trace!("[{name}] new score {score}: {actual_dir}");
-                                best_fuzzy = Some((score, actual_dir));
+                                log::trace!("[{name}] new score {score}: {}", actual_dir.raw);
+                                best_fuzzy = Some((score, &actual_dir.raw));
                             }
                         }
                     }
@@ -130,12 +192,12 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
                         .collect::<Vec<_>>()
                         .join(" | ")
                 );
-                Some(matches)
+                matches
+            } else if let Some((score, subdir)) = best_fuzzy {
+                log::debug!("[{name}] selecting subdir with score {score}: {subdir}");
+                vec![(score, name, subdir)]
             } else {
-                best_fuzzy.map(|(score, subdir)| {
-                    log::debug!("[{name}] selecting subdir with score {score}: {subdir}");
-                    vec![(score, name, subdir)]
-                })
+                Vec::new()
             }
         })
         .flatten()
@@ -193,14 +255,80 @@ mod tests {
 
     use super::*;
 
+    const NAME_PAIRS: &[(&str, &str)] = &[
+        ("", ""),
+        ("", "a"),
+        ("a", ""),
+        ("a", "a"),
+        ("a", "A"),
+        ("Hades", "hADES"),
+        ("hADES", "Hades"),
+        ("Éclair", "éclair"),
+        ("éclair", "Éclair"),
+        ("Straße", "STRASSE"),
+        ("STRASSE", "Straße"),
+        ("İ", "i"),
+        ("i", "İ"),
+        ("Portal 2", "portal 2"),
+        ("Portal2", "portal 2"),
+        ("Game!?", "game"),
+        ("a_b-c", "A B C"),
+        ("A  Fun   Game", "a fun game"),
+        ("a", "abc"),
+        ("ab", "acb"),
+        ("aab", "ab"),
+        ("abc", "acb"),
+        ("ab", "aab"),
+        ("Hollow Knight", "hollow  knight"),
+        ("Final_Fantasy_VII", "Final Fantasy VII"),
+    ];
+
+    const REALISTIC_NAMES: &[&str] = &[
+        "Hollow Knight",
+        "Hades",
+        "Hades II",
+        "Dead Cells",
+        "Celeste",
+        "Stardew Valley",
+        "Slay the Spire",
+        "The Witcher 3",
+        "DOOM",
+        "Doom Eternal",
+        "Portal 2",
+        "Half-Life 2",
+        "Terraria",
+        "FINAL FANTASY VII",
+        "Final_Fantasy_VII",
+    ];
+
+    #[test]
+    fn may_fuzzy_match_mirrors_cheap_matches() {
+        let matcher = make_fuzzy_matcher();
+        let pairs = NAME_PAIRS.iter().copied().chain(
+            REALISTIC_NAMES
+                .iter()
+                .flat_map(|&choice| REALISTIC_NAMES.iter().map(move |&pattern| (choice, pattern))),
+        );
+
+        for (choice, pattern) in pairs {
+            let may_match = may_fuzzy_match(&lower_chars(choice), &lower_chars(pattern));
+            let actual = matcher.fuzzy_match(choice, pattern);
+            assert_eq!(may_match, actual.is_some(), "choice {choice:?}, pattern {pattern:?}");
+        }
+    }
+
     #[test]
     fn fuzzy_matching() {
         let matcher = make_fuzzy_matcher();
 
-        for (reference, candidate, output) in vec![
+        for (reference, candidate, output) in [
             ("a", "a", Some(i64::MAX)),
             ("a", "b", None),
             ("Something", "Something", Some(i64::MAX)),
+            // Empty strings:
+            ("", "", Some(i64::MAX)),
+            ("", "a", None),
+            ("a", "", None),
             // Too short:
             ("ab", "a", None),
             ("ab", "b", None),
@@ -215,20 +343,73 @@ mod tests {
             ("A Fun Game", "a-fun-game", Some(i64::MAX)),
             ("A Fun Game", "a - fun - game", Some(i64::MAX)),
             ("A Fun Game", "A FUN GAME", Some(i64::MAX)),
+            ("A Fun Game", "A??? Fun*** Game", Some(i64::MAX)),
+            ("A Fun Game", "A    Fun    Game", Some(i64::MAX)),
             ("A Fun Game!", "A Fun Game", Some(219)),
             ("A Funner Game", "A Fun Game", Some(209)),
             ("A Fun Game 2", "A Fun Game", Some(219)),
+            // ASCII-only case folding:
+            ("Éclair", "Éclair", Some(i64::MAX)),
+            ("Éclair", "éclair", None),
+            ("Straße", "STRASSE", None),
         ] {
+            let lowered_reference = lower_chars(reference);
+            let candidate = InstalledDir::new(candidate.to_string());
+            let mut ideal = None;
             assert_eq!(
                 output,
-                fuzzy_match(
-                    &matcher,
-                    reference,
-                    candidate,
-                    matcher.fuzzy_match(reference, reference)
-                )
+                fuzzy_match(&matcher, reference, &lowered_reference, &candidate, &mut ideal),
+                "reference {reference:?}, candidate {:?}",
+                candidate.raw,
             );
         }
+    }
+
+    #[test]
+    fn fuzzy_match_computes_ideal_lazily() {
+        let matcher = make_fuzzy_matcher();
+        let reference = "A Fun Game";
+        let lowered_reference = lower_chars(reference);
+
+        // Exact raw match does not need ideal score.
+        let mut ideal = None;
+        assert_eq!(
+            Some(i64::MAX),
+            fuzzy_match(
+                &matcher,
+                reference,
+                &lowered_reference,
+                &InstalledDir::new("A Fun Game".to_string()),
+                &mut ideal,
+            )
+        );
+        assert_eq!(None, ideal);
+
+        // Candidate rejected by prefilter does not need ideal score.
+        assert_eq!(
+            None,
+            fuzzy_match(
+                &matcher,
+                reference,
+                &lowered_reference,
+                &InstalledDir::new("Something Else".to_string()),
+                &mut ideal,
+            )
+        );
+        assert_eq!(None, ideal);
+
+        // Candidate passing prefilter computes and caches ideal score.
+        assert_eq!(
+            Some(i64::MAX),
+            fuzzy_match(
+                &matcher,
+                reference,
+                &lowered_reference,
+                &InstalledDir::new("a_fun_game".to_string()),
+                &mut ideal,
+            )
+        );
+        assert_eq!(Some(matcher.fuzzy_match(reference, reference)), ideal);
     }
 
     #[test]
