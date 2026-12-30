@@ -12,6 +12,11 @@
   * Title normalization did not recognize a game when only one of the titles had a `!` or `?`
     (e.g., `Foo Bar` instead of `Foo: Bar!`).
     If a title matches including the punctuation, then that match still takes priority.
+* Changed:
+  * Multi-game backup scans are faster by indexing each Steam root's `userdata`
+    and `steamapps/compatdata` folders once instead of checking missing Steam ID
+    folders for every game.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/717))
 
 ## v0.32.2 (2026-12-27)
 
