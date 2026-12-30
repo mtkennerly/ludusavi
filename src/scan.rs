@@ -553,7 +553,7 @@ pub fn parse_paths(
 
         for (p, c) in paths {
             match root.store() {
-                Store::Gog => {
+                Store::Gog | Store::GogGalaxy => {
                     for id in ids.gog() {
                         expanded.insert((p.replace(p::STORE_GAME_ID, &id.to_string()), c));
                     }
@@ -3167,6 +3167,24 @@ mod tests {
                 "<root>/<storeGameId>/save.dat",
                 &entry,
                 &Root::new("/gog", Store::Gog),
+                Some("dir"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ))
+        );
+
+        assert_eq!(
+            velcro::hash_set![
+                (s("/gog-galaxy/100/save.dat"), false),
+                (s("/gog-galaxy/101/save.dat"), false),
+            ],
+            parsed_raw(parse_paths(
+                "<root>/<storeGameId>/save.dat",
+                &entry,
+                &Root::new("/gog-galaxy", Store::GogGalaxy),
                 Some("dir"),
                 None,
                 &ids,
