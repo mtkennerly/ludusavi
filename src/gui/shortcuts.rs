@@ -51,7 +51,7 @@ impl Shortcut {
         } else {
             match config {
                 Some(config) => config.reset(value),
-                None => *config = Some(value.into()),
+                None => *config = Some(StrictPath::new(StrictPath::normalize_user_input(&value))),
             }
         }
     }

@@ -112,6 +112,9 @@ impl FileTreeNode {
         let expanded = expansion.expanded(&self.keys);
 
         let make_enabler = || {
+            if matches!(&self.path, FileTreeNodePath::File(path) if !path.can_toggle()) {
+                return None;
+            }
             let game_name = game_name.to_string();
             let path = self.path.clone();
             Some(

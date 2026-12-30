@@ -28,6 +28,7 @@ pub mod library {
 
     #[derive(serde::Deserialize)]
     pub struct Install {
+        #[serde(default, deserialize_with = "StrictPath::deserialize_native_optional")]
         pub install_path: Option<StrictPath>,
         pub platform: Option<String>,
     }

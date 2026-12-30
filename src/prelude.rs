@@ -241,10 +241,7 @@ fn resolve_config_dir(dir: &std::path::Path) -> StrictPath {
     if dir.is_absolute() {
         StrictPath::from(dir)
     } else {
-        StrictPath::relative(
-            dir.to_string_lossy().into_owned(),
-            StrictPath::cwd().ok().map(|x| x.render()),
-        )
+        StrictPath::relative(StrictPath::from(dir).raw(), StrictPath::cwd().ok().map(|x| x.render()))
     }
 }
 
@@ -736,5 +733,14 @@ mod tests {
         let resolved = resolve_config_dir(std::path::Path::new("./my-config"));
         let expected = StrictPath::cwd().unwrap().joined("my-config");
         assert_eq!(expected.interpret(), resolved.interpret());
+
+        // A native `\` is a separator on Windows, but a literal character on Unix.
+        let nested = resolve_config_dir(std::path::Path::new(r".\my\config")).render();
+        let cwd = StrictPath::cwd().unwrap().render();
+        if cfg!(windows) {
+            assert_eq!(format!("{cwd}/my/config"), nested);
+        } else {
+            assert_eq!(format!(r"{cwd}/.\my\config"), nested);
+        }
     }
 }
