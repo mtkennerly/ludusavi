@@ -37,8 +37,8 @@ use crate::{
         manifest::Manifest,
     },
     scan::{
-        BackupId, Launchers, ScanChange, ScanKind, SteamShortcuts, TitleFinder, game_filter, layout::BackupLayout,
-        prepare_backup_target, registry::RegistryItem, scan_game_for_backup, semantic,
+        BackupId, Launchers, ScanChange, ScanKind, SteamIndex, SteamShortcuts, TitleFinder, game_filter,
+        layout::BackupLayout, prepare_backup_target, registry::RegistryItem, scan_game_for_backup, semantic,
     },
     watch,
 };
@@ -666,9 +666,19 @@ impl App {
                             let layout = BackupLayout::new(config.backup.path.clone());
                             let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
                             let steam = SteamShortcuts::scan(&title_finder);
+                            let steam_index =
+                                Arc::new(SteamIndex::scan(&roots, &app_dir(), &subjects, &manifest, &steam));
                             let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
 
-                            (subjects, manifest, layout, steam, launchers)
+                            (
+                                subjects,
+                                manifest,
+                                layout,
+                                Arc::new(roots),
+                                steam,
+                                steam_index,
+                                launchers,
+                            )
                         })
                         .await
                         .unwrap_or_else(|error| {
@@ -677,17 +687,21 @@ impl App {
                                 vec![],
                                 Manifest::default(),
                                 BackupLayout::new(backup_path),
+                                Arc::new(vec![]),
                                 SteamShortcuts::default(),
+                                Arc::new(SteamIndex::default()),
                                 Launchers::default(),
                             )
                         })
                     },
-                    move |(subjects, manifest, layout, steam, heroic)| {
+                    move |(subjects, manifest, layout, roots, steam, steam_index, heroic)| {
                         Message::Backup(BackupPhase::RegisterCommands {
                             subjects,
                             manifest,
                             layout: Box::new(layout),
+                            roots,
                             steam,
+                            steam_index,
                             launchers: heroic,
                         })
                     },
@@ -697,7 +711,9 @@ impl App {
                 subjects,
                 manifest,
                 layout,
+                roots,
                 steam,
+                steam_index,
                 launchers,
             } => {
                 log::info!("beginning backup with {} steps", subjects.len());
@@ -734,7 +750,6 @@ impl App {
                 }
 
                 let config = std::sync::Arc::new(self.config.clone());
-                let roots = std::sync::Arc::new(config.expanded_roots());
                 let layout = std::sync::Arc::new(*layout);
                 let launchers = std::sync::Arc::new(launchers);
                 let filter = std::sync::Arc::new(self.config.backup.filter.clone());
@@ -757,6 +772,7 @@ impl App {
                     let layout = layout.clone();
                     let filter = filter.clone();
                     let steam_shortcuts = steam_shortcuts.clone();
+                    let steam_index = steam_index.clone();
                     let cancel_flag = self.operation_should_cancel.clone();
                     let key_for_error = key.clone();
                     self.operation_steps.push(OperationStep {
@@ -802,6 +818,7 @@ impl App {
                                         config.restore.reverse_redirects,
                                         &steam_shortcuts,
                                         config.backup.only_constructive,
+                                        &steam_index,
                                     );
                                     if !config.is_game_enabled_for_backup(&key) && !single {
                                         return (Some(scan_info), None);

@@ -26,7 +26,7 @@ pub use self::{
     launchers::{LauncherGame, Launchers},
     preview::ScanInfo,
     saves::{ScannedFile, ScannedRegistry, ScannedRegistryValue, ScannedRegistryValues},
-    steam::{SteamShortcut, SteamShortcuts},
+    steam::{SteamIndex, SteamShortcut, SteamShortcuts},
     title::{TitleFinder, TitleMatch, TitleQuery, compare_ranked_titles, compare_ranked_titles_ref},
 };
 
@@ -585,208 +585,6 @@ pub fn parse_paths(
         .collect()
 }
 
-/// Per-command index of the Steam `userdata` and `steamapps/compatdata`
-/// folders, so scans only add globs for Steam IDs that have a folder in a
-/// root. Anything unknown falls back to adding the patterns.
-#[derive(Debug, Default)]
-pub struct SteamUserdataIndex {
-    /// Keyed by `root.path().globbable()`.
-    roots: HashMap<String, RootIds>,
-}
-
-#[derive(Debug, Default)]
-struct RootIds {
-    /// `None` means the root's userdata is unknown.
-    userdata: Option<UserdataIds>,
-    /// `None` means the root's compatdata is unknown.
-    compatdata: Option<HashSet<u32>>,
-}
-
-#[derive(Debug, Default)]
-struct UserdataIds {
-    cloud: HashSet<u32>,
-    screenshots: HashSet<u32>,
-}
-
-impl SteamUserdataIndex {
-    pub fn new(roots: &[Root], manifest_dir: &StrictPath) -> Self {
-        let manifest_dir_globbable = manifest_dir.globbable();
-        let mut index = Self::default();
-        for root in roots {
-            if root.store() != Store::Steam || root.path().raw().trim().is_empty() {
-                continue;
-            }
-            let root_globbable = root.path().globbable();
-            let ids = RootIds {
-                userdata: Self::scan_userdata(&root_globbable, &manifest_dir_globbable),
-                compatdata: Self::scan_compatdata(&root_globbable, &manifest_dir_globbable),
-            };
-            index.roots.insert(root_globbable, ids);
-        }
-        index
-    }
-
-    fn scan_userdata(root_globbable: &str, manifest_dir_globbable: &str) -> Option<UserdataIds> {
-        let userdata = StrictPath::relative(
-            format!("{root_globbable}/userdata"),
-            Some(manifest_dir_globbable.to_string()),
-        )
-        .render();
-        // A glob in the root path cannot be listed literally, so treat it as unknown.
-        if userdata.contains(['*', '?', '[', ']', '{', '}']) {
-            return None;
-        }
-        let entries = match std::fs::read_dir(&userdata) {
-            Ok(x) => x,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(UserdataIds::default()),
-            Err(_) => return None,
-        };
-        let mut ids = UserdataIds::default();
-        for entry in entries {
-            let entry = entry.ok()?;
-            let user_dir = entry.path();
-            if !user_dir.is_dir() {
-                continue;
-            }
-            for child in std::fs::read_dir(&user_dir).ok()? {
-                let child = child.ok()?;
-                if let Some(id) = userdata_child_id(child.file_name()) {
-                    ids.cloud.insert(id);
-                }
-            }
-            let app760 = user_dir.join("760");
-            if app760.is_dir() {
-                for entry in std::fs::read_dir(&app760).ok()? {
-                    let entry = entry.ok()?;
-                    if !name_lowercases_to(&entry.file_name(), "remote") {
-                        continue;
-                    }
-                    let remote = entry.path();
-                    if !remote.is_dir() {
-                        continue;
-                    }
-                    for child in std::fs::read_dir(&remote).ok()? {
-                        let child = child.ok()?;
-                        if let Some(id) = userdata_child_id(child.file_name()) {
-                            ids.screenshots.insert(id);
-                        }
-                    }
-                }
-            }
-        }
-        Some(ids)
-    }
-
-    fn scan_compatdata(root_globbable: &str, manifest_dir_globbable: &str) -> Option<HashSet<u32>> {
-        let root = StrictPath::relative(root_globbable.to_string(), Some(manifest_dir_globbable.to_string())).render();
-        // A glob in the root path cannot be listed literally, so treat it as unknown.
-        if root.contains(['*', '?', '[', ']', '{', '}']) {
-            return None;
-        }
-        let root_entries = match std::fs::read_dir(&root) {
-            Ok(x) => x,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
-            Err(_) => return None,
-        };
-        let (steamapps_name, compatdata_name) = compatdata_dir()
-            .split_once('/')
-            .expect("compatdata dir has steamapps/compatdata");
-        let mut ids = HashSet::new();
-        for entry in root_entries {
-            let entry = entry.ok()?;
-            if !name_lowercases_to(&entry.file_name(), steamapps_name) {
-                continue;
-            }
-            let steamapps_entries = match std::fs::read_dir(entry.path()) {
-                Ok(x) => x,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
-            };
-            for entry in steamapps_entries {
-                let entry = entry.ok()?;
-                if !name_lowercases_to(&entry.file_name(), compatdata_name) {
-                    continue;
-                }
-                let compatdata_entries = match std::fs::read_dir(entry.path()) {
-                    Ok(x) => x,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => return None,
-                };
-                for entry in compatdata_entries {
-                    let entry = entry.ok()?;
-                    let Some(id) = userdata_child_id(entry.file_name()) else {
-                        continue;
-                    };
-                    match std::fs::metadata(entry.path()) {
-                        Ok(metadata) if metadata.is_dir() => {
-                            ids.insert(id);
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(_) => return None,
-                    }
-                }
-            }
-        }
-        Some(ids)
-    }
-
-    fn may_have(&self, root_globbable: &str, id: u32, screenshots: bool) -> bool {
-        let Some(ids) = self.roots.get(root_globbable).and_then(|x| x.userdata.as_ref()) else {
-            return true;
-        };
-        if screenshots {
-            ids.screenshots.contains(&id)
-        } else {
-            ids.cloud.contains(&id)
-        }
-    }
-
-    fn may_have_compatdata(&self, root_globbable: &str, id: u32) -> bool {
-        let Some(ids) = self.roots.get(root_globbable).and_then(|x| x.compatdata.as_ref()) else {
-            return true;
-        };
-        ids.contains(&id)
-    }
-
-    fn may_have_compatdata_path(&self, root_globbable: &str, candidate_raw: &str) -> bool {
-        let Some(ids) = self.roots.get(root_globbable).and_then(|x| x.compatdata.as_ref()) else {
-            return true;
-        };
-        let Some(rest) = candidate_raw
-            .strip_prefix(root_globbable)
-            .and_then(|x| x.strip_prefix('/'))
-            .and_then(|x| x.strip_prefix(compatdata_dir()))
-            .and_then(|x| x.strip_prefix('/'))
-        else {
-            return true;
-        };
-        let Some(id) = rest.split('/').next().and_then(|x| x.parse::<u32>().ok()) else {
-            return true;
-        };
-        ids.contains(&id)
-    }
-}
-
-fn compatdata_dir() -> &'static str {
-    static COMPATDATA_DIR: LazyLock<String> = LazyLock::new(|| {
-        let sample = steam::compatdata_subpath(0);
-        sample
-            .strip_suffix("/0/pfx")
-            .expect("unexpected Steam compatdata_subpath format")
-            .to_string()
-    });
-    COMPATDATA_DIR.as_str()
-}
-
-fn name_lowercases_to(name: &std::ffi::OsStr, expected: &str) -> bool {
-    name.to_str().is_some_and(|name| name.to_lowercase() == expected)
-}
-
-fn userdata_child_id(name: std::ffi::OsString) -> Option<u32> {
-    name.to_str()?.parse::<u32>().ok()
-}
-
 pub fn scan_game_for_backup(
     game: &Game,
     name: &str,
@@ -802,42 +600,7 @@ pub fn scan_game_for_backup(
     reverse_redirects_on_restore: bool,
     steam_shortcuts: &SteamShortcuts,
     only_constructive_backups: bool,
-) -> ScanInfo {
-    scan_game_for_backup_with_steam_index(
-        game,
-        name,
-        roots,
-        manifest_dir,
-        launchers,
-        filter,
-        wine_prefix,
-        ignored_paths,
-        ignored_registry,
-        previous,
-        redirects,
-        reverse_redirects_on_restore,
-        steam_shortcuts,
-        only_constructive_backups,
-        None,
-    )
-}
-
-pub fn scan_game_for_backup_with_steam_index(
-    game: &Game,
-    name: &str,
-    roots: &[Root],
-    manifest_dir: &StrictPath,
-    launchers: &Launchers,
-    filter: &BackupFilter,
-    wine_prefix: Option<&StrictPath>,
-    ignored_paths: &ToggledPaths,
-    #[cfg_attr(not(target_os = "windows"), allow(unused))] ignored_registry: &ToggledRegistry,
-    previous: Option<&LatestBackup>,
-    redirects: &[RedirectConfig],
-    reverse_redirects_on_restore: bool,
-    steam_shortcuts: &SteamShortcuts,
-    only_constructive_backups: bool,
-    steam_index: Option<&SteamUserdataIndex>,
+    steam_index: &SteamIndex,
 ) -> ScanInfo {
     log::trace!("[{name}] beginning scan for backup");
 
@@ -953,8 +716,7 @@ pub fn scan_game_for_backup_with_steam_index(
             for (candidate, case_sensitive) in candidates {
                 log::trace!("[{name}] parsed candidate: {candidate:?}");
                 if root.store() == Store::Steam
-                    && let Some(index) = steam_index
-                    && !index.may_have_compatdata_path(&root_globbable, candidate.raw())
+                    && !steam_index.may_have_compatdata_path(&root_globbable, candidate.raw())
                 {
                     continue;
                 }
@@ -970,7 +732,7 @@ pub fn scan_game_for_backup_with_steam_index(
         if root.store() == Store::Steam {
             for id in all_ids.steam(steam_shortcut.map(|x| x.id)) {
                 // Cloud saves:
-                if steam_index.is_none_or(|x| x.may_have(&root_globbable, id, false)) {
+                if steam_index.may_have_cloud(&root_globbable, id) {
                     paths_to_check.insert((
                         StrictPath::relative(
                             format!("{}/userdata/*/{}/remote/", root_globbable, id),
@@ -981,9 +743,7 @@ pub fn scan_game_for_backup_with_steam_index(
                 }
 
                 // Screenshots:
-                if !filter.exclude_store_screenshots
-                    && steam_index.is_none_or(|x| x.may_have(&root_globbable, id, true))
-                {
+                if !filter.exclude_store_screenshots && steam_index.may_have_screenshots(&root_globbable, id) {
                     paths_to_check.insert((
                         StrictPath::relative(
                             format!("{}/userdata/*/760/remote/{}/screenshots/*.*", root_globbable, id),
@@ -994,7 +754,7 @@ pub fn scan_game_for_backup_with_steam_index(
                 }
 
                 // Registry:
-                if !game.registry.is_empty() && steam_index.is_none_or(|x| x.may_have_compatdata(&root_globbable, id)) {
+                if !game.registry.is_empty() && steam_index.may_have_compatdata(&root_globbable, id) {
                     let prefix = format!("{}/{}", root_globbable, steam::compatdata_subpath(id));
                     paths_to_check.insert((
                         StrictPath::relative(format!("{prefix}/*.reg"), Some(manifest_dir_globbable.clone())),
@@ -1693,6 +1453,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
 
@@ -1720,6 +1481,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -1765,6 +1527,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -1796,6 +1559,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -1840,6 +1604,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -1871,6 +1636,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -1916,6 +1682,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -1951,6 +1718,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -1985,6 +1753,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -2016,6 +1785,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -2047,6 +1817,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -2085,6 +1856,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -2125,6 +1897,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -2165,6 +1938,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -2208,6 +1982,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
 
         assert_eq!(
@@ -2260,6 +2035,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
 
         assert_eq!(
@@ -2313,6 +2089,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -2371,6 +2148,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -2502,6 +2280,7 @@ mod tests {
                     false,
                     &Default::default(),
                     ONLY_CONSTRUCTIVE,
+                    &Default::default(),
                 ),
             );
         }
@@ -2543,6 +2322,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
 
         assert_eq!(
@@ -2629,6 +2409,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
 
         assert_eq!(
@@ -2676,6 +2457,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -2712,6 +2494,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -2759,6 +2542,7 @@ mod tests {
                 false,
                 &Default::default(),
                 ONLY_CONSTRUCTIVE,
+                &Default::default(),
             ),
         );
     }
@@ -4099,6 +3883,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
         assert_eq!(
             velcro::hash_set![cloud_key.clone(), shot_key.clone(), reg_key.clone()],
@@ -4124,6 +3909,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
         assert_eq!(
             velcro::hash_set![cloud_key.clone(), reg_key],
@@ -4146,6 +3932,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
         assert_eq!(
             velcro::hash_set![cloud_key, shot_key],
@@ -4211,9 +3998,10 @@ mod tests {
         );
         let roots = &[Root::new(StrictPath::from(steam_root.clone()), Store::Steam)];
         let manifest_dir = StrictPath::from(steam_root);
-        let index = SteamUserdataIndex::new(roots, &manifest_dir);
-        let run = |name: &str, exclude_store_screenshots: bool, index: Option<&SteamUserdataIndex>| {
-            scan_game_for_backup_with_steam_index(
+        let index = SteamIndex::new(roots, &manifest_dir);
+        let unindexed = SteamIndex::default();
+        let run = |name: &str, exclude_store_screenshots: bool, index: &SteamIndex| {
+            scan_game_for_backup(
                 &manifest.0[name],
                 name,
                 roots,
@@ -4246,8 +4034,8 @@ mod tests {
         for exclude_store_screenshots in [false, true] {
             for name in games {
                 assert_eq!(
-                    run(name, exclude_store_screenshots, None).found_files,
-                    run(name, exclude_store_screenshots, Some(&index)).found_files,
+                    run(name, exclude_store_screenshots, &unindexed).found_files,
+                    run(name, exclude_store_screenshots, &index).found_files,
                     "{name} screenshots={exclude_store_screenshots}"
                 );
             }
@@ -4258,34 +4046,26 @@ mod tests {
         let mixed_case_shot_key = StrictPath::from(mixed_case_shot).interpreted().unwrap().rendered();
         let shortcut_key = StrictPath::from(shortcut_save).interpreted().unwrap().rendered();
         let root_globbable = roots[0].path().globbable();
-        assert!(index.may_have(&root_globbable, 8888, true));
-        assert!(
-            run("cloud-game", false, Some(&index))
-                .found_files
-                .contains_key(&cloud_key)
-        );
-        assert!(
-            run("shot-game", false, Some(&index))
-                .found_files
-                .contains_key(&shot_key)
-        );
+        assert!(index.may_have_screenshots(&root_globbable, 8888));
+        assert!(run("cloud-game", false, &index).found_files.contains_key(&cloud_key));
+        assert!(run("shot-game", false, &index).found_files.contains_key(&shot_key));
         if !Os::HOST.is_case_sensitive() {
             assert!(
-                run("mixed-case-shot-game", false, Some(&index))
+                run("mixed-case-shot-game", false, &index)
                     .found_files
                     .contains_key(&mixed_case_shot_key)
             );
         }
-        assert!(!run("shot-game", true, Some(&index)).found_files.contains_key(&shot_key));
-        assert!(run("empty-game", false, Some(&index)).found_files.is_empty());
+        assert!(!run("shot-game", true, &index).found_files.contains_key(&shot_key));
+        assert!(run("empty-game", false, &index).found_files.is_empty());
         assert!(
-            run("shortcut-game", false, Some(&index))
+            run("shortcut-game", false, &index)
                 .found_files
                 .contains_key(&shortcut_key)
         );
         if let Some(path) = symlink_save {
             let key = StrictPath::from(path).interpreted().unwrap().rendered();
-            assert!(run("symlink-game", false, Some(&index)).found_files.contains_key(&key));
+            assert!(run("symlink-game", false, &index).found_files.contains_key(&key));
         }
     }
 
@@ -4315,14 +4095,14 @@ mod tests {
         let original = std::fs::metadata(&userdata).unwrap().permissions();
         std::fs::set_permissions(&userdata, std::fs::Permissions::from_mode(0o000)).unwrap();
         let readable = std::fs::read_dir(&userdata).is_ok();
-        let index = SteamUserdataIndex::new(roots, &manifest_dir);
+        let index = SteamIndex::new(roots, &manifest_dir);
         std::fs::set_permissions(&userdata, original).unwrap();
         if readable {
             // Running as root or with elevated privileges.
             return;
         }
 
-        let scan = scan_game_for_backup_with_steam_index(
+        let scan = scan_game_for_backup(
             &manifest.0["steam-game"],
             "steam-game",
             roots,
@@ -4337,7 +4117,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
-            Some(&index),
+            &index,
         );
         let cloud_key = StrictPath::from(cloud).interpreted().unwrap().rendered();
         assert!(scan.found_files.contains_key(&cloud_key));
@@ -4388,9 +4168,10 @@ mod tests {
             Root::new(StrictPath::from(case_root), Store::Steam),
         ];
         let manifest_dir = StrictPath::from(tmp.path());
-        let index = SteamUserdataIndex::new(roots, &manifest_dir);
-        let run = |name: &str, index: Option<&SteamUserdataIndex>| {
-            scan_game_for_backup_with_steam_index(
+        let index = SteamIndex::new(roots, &manifest_dir);
+        let unindexed = SteamIndex::default();
+        let run = |name: &str, index: &SteamIndex| {
+            scan_game_for_backup(
                 &manifest.0[name],
                 name,
                 roots,
@@ -4411,16 +4192,16 @@ mod tests {
 
         for name in ["indexed-game", "case-game", "missing-game"] {
             assert_eq!(
-                run(name, None).found_files,
-                run(name, Some(&index)).found_files,
+                run(name, &unindexed).found_files,
+                run(name, &index).found_files,
                 "{name}"
             );
         }
 
         let save_key = StrictPath::from(save.as_path()).interpreted().unwrap().rendered();
-        assert!(run("indexed-game", Some(&index)).found_files.contains_key(&save_key));
+        assert!(run("indexed-game", &index).found_files.contains_key(&save_key));
         if case_sensitive {
-            let found = run("case-game", Some(&index)).found_files;
+            let found = run("case-game", &index).found_files;
             assert_eq!(1, found.len());
             assert!(
                 found.keys().next().unwrap().raw().to_lowercase().ends_with(
@@ -4428,7 +4209,7 @@ mod tests {
                 )
             );
         }
-        assert!(run("missing-game", Some(&index)).found_files.is_empty());
+        assert!(run("missing-game", &index).found_files.is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -4460,15 +4241,15 @@ mod tests {
         let original = std::fs::metadata(&compatdata).unwrap().permissions();
         std::fs::set_permissions(&compatdata, std::fs::Permissions::from_mode(0o000)).unwrap();
         let readable = std::fs::read_dir(&compatdata).is_ok();
-        let index = SteamUserdataIndex::new(roots, &manifest_dir);
+        let index = SteamIndex::new(roots, &manifest_dir);
         std::fs::set_permissions(&compatdata, original).unwrap();
         if readable {
             // Running as root or with elevated privileges.
             return;
         }
 
-        let scan = |index: Option<&SteamUserdataIndex>| {
-            scan_game_for_backup_with_steam_index(
+        let scan = |index: &SteamIndex| {
+            scan_game_for_backup(
                 &manifest.0["steam-game"],
                 "steam-game",
                 roots,
@@ -4487,11 +4268,76 @@ mod tests {
             )
         };
 
-        let indexed = scan(Some(&index));
-        let unindexed = scan(None);
+        let indexed = scan(&index);
+        let unindexed = scan(&SteamIndex::default());
         assert_eq!(indexed.found_files, unindexed.found_files);
         let save_key = StrictPath::from(save.as_path()).interpreted().unwrap().rendered();
         assert!(indexed.found_files.contains_key(&save_key));
+    }
+
+    #[test]
+    fn steam_compatdata_index_matches_proton_registry_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path().join("steam[1]");
+        let reg = steam_root.join("steamapps/compatdata/4200/pfx/user.reg");
+        std::fs::create_dir_all(reg.parent().unwrap()).unwrap();
+        std::fs::write(&reg, "WINE REGISTRY Version 2\n").unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            present-game:
+              steam:
+                id: 4200
+              registry:
+                HKEY_CURRENT_USER/Software/MyGame: {}
+            missing-game:
+              steam:
+                id: 4400
+              registry:
+                HKEY_CURRENT_USER/Software/MissingGame: {}
+            "#,
+        )
+        .unwrap();
+
+        let roots = &[Root::new(StrictPath::from(steam_root.clone()), Store::Steam)];
+        let manifest_dir = StrictPath::from(tmp.path());
+        let index = SteamIndex::new(roots, &manifest_dir);
+        let unindexed = SteamIndex::default();
+        let root_globbable = roots[0].path().globbable();
+        assert!(index.may_have_compatdata(&root_globbable, 4200));
+        assert!(!index.may_have_compatdata(&root_globbable, 4400));
+
+        let run = |name: &str, index: &SteamIndex| {
+            scan_game_for_backup(
+                &manifest.0[name],
+                name,
+                roots,
+                &manifest_dir,
+                &Launchers::default(),
+                &BackupFilter::default(),
+                None,
+                &ToggledPaths::default(),
+                &ToggledRegistry::default(),
+                None,
+                &[],
+                false,
+                &Default::default(),
+                ONLY_CONSTRUCTIVE,
+                index,
+            )
+        };
+
+        for name in ["present-game", "missing-game"] {
+            assert_eq!(
+                run(name, &unindexed).found_files,
+                run(name, &index).found_files,
+                "{name}"
+            );
+        }
+
+        let reg_key = StrictPath::from(reg).interpreted().unwrap().rendered();
+        assert!(run("present-game", &index).found_files.contains_key(&reg_key));
+        assert!(run("missing-game", &index).found_files.is_empty());
     }
 
     #[test]
@@ -4532,6 +4378,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
 
         assert_eq!(
@@ -4610,6 +4457,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
         assert_eq!(
             Some(ScanChange::Same),
@@ -4649,6 +4497,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
         assert_eq!(
             Some(ScanChange::New),
@@ -4697,6 +4546,7 @@ mod tests {
             false,
             &Default::default(),
             ONLY_CONSTRUCTIVE,
+            &Default::default(),
         );
         assert_eq!(
             Some(ScanChange::Same),
@@ -5031,6 +4881,7 @@ mod tests {
             false,
             &SteamShortcuts::default(),
             false,
+            &SteamIndex::default(),
         );
 
         let removed = scan.found_files.get(&cross_os_target.joined("deleted.dat"));
