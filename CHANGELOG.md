@@ -8,6 +8,9 @@
     and `steamapps/compatdata` folders once instead of checking missing Steam ID
     folders for every game.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/717))
+  * Scanning several types of roots is faster by normalizing installed folder names
+    once per scan and skipping fuzzy scoring for folders that cannot match.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/718))
 
 ## v0.32.2 (2026-12-27)
 
