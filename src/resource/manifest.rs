@@ -18,6 +18,8 @@ pub mod placeholder {
     pub const HOME: &str = "<home>";
     pub const STORE_GAME_ID: &str = "<storeGameId>";
     pub const STORE_USER_ID: &str = "<storeUserId>";
+    pub(crate) const STORE_USER_ID_WILDCARD_PREFIX: &str = "*<storeUserId>";
+    pub(crate) const STORE_USER_ID_WILDCARD_SUFFIX: &str = "<storeUserId>*";
     pub const OS_USER_NAME: &str = "<osUserName>";
     pub const WIN_APP_DATA: &str = "<winAppData>";
     pub const WIN_LOCAL_APP_DATA: &str = "<winLocalAppData>";
