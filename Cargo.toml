@@ -25,6 +25,7 @@ app = [
     "dep:indicatif",
     "dep:ksni",
     "dep:notify-rust",
+    "dep:opener",
     "dep:rfd",
     "dep:signal-hook",
     "dep:tray-icon",
@@ -52,7 +53,7 @@ intl-memoizer = "0.5.2"
 itertools = "0.13.0"
 log = "0.4.22"
 notify-rust = { version = "4.19.0", optional = true }
-opener = "0.7.2"
+opener = { version = "0.7.2", optional = true }
 rayon = "1.10.0"
 regashii = "0.2.0"
 regex = "1.10.6"

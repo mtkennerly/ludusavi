@@ -12,7 +12,7 @@ chmod +x "$fixture_binary"
 staging_dir="$temp_dir/staging"
 archive="$temp_dir/ludusavi-v1.2.3-mac.tar.gz"
 
-"$repo_root/scripts/package-macos-app.sh" "$fixture_binary" 1.2.3 "$staging_dir" "$archive"
+bash "$repo_root/scripts/package-macos-app.sh" "$fixture_binary" 1.2.3 "$staging_dir" "$archive"
 
 app="$staging_dir/Ludusavi.app"
 plist="$app/Contents/Info.plist"

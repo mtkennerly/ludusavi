@@ -18,7 +18,7 @@ use crate::{
         manifest::{self, Manifest, ManifestUpdate},
     },
     scan::{
-        BackupInfo, Launchers, ScanInfo, ScanKind, SteamShortcuts, game_filter,
+        BackupInfo, Launchers, ScanInfo, ScanKind, SteamIndex, SteamShortcuts, game_filter,
         layout::{Backup, BackupLayout, GameLayout},
         registry::RegistryItem,
         semantic::PrefixCandidates,
@@ -84,9 +84,11 @@ pub enum BackupPhase {
     Load,
     RegisterCommands {
         subjects: Vec<String>,
-        manifest: Manifest,
+        manifest: Arc<Manifest>,
         layout: Box<BackupLayout>,
+        roots: Arc<Vec<Root>>,
         steam: SteamShortcuts,
+        steam_index: Arc<SteamIndex>,
         launchers: Launchers,
     },
     GameScanned {
@@ -213,6 +215,9 @@ pub enum Message {
     InsertPlaceholder {
         subject: UndoSubject,
         placeholder: String,
+    },
+    ConvertToPlaceholder {
+        subject: UndoSubject,
     },
     Config {
         event: config::Event,

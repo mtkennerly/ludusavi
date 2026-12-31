@@ -1,3 +1,32 @@
+## Unreleased
+
+* Added:
+  * On Windows, Ludusavi now automatically discovers custom GOG and GOG Galaxy root folders
+    from GOG Galaxy's configuration and the Windows registry.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/725))
+  * For GOG and GOG Galaxy roots, Ludusavi now reads local game metadata
+    (`goggame-*.info` and Linux `gameinfo`) to identify games
+    even when their install folders are renamed, shortened, or localized.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/726))
+  * GUI: In the custom games editor, you can now rewrite a path using manifest-style placeholders.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/727))
+* Fixed:
+  * The `<storeGameId>` placeholder was not expanded for GOG Galaxy roots.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/724))
+  * On Windows, drive-relative paths without a slash after the drive letter
+    (such as `D:foo`) were treated as full paths (`D:/foo`), but are now rejected.
+* Changed:
+  * Startup, backup scans, and targeted game operations are faster due to
+    lighter manifest cache validation, indexing Steam folders once per scan,
+    and reducing redundant root, title, and path work.
+    (Contributed by beallio in
+    [#717](https://github.com/mtkennerly/ludusavi/pull/717),
+    [#718](https://github.com/mtkennerly/ludusavi/pull/718),
+    [#720](https://github.com/mtkennerly/ludusavi/pull/720),
+    [#721](https://github.com/mtkennerly/ludusavi/pull/721),
+    and prototyped in
+    [#719](https://github.com/mtkennerly/ludusavi/pull/719))
+
 ## v0.32.2 (2026-12-27)
 
 * Fixed:

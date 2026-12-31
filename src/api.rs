@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
@@ -7,8 +10,8 @@ use crate::{
     prelude::{Error, app_dir},
     report,
     scan::{
-        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
-        TitleMatch, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
+        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamIndex, SteamShortcuts,
+        TitleFinder, TitleMatch, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
     },
 };
 
@@ -23,14 +26,15 @@ pub use crate::{
 /// Unlike the CLI, this always uses the config's backup path, never the restore path.
 pub struct Ludusavi {
     pub config: Config,
-    pub manifest: Manifest,
+    pub manifest: Arc<Manifest>,
     layout: BackupLayout,
     title_finder: TitleFinder,
     steam_shortcuts: SteamShortcuts,
 }
 
 impl Ludusavi {
-    pub fn new(config: Config, manifest: Manifest) -> Self {
+    pub fn new(config: Config, manifest: impl Into<Arc<Manifest>>) -> Self {
+        let manifest = manifest.into();
         let (layout, title_finder, steam_shortcuts) = Self::make_state(&config, &manifest);
 
         Self {
@@ -49,10 +53,10 @@ impl Ludusavi {
         Ok(Self::new(config, manifest))
     }
 
-    fn make_state(config: &Config, manifest: &Manifest) -> (BackupLayout, TitleFinder, SteamShortcuts) {
+    fn make_state(config: &Config, manifest: &Arc<Manifest>) -> (BackupLayout, TitleFinder, SteamShortcuts) {
         let layout = BackupLayout::new(config.backup.path.clone());
 
-        let title_finder = TitleFinder::new(config, manifest, layout.restorable_game_set());
+        let title_finder = TitleFinder::new(config, Arc::clone(manifest), layout.restorable_game_set());
 
         let steam_shortcuts = SteamShortcuts::scan(&title_finder);
 
@@ -141,6 +145,7 @@ impl Ludusavi {
 
         let mut duplicate_detector = DuplicateDetector::default();
         let launchers = Launchers::scan(&roots, &self.manifest, &games, &self.title_finder, None);
+        let steam_index = SteamIndex::scan(&roots, &app_dir(), &games, &self.manifest, &self.steam_shortcuts);
         let prefix_candidates = semantic::PrefixCandidates::new(
             &self.config,
             &self.manifest,
@@ -177,7 +182,7 @@ impl Ludusavi {
                                         self.layout = BackupLayout::new(self.target().clone());
                                         self.title_finder = TitleFinder::new(
                                             &self.config,
-                                            &self.manifest,
+                                            Arc::clone(&self.manifest),
                                             self.layout.restorable_game_set(),
                                         );
                                     }
@@ -251,6 +256,7 @@ impl Ludusavi {
                 self.config.restore.reverse_redirects,
                 &self.steam_shortcuts,
                 self.config.backup.only_constructive,
+                &steam_index,
             );
             let ignored = !&self.config.is_game_enabled_for_backup(name) && !games_specified && !include_disabled;
             let decision = if ignored {
@@ -383,7 +389,7 @@ impl Ludusavi {
                                         self.layout = BackupLayout::new(self.target().clone());
                                         self.title_finder = TitleFinder::new(
                                             &self.config,
-                                            &self.manifest,
+                                            Arc::clone(&self.manifest),
                                             self.layout.restorable_game_set(),
                                         );
                                         if !games_specified {
@@ -706,7 +712,7 @@ mod tests {
 
     #[test]
     fn evaluate_games_handles_defaults_aliases_dedup_and_unrecognized() {
-        let manifest = make_manifest(vec![
+        let manifest = Arc::new(make_manifest(vec![
             ("Alpha", Game::default()),
             ("Beta", Game::default()),
             (
@@ -716,9 +722,9 @@ mod tests {
                     ..Default::default()
                 },
             ),
-        ]);
+        ]));
         let config = Config::default();
-        let finder = TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let finder = TitleFinder::new(&config, Arc::clone(&manifest), BTreeSet::new());
 
         let unused = || -> BTreeSet<String> { panic!("named requests should not build the default set") };
 
@@ -739,7 +745,7 @@ mod tests {
             evaluate_games(unused, vec![s("Missing Z"), s("Alpha"), s("Missing A")], &finder),
         );
 
-        let finder_with_restore_only = TitleFinder::new(&config, &manifest, btree_set! { s("Old Name") });
+        let finder_with_restore_only = TitleFinder::new(&config, manifest, btree_set! { s("Old Name") });
         assert_eq!(
             Ok(vec![s("Old Name")]),
             evaluate_games(unused, vec![s("Old Name")], &finder_with_restore_only),

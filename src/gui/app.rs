@@ -34,11 +34,11 @@ use crate::{
         ResourceFile, SaveableResourceFile,
         cache::{self, Cache},
         config::{self, Config, CustomGame, CustomGameKind, Root},
-        manifest::Manifest,
+        manifest::{Manifest, placeholder},
     },
     scan::{
-        BackupId, Launchers, ScanChange, ScanKind, SteamShortcuts, TitleFinder, game_filter, layout::BackupLayout,
-        prepare_backup_target, registry::RegistryItem, scan_game_for_backup, semantic,
+        BackupId, Launchers, ScanChange, ScanKind, SteamIndex, SteamShortcuts, TitleFinder, game_filter,
+        layout::BackupLayout, prepare_backup_target, registry::RegistryItem, scan_game_for_backup, semantic,
     },
     watch,
 };
@@ -664,30 +664,49 @@ impl App {
 
                             let roots = config.expanded_roots();
                             let layout = BackupLayout::new(config.backup.path.clone());
-                            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                            let manifest = Arc::new(manifest);
+                            let mut title_finder =
+                                TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set());
+                            if games.is_some() || (!previewed_games.is_empty() && all_scanned) {
+                                title_finder = title_finder.for_subjects(&subjects);
+                            }
                             let steam = SteamShortcuts::scan(&title_finder);
+                            let steam_index =
+                                Arc::new(SteamIndex::scan(&roots, &app_dir(), &subjects, &manifest, &steam));
                             let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
 
-                            (subjects, manifest, layout, steam, launchers)
+                            (
+                                subjects,
+                                manifest,
+                                layout,
+                                Arc::new(roots),
+                                steam,
+                                steam_index,
+                                launchers,
+                            )
                         })
                         .await
                         .unwrap_or_else(|error| {
                             log::error!("Backup load task failed: {error}");
                             (
                                 vec![],
-                                Manifest::default(),
+                                Arc::new(Manifest::default()),
                                 BackupLayout::new(backup_path),
+                                Arc::new(vec![]),
                                 SteamShortcuts::default(),
+                                Arc::new(SteamIndex::default()),
                                 Launchers::default(),
                             )
                         })
                     },
-                    move |(subjects, manifest, layout, steam, heroic)| {
+                    move |(subjects, manifest, layout, roots, steam, steam_index, heroic)| {
                         Message::Backup(BackupPhase::RegisterCommands {
                             subjects,
                             manifest,
                             layout: Box::new(layout),
+                            roots,
                             steam,
+                            steam_index,
                             launchers: heroic,
                         })
                     },
@@ -697,7 +716,9 @@ impl App {
                 subjects,
                 manifest,
                 layout,
+                roots,
                 steam,
+                steam_index,
                 launchers,
             } => {
                 log::info!("beginning backup with {} steps", subjects.len());
@@ -734,7 +755,6 @@ impl App {
                 }
 
                 let config = std::sync::Arc::new(self.config.clone());
-                let roots = std::sync::Arc::new(config.expanded_roots());
                 let layout = std::sync::Arc::new(*layout);
                 let launchers = std::sync::Arc::new(launchers);
                 let filter = std::sync::Arc::new(self.config.backup.filter.clone());
@@ -757,6 +777,7 @@ impl App {
                     let layout = layout.clone();
                     let filter = filter.clone();
                     let steam_shortcuts = steam_shortcuts.clone();
+                    let steam_index = steam_index.clone();
                     let cancel_flag = self.operation_should_cancel.clone();
                     let key_for_error = key.clone();
                     self.operation_steps.push(OperationStep {
@@ -802,6 +823,7 @@ impl App {
                                         config.restore.reverse_redirects,
                                         &steam_shortcuts,
                                         config.backup.only_constructive,
+                                        &steam_index,
                                     );
                                     if !config.is_game_enabled_for_backup(&key) && !single {
                                         return (Some(scan_info), None);
@@ -1118,8 +1140,10 @@ impl App {
                             let prefix_candidates = candidate_scan_input
                                 .map(|(config, mut manifest)| {
                                     manifest.incorporate_extensions(&config);
+                                    let manifest = Arc::new(manifest);
                                     let title_finder =
-                                        TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                                        TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set())
+                                            .for_subjects(&restorables);
                                     semantic::PrefixCandidates::scan(&config, &manifest, &title_finder, &restorables)
                                 })
                                 .unwrap_or_default();
@@ -1657,10 +1681,12 @@ impl App {
                         async move {
                             tokio::task::spawn_blocking(move || {
                                 manifest.incorporate_extensions(&config);
+                                let manifest = Arc::new(manifest);
                                 let roots = config.expanded_roots();
                                 let layout = BackupLayout::new(config.backup.path.clone());
                                 let existing_backups = layout.restorable_game_set();
-                                let title_finder = TitleFinder::new(&config, &manifest, existing_backups.clone());
+                                let title_finder =
+                                    TitleFinder::new(&config, Arc::clone(&manifest), existing_backups.clone());
                                 let subjects: Vec<_> = manifest.processable_titles().cloned().collect();
                                 let launchers = Launchers::scan(&roots, &manifest, &subjects, &title_finder, None);
                                 let shortcuts = SteamShortcuts::scan(&title_finder);
@@ -2450,6 +2476,32 @@ impl App {
                 );
                 let cursor_position = position + iced::widget::text_input::Value::new(&placeholder).len();
 
+                self.text_histories.custom_games[game_index].files[file_index].push(&updated);
+                self.config.custom_games[game_index].files[file_index] = updated;
+                self.active_text_input = Some((subject.clone(), cursor_position));
+                self.invalidate_watch_index();
+                self.save_config();
+
+                iced::widget::operation::move_cursor_to(subject.input_id(), cursor_position)
+            }
+            Message::ConvertToPlaceholder { subject } => {
+                let (game_index, file_index) = match &subject {
+                    UndoSubject::CustomGameFile(game_index, file_index) => (*game_index, *file_index),
+                    _ => return Task::none(),
+                };
+                let Some(current) = self
+                    .config
+                    .custom_games
+                    .get(game_index)
+                    .and_then(|game| game.files.get(file_index))
+                else {
+                    return Task::none();
+                };
+                let Some(updated) = placeholder::from_path(current) else {
+                    return Task::none();
+                };
+
+                let cursor_position = iced::widget::text_input::Value::new(&updated).len();
                 self.text_histories.custom_games[game_index].files[file_index].push(&updated);
                 self.config.custom_games[game_index].files[file_index] = updated;
                 self.active_text_input = Some((subject.clone(), cursor_position));
@@ -4209,16 +4261,27 @@ impl App {
         }
     }
 
+    fn map_subscription_event(
+        event: iced::Event,
+        status: iced::event::Status,
+        window: iced::window::Id,
+    ) -> Option<Message> {
+        match event {
+            iced::Event::Keyboard(event @ keyboard::Event::ModifiersChanged(_)) => Some(Message::KeyboardEvent(event)),
+            iced::Event::Keyboard(event) if status == iced::event::Status::Ignored => {
+                Some(Message::KeyboardEvent(event))
+            }
+            iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::CloseRequested),
+            iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+            iced::Event::Window(iced::window::Event::Closed) => Some(Message::WindowClosed(window)),
+            _ => None,
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             iced::system::theme_changes().map(Message::SystemThemeChanged),
-            iced::event::listen_with(|event, _status, window| match event {
-                iced::Event::Keyboard(event) => Some(Message::KeyboardEvent(event)),
-                iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::CloseRequested),
-                iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
-                iced::Event::Window(iced::window::Event::Closed) => Some(Message::WindowClosed(window)),
-                _ => None,
-            }),
+            iced::event::listen_with(Self::map_subscription_event),
             rclone_monitor::run().map(Message::RcloneMonitor),
             single_instance::subscription().map(Message::Activate),
             tray::subscription().map(Message::Tray),
@@ -5316,6 +5379,68 @@ mod tests {
         });
         assert!(!app.pending_save.contains_key(&SaveKind::Config));
         assert_eq!(app.config.custom_games[0].files[0], "dir/<base>/save.dat/<game>.bak!");
+    }
+
+    #[test]
+    fn convert_to_placeholder_rewrites_path_supports_undo_and_ignores_invalid() {
+        use crate::gui::undoable::Action;
+
+        let base = crate::path::CommonPath::Data
+            .get()
+            .or_else(|| crate::path::CommonPath::Home.get())
+            .expect("host should have data or home directory");
+        let original = format!("{}/MyGame/save.dat", base.trim_end_matches(['/', '\\']));
+        let expected = placeholder::from_path(&original).expect("host path should convert to a placeholder");
+
+        let mut app = App::default();
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGame(EditAction::Add),
+        });
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFile(0, EditAction::Add),
+        });
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFile(0, EditAction::Change(0, original.clone())),
+        });
+        app.pending_save.clear();
+        app.watch.index_dirty = false;
+
+        let subject = UndoSubject::CustomGameFile(0, 0);
+        let _ = app.update(Message::ConvertToPlaceholder {
+            subject: subject.clone(),
+        });
+        assert_eq!(app.config.custom_games[0].files[0], expected);
+        assert_eq!(app.text_histories.custom_games[0].files[0].current(), expected);
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+        assert!(app.watch.index_dirty);
+
+        // Undo restores the original absolute path.
+        let _ = app.update(Message::UndoRedo(Action::Undo, subject));
+        assert_eq!(app.config.custom_games[0].files[0], original);
+
+        // Non-matching path, non-CustomGameFile subject, and out-of-bounds indices are no-ops.
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFile(0, EditAction::Change(0, "/nonexistent-root/save.dat".to_string())),
+        });
+        app.pending_save.clear();
+        for msg in [
+            Message::ConvertToPlaceholder {
+                subject: UndoSubject::CustomGameFile(0, 0),
+            },
+            Message::ConvertToPlaceholder {
+                subject: UndoSubject::BackupTarget,
+            },
+            Message::ConvertToPlaceholder {
+                subject: UndoSubject::CustomGameFile(0, 5),
+            },
+            Message::ConvertToPlaceholder {
+                subject: UndoSubject::CustomGameFile(3, 0),
+            },
+        ] {
+            let _ = app.update(msg);
+        }
+        assert!(!app.pending_save.contains_key(&SaveKind::Config));
+        assert_eq!(app.config.custom_games[0].files[0], "/nonexistent-root/save.dat");
     }
 
     #[test]
@@ -7862,5 +7987,30 @@ mod tests {
             }
             other => panic!("expected ConfirmCloudSync, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn captured_keyboard_events_are_ignored_except_modifiers() {
+        let window = iced::window::Id::unique();
+        let tab = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        assert!(App::map_subscription_event(tab.clone(), iced::event::Status::Captured, window).is_none());
+        assert!(matches!(
+            App::map_subscription_event(tab, iced::event::Status::Ignored, window),
+            Some(Message::KeyboardEvent(_))
+        ));
+
+        let modifiers = iced::Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT));
+        assert!(matches!(
+            App::map_subscription_event(modifiers, iced::event::Status::Captured, window),
+            Some(Message::KeyboardEvent(_))
+        ));
     }
 }

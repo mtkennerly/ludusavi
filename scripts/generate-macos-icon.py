@@ -24,8 +24,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    if shutil.which("rsvg-convert") is None:
-        sys.exit("rsvg-convert is required; install librsvg before generating the macOS icon")
+    if shutil.which("resvg") is None:
+        sys.exit("resvg is required; install it with: cargo install resvg --locked")
 
     try:
         from PIL import Image
@@ -37,13 +37,12 @@ def main() -> None:
         raster = Path(temp_dir) / "icon.png"
         subprocess.run(
             [
-                "rsvg-convert",
+                "resvg",
                 "--width",
                 str(CANVAS_SIZE),
                 "--height",
                 str(CANVAS_SIZE),
                 str(args.input),
-                "--output",
                 str(raster),
             ],
             check=True,
