@@ -2521,6 +2521,7 @@ impl GameLayout {
         }
 
         for drive_dir in walkdir::WalkDir::new(walk_path)
+            .min_depth(1)
             .max_depth(1)
             .follow_links(false)
             .into_iter()
@@ -2568,6 +2569,7 @@ impl GameLayout {
         };
 
         for drive_dir in walkdir::WalkDir::new(walk_path)
+            .min_depth(1)
             .max_depth(1)
             .follow_links(false)
             .into_iter()
@@ -7324,6 +7326,87 @@ backups:
             chrono::DateTime::parse_from_rfc3339(rfc3339)
                 .unwrap()
                 .with_timezone(&chrono::Utc)
+        }
+
+        #[test]
+        fn solo_cleanup_is_limited_to_immediate_drive_children() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = StrictPath::from(tmp.path());
+            let save = root.joined("saves/save.dat");
+            let obsolete = root.joined("obsolete/save.dat");
+            let load = || BackupLayout::new(root.joined("backups")).game_layout("drive-check");
+            let path = load().path;
+            let notes = [path.joined("note.txt"), path.joined("notes/drive-other/note.txt")];
+            let empty_dirs = [path.joined("empty"), path.joined("notes/drive-empty")];
+            for note in &notes {
+                write_file(note, b"keep note");
+            }
+            for dir in &empty_dirs {
+                dir.create_dirs().unwrap();
+            }
+
+            let back_up = |scan: &ScanInfo, when: &_| {
+                let mut layout = load();
+                assert!(
+                    layout
+                        .back_up(scan, when, &BackupFormats::default(), Retention::new(1, 0), false)
+                        .unwrap()
+                        .successful()
+                );
+                let loaded = GameLayout::load(layout.path.clone()).expect("published mapping should survive cleanup");
+                assert_eq!(layout.mapping, loaded.mapping);
+                assert_eq!(1, loaded.mapping.backups.len());
+                assert_eq!(SOLO, loaded.mapping.backups[0].name);
+                assert_eq!(scan.found_files.len(), loaded.mapping.backups[0].files.len());
+                assert!(loaded.validate(BackupId::Latest));
+                for note in &notes {
+                    assert_eq!(b"keep note", read_bytes(note).as_slice());
+                }
+                for dir in &empty_dirs {
+                    assert!(dir.is_dir(), "{dir:?} should survive cleanup");
+                }
+                loaded
+            };
+
+            write_file(&save, b"first");
+            write_file(&obsolete, b"old payload");
+            let mut scan = ScanInfo {
+                game_name: s("drive-check"),
+                found_files: hash_map! {
+                    save.clone(): scanned_file(&save, ScanChange::New),
+                    obsolete.clone(): scanned_file(&obsolete, ScanChange::New),
+                },
+                ..Default::default()
+            };
+            let first = back_up(&scan, &timestamp("2024-06-15T12:00:00Z"));
+            let stale = first.mapping.game_file_immutable(&first.path, &obsolete, SOLO).unwrap();
+            assert_eq!(b"old payload", read_bytes(&stale).as_slice());
+            assert_eq!(b"first", read_bytes(&save).as_slice());
+
+            write_file(&save, b"latest\x00\xff");
+            scan.found_files
+                .insert(save.clone(), scanned_file(&save, ScanChange::Different));
+            scan.found_files.remove(&obsolete);
+            let mut latest = back_up(&scan, &timestamp("2024-06-15T13:00:00Z"));
+            assert!(!stale.exists());
+            assert!(!stale.parent().unwrap().exists());
+            assert_eq!(b"old payload", read_bytes(&obsolete).as_slice());
+            assert_eq!(b"latest\x00\xff", read_bytes(&save).as_slice());
+
+            save.remove().unwrap();
+            let restore_scan = latest.scan_for_restoration(
+                "drive-check",
+                &BackupId::Latest,
+                &[],
+                false,
+                &Default::default(),
+                &Default::default(),
+                None,
+            );
+            assert_eq!(1, restore_scan.found_files.len());
+            assert!(latest.restore(&restore_scan, &Default::default()).successful());
+            assert_eq!(b"latest\x00\xff", read_bytes(&save).as_slice());
+            assert_eq!(b"old payload", read_bytes(&obsolete).as_slice());
         }
 
         #[test]
