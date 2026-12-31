@@ -19,6 +19,11 @@ jobs:
             artifact-name: win32
             artifact-file: ludusavi.exe
             tar: false
+          - os: windows-latest
+            rust-target: aarch64-pc-windows-msvc
+            artifact-name: win-arm64
+            artifact-file: ludusavi.exe
+            tar: false
           - os: ubuntu-22.04
             rust-target: x86_64-unknown-linux-gnu
             artifact-name: linux
@@ -30,6 +35,7 @@ jobs:
             artifact-file: ludusavi
             tar: true
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.artifact-name == 'win-arm64' }}
     steps:
       - uses: actions/setup-python@v7
         with:
