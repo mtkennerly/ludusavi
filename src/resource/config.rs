@@ -2257,9 +2257,14 @@ impl ToggledRegistry {
 
     fn is_enabled_transitively(&self, game: &str, path: &RegistryItem) -> Option<bool> {
         self.0.get(game).and_then(|x| {
-            path.nearest_prefix(x.keys().cloned().collect())
-                .as_ref()
-                .and_then(|prefix| x[prefix].key_enabled())
+            path.nearest_prefix(
+                x.iter()
+                    .filter(|(_, entry)| entry.key_enabled().is_some())
+                    .map(|(key, _)| key.clone())
+                    .collect(),
+            )
+            .as_ref()
+            .and_then(|prefix| x[prefix].key_enabled())
         })
     }
 
