@@ -120,6 +120,8 @@ pub enum Event {
     SortCustomGames,
     OnlyConstructiveBackups(bool),
     WatchEnabled(bool),
+    WatchFiles(bool),
+    WatchWaitForExit(bool),
     WatchPollInterval(u64),
     WatchExitDelay(u64),
     WatchNotifications(bool),
@@ -190,6 +192,8 @@ impl Event {
             | Self::SortCustomGames
             | Self::OnlyConstructiveBackups(_)
             | Self::WatchEnabled(_)
+            | Self::WatchFiles(_)
+            | Self::WatchWaitForExit(_)
             | Self::WatchPollInterval(_)
             | Self::WatchExitDelay(_)
             | Self::WatchNotifications(_) => false,
@@ -1278,7 +1282,7 @@ pub struct BackupConfig {
     pub format: BackupFormats,
     /// Don't create a new backup if there are only removed saves and no new/edited ones.
     pub only_constructive: bool,
-    /// Settings for automatic backups when games exit.
+    /// Settings for automatic backups.
     pub watch: Watch,
 }
 
@@ -1287,6 +1291,10 @@ pub struct BackupConfig {
 pub struct Watch {
     /// Back up enabled games automatically when they close while Ludusavi is running.
     pub enable: bool,
+    /// Back up enabled games when their files change in the GUI.
+    pub on_file_change: bool,
+    /// Require a successful process check before backing up changed files.
+    pub wait_for_exit: bool,
     /// How often to check for running games, in seconds.
     pub poll_interval: NonZeroU64,
     /// How long to wait after a game exits before backing it up, in seconds.
@@ -1299,6 +1307,8 @@ impl Default for Watch {
     fn default() -> Self {
         Self {
             enable: false,
+            on_file_change: false,
+            wait_for_exit: false,
             poll_interval: Self::DEFAULT_POLL_INTERVAL,
             exit_delay: Self::DEFAULT_EXIT_DELAY,
             notifications: false,
@@ -2702,6 +2712,8 @@ mod tests {
                     only_constructive: true,
                     watch: Watch {
                         enable: true,
+                        on_file_change: false,
+                        wait_for_exit: false,
                         poll_interval: NonZeroU64::new(5).unwrap(),
                         exit_delay: 10,
                         notifications: true,
@@ -2840,6 +2852,8 @@ backup:
   onlyConstructive: false
   watch:
     enable: false
+    onFileChange: false
+    waitForExit: false
     pollInterval: 2
     exitDelay: 4
     notifications: false

@@ -641,7 +641,25 @@ pub fn other<'a>(
                                             Message::config(|x| config::Event::WatchExitDelay(x as u64)),
                                         ))
                                 })
-                                .push_if(config.backup.watch.enable, || {
+                                .push(Row::new().spacing(5).align_y(Alignment::Center).push(checkbox(
+                                    TRANSLATOR.automatic_backup_files(),
+                                    config.backup.watch.on_file_change,
+                                    Message::config(config::Event::WatchFiles),
+                                )))
+                                .push_if(config.backup.watch.on_file_change, || {
+                                    Column::new()
+                                        .padding(padding::left(29))
+                                        .spacing(5)
+                                        .push(checkbox(
+                                            TRANSLATOR.automatic_backup_wait_for_exit(),
+                                            config.backup.watch.wait_for_exit,
+                                            Message::config(config::Event::WatchWaitForExit),
+                                        ))
+                                        .push_if(config.backup.watch.wait_for_exit, || {
+                                            text(TRANSLATOR.automatic_backup_wait_for_exit_help()).size(16)
+                                        })
+                                })
+                                .push_if(config.backup.watch.enable || config.backup.watch.on_file_change, || {
                                     Row::new()
                                         .padding(padding::left(29))
                                         .spacing(5)
@@ -653,8 +671,8 @@ pub fn other<'a>(
                                         ))
                                 })
                                 .push_if(
-                                    config.backup.watch.enable
-                                        && !*crate::prelude::FLATPAK
+                                    (config.backup.watch.on_file_change
+                                        || (config.backup.watch.enable && !*crate::prelude::FLATPAK))
                                         && watch_status.has_display_info(),
                                     || {
                                         let mut status = Column::new().padding(padding::left(29)).spacing(5);

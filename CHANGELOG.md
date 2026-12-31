@@ -1,6 +1,8 @@
 ## Unreleased
 
 * Added:
+  * In the GUI, you can now [back up enabled games when their files change](/docs/help/backup-automation.md#file-changes).
+    This works independently of game exit detection.
   * On Windows, Ludusavi now automatically discovers custom GOG and GOG Galaxy root folders
     from GOG Galaxy's configuration and the Windows registry.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/725))
