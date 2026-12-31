@@ -306,22 +306,6 @@ impl StrictPath {
 
         let mut analysis = Analysis::default();
 
-        // `\\?\UNC\server\share/foo` will end up with `share/foo` as the share name.
-        macro_rules! correct_windows_slashes {
-            ($start:expr, $server:expr, $share:expr) => {{
-                let mut share_parts: Vec<_> = $share.split('/').collect();
-                while share_parts.len() > 1 {
-                    analysis.parts.push(share_parts.remove(1).to_string());
-                }
-
-                let share = share_parts.pop().unwrap_or($share);
-                match $server {
-                    Some(server) => format!(r"{}{}\{}", $start, server, share),
-                    None => format!(r"{}{}", $start, share),
-                }
-            }};
-        }
-
         fn pop_lexical_parent(analysis: &mut Analysis) {
             if matches!(analysis.drive, Some(Drive::Root | Drive::Windows(_)))
                 || analysis.parts.last().is_some_and(|p| p != "..")
@@ -330,6 +314,42 @@ impl StrictPath {
             } else {
                 analysis.parts.push("..".to_string());
             }
+        }
+
+        let push_part = |analysis: &mut Analysis, part: &str| match part {
+            "" | "." => {}
+            ".." if mode == AnalysisMode::Lexical => pop_lexical_parent(analysis),
+            ".." => {
+                // `analysis.drive` holds the prefix and share name, so popping
+                // `analysis.parts` can never remove them.
+                analysis.parts.pop();
+            }
+            _ if !part.trim().is_empty() => analysis.parts.push(part.to_string()),
+            _ => {}
+        };
+
+        // `\\?\UNC\server\share/foo` will end up with `share/foo` as the share name.
+        macro_rules! correct_windows_slashes {
+            ($start:expr, $server:expr, $share:expr) => {{
+                let mut share_parts = $share.split('/');
+                let share = share_parts.next().unwrap_or($share);
+                for part in share_parts {
+                    match part {
+                        "" | "." => {}
+                        ".." => {
+                            // `share` is placed in `analysis.drive`, so popping
+                            // `analysis.parts` can never remove the prefix or share name.
+                            analysis.parts.pop();
+                        }
+                        _ if !part.trim().is_empty() => analysis.parts.push(part.to_string()),
+                        _ => {}
+                    }
+                }
+                match $server {
+                    Some(server) => format!(r"{}{}\{}", $start, server, share),
+                    None => format!(r"{}{}", $start, share),
+                }
+            }};
         }
 
         let mut components = TypedPath::derive(self.raw.trim()).components().enumerate().peekable();
@@ -423,25 +443,10 @@ impl StrictPath {
                     // On Windows, verbatim paths can end up with internal forward slashes.
                     if part.contains(['/', '\\']) {
                         for part in part.split(['/', '\\']) {
-                            if mode == AnalysisMode::Lexical {
-                                match part {
-                                    "" | "." => {}
-                                    ".." => pop_lexical_parent(&mut analysis),
-                                    _ if !part.trim().is_empty() => analysis.parts.push(part.to_string()),
-                                    _ => {}
-                                }
-                            } else if !part.trim().is_empty() {
-                                analysis.parts.push(part.to_string());
-                            }
-                        }
-                    } else if mode == AnalysisMode::Lexical {
-                        match part {
-                            "." => {}
-                            ".." => pop_lexical_parent(&mut analysis),
-                            _ => analysis.parts.push(part.to_string()),
+                            push_part(&mut analysis, part);
                         }
                     } else {
-                        analysis.parts.push(part.to_string());
+                        push_part(&mut analysis, part);
                     }
                 }
             }
@@ -832,7 +837,7 @@ impl StrictPath {
 
     pub fn joined(&self, other: impl AsRef<str>) -> Self {
         let raw = if self.raw.starts_with(r"\\?\") || self.raw.starts_with(r"\\.\") {
-            format!("{}/{}", self.raw, other.as_ref().replace('\\', "/"))
+            format!(r"{}\{}", self.raw, other.as_ref().replace('/', r"\"))
         } else {
             format!("{}/{}", self.raw, other.as_ref()).replace('\\', "/")
         };
@@ -2472,6 +2477,31 @@ mod tests {
                 joined.split_drive()
             );
             assert_eq!(r"\\server\share/foo/bar/baz", joined.globbable());
+        }
+
+        #[test]
+        fn windows_style_verbatim_unc_dot_segments() {
+            let joined = StrictPath::from(r"\\?\UNC\server\share\dir").joined(".");
+            assert_eq!(r"\\?\UNC\server\share\dir\.", joined.raw());
+            assert_eq!(Ok(r"\\?\UNC\server\share\dir".to_string()), joined.access_windows());
+            #[cfg(windows)]
+            assert_eq!(Ok(r"\\?\UNC\server\share\dir".to_string()), joined.interpret());
+
+            let mixed = StrictPath::from(r"\\?\UNC\server\share/dir/./sub/../other/.");
+            assert_eq!(
+                Ok(r"\\?\UNC\server\share\dir\other".to_string()),
+                mixed.access_windows()
+            );
+
+            let above_root = StrictPath::from(r"\\?\UNC\server\share/dir/../../..");
+            assert_eq!(
+                Analysis {
+                    drive: Some(Drive::Windows(r"\\?\UNC\server\share".to_string())),
+                    parts: vec![],
+                },
+                above_root.analyze()
+            );
+            assert_eq!(Ok(r"\\?\UNC\server\share\".to_string()), above_root.access_windows());
         }
 
         #[test]
