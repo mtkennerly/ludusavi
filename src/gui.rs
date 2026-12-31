@@ -15,6 +15,7 @@ mod screen;
 mod search;
 mod shortcuts;
 mod single_instance;
+mod smart_sync;
 mod style;
 mod tray;
 mod undoable;

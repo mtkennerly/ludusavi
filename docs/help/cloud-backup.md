@@ -32,6 +32,49 @@ For example:
 * If you use Rclone's mounting functionality,
   then you can set Ludusavi's backup target to the mount folder.
 
+## Smart sync
+The upload and download buttons make one side an exact copy of the other.
+That works well with one computer, but with two or more it can remove data:
+if computer A uploads, any game that was only backed up from computer B is deleted from the cloud,
+and if computer B then downloads, its own newer backups are replaced.
+
+The "smart sync" button on the "other" screen works one game at a time instead:
+
+* A game that is only on this computer is uploaded,
+  and a game that is only in the cloud is downloaded.
+  Smart sync never deletes a game from either side.
+* If a game is on both sides, Ludusavi compares each side's `mapping.yaml`
+  (which lists every backup and the hash of each file)
+  with the version from the last smart sync on this computer.
+  If only one side changed since then, that side is copied to the other.
+* If both sides changed (or the game was never smart-synced and the two sides differ),
+  the game is shown as a conflict.
+  It is skipped unless you choose to keep this computer's copy or the cloud's copy.
+* If a side's `mapping.yaml` cannot be read, the game is not synced, and the error is shown.
+
+Ludusavi shows the plan before transferring anything.
+Then, for each game:
+
+* Both sides are checked again right before the transfer.
+  If either one changed after the plan was shown,
+  the game is left alone, and you can run smart sync again.
+* The latest backup of the copy being sent must be valid
+  (the same check as the "validate" button on the restore screen).
+* Files are compared by checksum rather than by size and time.
+  If the cloud does not provide checksums
+  (for example, an encrypted Rclone remote, FTP, or SMB),
+  then all of the game's files are sent again.
+* A download is first stored in a `.ludusavi-smart-sync` folder inside the backup folder and verified there.
+  It only replaces the game's folder at the end,
+  so this computer's previous backups stay usable if anything fails.
+* An upload first adds a `smart-sync-incomplete.yaml` file to the game's folder in the cloud
+  and removes it after the uploaded files have been verified.
+  If the upload is interrupted, the same computer finishes it on its next smart sync.
+  Until then, other computers do not download that game,
+  and one that has the game can replace the cloud's copy with its own.
+
+The versions from the last smart sync are stored in `smart-sync.yaml` in Ludusavi's application folder.
+
 ## Rclone and Flatpak
 For Linux users who have installed Ludusavi via Flatpak,
 the default Flatpak permissions will keep Ludusavi from seeing your system copy of Rclone.
