@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::{io::Read, sync::Arc};
 
 use itertools::Itertools;
 
@@ -202,7 +202,7 @@ pub fn abort_message(message: String) -> ! {
     std::process::exit(1);
 }
 
-pub fn process(input: Option<String>, config: &Config, manifest: &Manifest) -> Result<Output, String> {
+pub fn process(input: Option<String>, config: &Config, manifest: Arc<Manifest>) -> Result<Output, String> {
     let input = parse_input(input)?;
     log::debug!("API input: {input:?}");
     let mut responses = vec![];
@@ -445,11 +445,7 @@ mod tests {
 
     #[test]
     fn process_returns_err_on_malformed_json() {
-        let result = process(
-            Some("{ not valid json".to_string()),
-            &Config::default(),
-            &Manifest::default(),
-        );
+        let result = process(Some("{ not valid json".to_string()), &Config::default(), Arc::default());
         assert!(result.is_err());
     }
 
@@ -496,7 +492,7 @@ mod tests {
         .save(&override_game_dir.joined("mapping.yaml"))
         .unwrap();
 
-        let manifest = Manifest(btree_map! {
+        let manifest = Arc::new(Manifest(btree_map! {
             "Star".to_string(): Game {
                 files: btree_map! { "/tmp/a".to_string(): GameFileEntry::default() },
                 ..Default::default()
@@ -509,7 +505,7 @@ mod tests {
                 alias: Some("Star".to_string()),
                 ..Default::default()
             },
-        });
+        }));
 
         let mut config = Config::default();
         config.restore.path = default_restore_dir;
@@ -545,7 +541,7 @@ mod tests {
         })
         .unwrap();
 
-        let out_default = process(Some(input_default), &config, &manifest).unwrap();
+        let out_default = process(Some(input_default), &config, Arc::clone(&manifest)).unwrap();
         assert_eq!(
             Output::Success {
                 responses: vec![
@@ -584,7 +580,7 @@ mod tests {
         })
         .unwrap();
 
-        let out_override = process(Some(input_override), &config, &manifest).unwrap();
+        let out_override = process(Some(input_override), &config, manifest).unwrap();
         assert_eq!(
             Output::Success {
                 responses: vec![
@@ -684,7 +680,7 @@ mod tests {
         let mut permissions = mapping.metadata().unwrap().permissions();
         permissions.set_readonly(true);
         std::fs::set_permissions(mapping.as_std_path_buf().unwrap(), permissions).unwrap();
-        let output = process(Some(input.clone()), &Config::default(), &Manifest::default()).unwrap();
+        let output = process(Some(input.clone()), &Config::default(), Arc::default()).unwrap();
         let Output::Success { responses } = output else {
             panic!("expected per-request errors, got {output:?}");
         };
@@ -693,7 +689,7 @@ mod tests {
         assert!(matches!(responses[5], Response::FindTitle(_)));
         mapping.unset_readonly().unwrap();
 
-        let output = process(Some(input), &Config::default(), &Manifest::default()).unwrap();
+        let output = process(Some(input), &Config::default(), Arc::default()).unwrap();
         let Output::Success { responses } = output else {
             panic!("expected Output::Success, got {output:?}");
         };

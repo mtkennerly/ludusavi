@@ -233,7 +233,7 @@ mod tests {
     }
 
     fn title_finder() -> TitleFinder {
-        TitleFinder::new(&Default::default(), &manifest(), Default::default())
+        TitleFinder::new(&Default::default(), manifest(), Default::default())
     }
 
     #[test]

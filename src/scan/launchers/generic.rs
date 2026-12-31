@@ -4,7 +4,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use rayon::prelude::*;
 
 use crate::{
-    prelude::INVALID_FILE_CHARS,
+    prelude::{INVALID_FILE_CHARS, StrictPath},
     resource::{config::Root, manifest::Manifest},
     scan::launchers::LauncherGame,
 };
@@ -105,17 +105,12 @@ fn fuzzy_match(
     None
 }
 
-pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<String, HashSet<LauncherGame>> {
-    log::debug!("ranking installations for root: {:?}", root);
-
-    let install_parent = root.games_path();
-    let matcher = make_fuzzy_matcher();
-
-    let actual_dirs: Vec<_> = install_parent
+pub fn read_subdirs(parent: &StrictPath) -> Vec<String> {
+    parent
         .read_dir()
         .map(|entries| {
             entries
-                .filter_map(|entry| entry.ok())
+                .flatten()
                 .filter_map(|entry| match entry.file_type() {
                     Ok(ft) if ft.is_dir() => Some(entry.file_name().to_string_lossy().to_string()),
                     Ok(ft) if ft.is_symlink() && entry.path().is_dir() => {
@@ -125,7 +120,24 @@ pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<St
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+pub fn scan(root: &Root, manifest: &Manifest, subjects: &[String]) -> HashMap<String, HashSet<LauncherGame>> {
+    scan_with_dirs(root, manifest, subjects, read_subdirs(&root.games_path()))
+}
+
+pub fn scan_with_dirs(
+    root: &Root,
+    manifest: &Manifest,
+    subjects: &[String],
+    actual_dirs: Vec<String>,
+) -> HashMap<String, HashSet<LauncherGame>> {
+    log::debug!("ranking installations for root: {:?}", root);
+
+    let install_parent = root.games_path();
+    let matcher = make_fuzzy_matcher();
+
     log::debug!("actual install folders: {}", actual_dirs.join(" | "));
     let actual_dirs: Vec<_> = actual_dirs.into_iter().map(InstalledDir::new).collect();
 
