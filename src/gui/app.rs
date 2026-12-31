@@ -14,7 +14,7 @@ use crate::{
         common::{
             AutomaticBackupOutcome, BackupPhase, BrowseFileSubject, BrowseSubject, Flags, GameAction, GameSelection,
             LastAutomaticBackup, LoadedManifest, Message, Operation, RestorePhase, Screen, ScrollSubject, UndoSubject,
-            ValidatePhase, WatchEvent, WatchStatus, convert_path_to_placeholder,
+            ValidatePhase, WatchEvent, WatchStatus,
         },
         modal::{self, CloudModalState, Modal, ModalField, ModalInputKind},
         notification::Notification,
@@ -34,7 +34,7 @@ use crate::{
         ResourceFile, SaveableResourceFile,
         cache::{self, Cache},
         config::{self, Config, CustomGame, CustomGameKind, Root},
-        manifest::Manifest,
+        manifest::{Manifest, placeholder},
     },
     scan::{
         BackupId, Launchers, ScanChange, ScanKind, SteamIndex, SteamShortcuts, TitleFinder, game_filter,
@@ -2485,12 +2485,9 @@ impl App {
                 else {
                     return Task::none();
                 };
-                let Some(updated) = convert_path_to_placeholder(current) else {
+                let Some(updated) = placeholder::from_path(current) else {
                     return Task::none();
                 };
-                if updated == *current {
-                    return Task::none();
-                }
 
                 let cursor_position = iced::widget::text_input::Value::new(&updated).len();
                 self.text_histories.custom_games[game_index].files[file_index].push(&updated);
@@ -5329,7 +5326,7 @@ mod tests {
             .or_else(|| crate::path::CommonPath::Home.get())
             .expect("host should have data or home directory");
         let original = format!("{}/MyGame/save.dat", base.trim_end_matches(['/', '\\']));
-        let expected = convert_path_to_placeholder(&original).expect("host path should convert to a placeholder");
+        let expected = placeholder::from_path(&original).expect("host path should convert to a placeholder");
 
         let mut app = App::default();
         let _ = app.update(Message::Config {

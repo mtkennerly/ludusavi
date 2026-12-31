@@ -551,16 +551,28 @@ fn parse_paths_raw(
     }
 
     if Os::HOST == Os::Windows {
-        if let Some(saved_games_dir) = saved_games_dir {
-            add_path!(
-                Cow::Borrowed(path)
-                    .replace_if_present(p::GAME, &install_dir)
-                    .replace_if_present(p::STORE_USER_ID, "*")
-                    .replace_if_present(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                    .replace_with_if_present("<home>/Saved Games/", || format!("{saved_games_dir}/"))
-                    .replace_with_if_present("<home>\\Saved Games\\", || format!("{saved_games_dir}/"))
-                    .replace_if_present(p::HOME, home)
-            );
+        if let Some(saved_games_dir) = saved_games_dir
+            && let Some(rest) = path
+                .strip_prefix(p::HOME)
+                .and_then(|rest| rest.strip_prefix(['/', '\\']))
+                .and_then(|rest| {
+                    rest.get(.."Saved Games".len())
+                        .filter(|prefix| prefix.eq_ignore_ascii_case("Saved Games"))
+                        .map(|_| &rest["Saved Games".len()..])
+                })
+                .filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+        {
+            let replaced = match rest.strip_prefix(['/', '\\']) {
+                Some(sub) => {
+                    let sub = Cow::Borrowed(sub)
+                        .replace_if_present(p::GAME, &install_dir)
+                        .replace_if_present(p::STORE_USER_ID, "*")
+                        .replace_if_present(p::OS_USER_NAME, &crate::prelude::OS_USERNAME);
+                    Cow::Owned(format!("{saved_games_dir}/{sub}"))
+                }
+                None => Cow::Borrowed(saved_games_dir),
+            };
+            add_path!(replaced);
         }
 
         if !paths.is_empty() {
@@ -3405,6 +3417,8 @@ mod tests {
         let entry = GameFileEntry::default();
 
         if let Some(saved_games) = CommonPath::SavedGames.get_globbable() {
+            let home = CommonPath::Home.get_globbable().unwrap();
+
             let forward = parsed_raw(parse_paths(
                 "<home>/Saved Games/MyGame/save.dat",
                 &entry,
@@ -3416,6 +3430,7 @@ mod tests {
                 None,
                 Os::Windows,
             ));
+            assert!(forward.contains(&(format!("{home}/Saved Games/MyGame/save.dat"), false)));
             assert!(forward.contains(&(format!("{saved_games}/MyGame/save.dat"), false)));
 
             let backward = parsed_raw(parse_paths(
@@ -3429,7 +3444,54 @@ mod tests {
                 None,
                 Os::Windows,
             ));
+            assert!(backward.contains(&(format!("{home}\\Saved Games\\MyGame\\save.dat"), false)));
             assert!(backward.contains(&(format!("{saved_games}/MyGame\\save.dat"), false)));
+
+            let lowercase = parsed_raw(parse_paths(
+                "<home>/saved games/MyGame/save.dat",
+                &entry,
+                &root,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ));
+            assert!(lowercase.contains(&(format!("{home}/saved games/MyGame/save.dat"), false)));
+            assert!(lowercase.contains(&(format!("{saved_games}/MyGame/save.dat"), false)));
+
+            for (exact, expected_home) in [
+                ("<home>/Saved Games", format!("{home}/Saved Games")),
+                ("<home>\\Saved Games", format!("{home}\\Saved Games")),
+            ] {
+                let parsed = parsed_raw(parse_paths(
+                    exact,
+                    &entry,
+                    &root,
+                    Some("MyGame"),
+                    None,
+                    &ids,
+                    &manifest_dir,
+                    None,
+                    Os::Windows,
+                ));
+                assert!(parsed.contains(&(expected_home, false)));
+                assert!(parsed.contains(&(saved_games.to_string(), false)));
+            }
+
+            let sibling = parsed_raw(parse_paths(
+                "<home>/Saved Games 2/MyGame/save.dat",
+                &entry,
+                &root,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ));
+            assert!(!sibling.iter().any(|(p, _)| p.starts_with(&format!("{saved_games}/"))));
         }
 
         let data_local = CommonPath::DataLocal.get_globbable().unwrap();

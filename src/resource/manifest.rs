@@ -1,3 +1,5 @@
+pub mod placeholder;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
@@ -10,46 +12,6 @@ use crate::{
     },
     scan::layout::escape_folder_name,
 };
-
-pub mod placeholder {
-    pub const ROOT: &str = "<root>";
-    pub const GAME: &str = "<game>";
-    pub const BASE: &str = "<base>";
-    pub const HOME: &str = "<home>";
-    pub const STORE_GAME_ID: &str = "<storeGameId>";
-    pub const STORE_USER_ID: &str = "<storeUserId>";
-    pub(crate) const STORE_USER_ID_WILDCARD_PREFIX: &str = "*<storeUserId>";
-    pub(crate) const STORE_USER_ID_WILDCARD_SUFFIX: &str = "<storeUserId>*";
-    pub const OS_USER_NAME: &str = "<osUserName>";
-    pub const WIN_APP_DATA: &str = "<winAppData>";
-    pub const WIN_LOCAL_APP_DATA: &str = "<winLocalAppData>";
-    pub const WIN_LOCAL_APP_DATA_LOW: &str = "<winLocalAppDataLow>";
-    pub const WIN_DOCUMENTS: &str = "<winDocuments>";
-    pub const WIN_PUBLIC: &str = "<winPublic>";
-    pub const WIN_PROGRAM_DATA: &str = "<winProgramData>";
-    pub const WIN_DIR: &str = "<winDir>";
-    pub const XDG_DATA: &str = "<xdgData>";
-    pub const XDG_CONFIG: &str = "<xdgConfig>";
-
-    pub const ALL: &[&str] = &[
-        ROOT,
-        GAME,
-        BASE,
-        HOME,
-        STORE_GAME_ID,
-        STORE_USER_ID,
-        OS_USER_NAME,
-        WIN_APP_DATA,
-        WIN_LOCAL_APP_DATA,
-        WIN_LOCAL_APP_DATA_LOW,
-        WIN_DOCUMENTS,
-        WIN_PUBLIC,
-        WIN_PROGRAM_DATA,
-        WIN_DIR,
-        XDG_DATA,
-        XDG_CONFIG,
-    ];
-}
 
 #[derive(
     Clone,

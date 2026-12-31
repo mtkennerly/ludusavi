@@ -7,10 +7,7 @@ use crate::{
     gui::{
         badge::Badge,
         button,
-        common::{
-            BackupPhase, BrowseFileSubject, BrowseSubject, GameSelection, Message, ScrollSubject, UndoSubject,
-            convert_path_to_placeholder,
-        },
+        common::{BackupPhase, BrowseFileSubject, BrowseSubject, GameSelection, Message, ScrollSubject, UndoSubject},
         icon::Icon,
         search::CustomGamesFilter,
         shortcuts::TextHistories,
@@ -25,16 +22,16 @@ use crate::{
     },
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlaceholderMenuOption {
-    Convert(String),
+    Convert,
     Insert(&'static str),
 }
 
 impl std::fmt::Display for PlaceholderMenuOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Convert(label) => f.write_str(label),
+            Self::Convert => f.write_str(&TRANSLATOR.use_placeholder_button()),
             Self::Insert(placeholder) => f.write_str(placeholder),
         }
     }
@@ -42,8 +39,8 @@ impl std::fmt::Display for PlaceholderMenuOption {
 
 fn placeholder_menu_options(path: &str) -> Vec<PlaceholderMenuOption> {
     let mut options = Vec::with_capacity(placeholder::ALL.len() + 1);
-    if convert_path_to_placeholder(path).is_some() {
-        options.push(PlaceholderMenuOption::Convert(TRANSLATOR.use_placeholder_button()));
+    if placeholder::from_path(path).is_some() {
+        options.push(PlaceholderMenuOption::Convert);
     }
     options.extend(placeholder::ALL.iter().copied().map(PlaceholderMenuOption::Insert));
     options
@@ -499,7 +496,7 @@ pub fn custom_games<'a>(
                                                         crate::gui::popup_menu::PopupMenu::new(
                                                             placeholder_menu_options(file),
                                                             move |option| match option {
-                                                                PlaceholderMenuOption::Convert(_) => {
+                                                                PlaceholderMenuOption::Convert => {
                                                                     Message::ConvertToPlaceholder {
                                                                         subject: UndoSubject::CustomGameFile(i, ii),
                                                                     }

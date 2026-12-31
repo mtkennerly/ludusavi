@@ -185,6 +185,7 @@ impl Analysis {
 enum AnalysisMode {
     Normal,
     Glob,
+    Lexical,
 }
 
 /// This is a wrapper around paths to make it more obvious when we're
@@ -321,6 +322,16 @@ impl StrictPath {
             }};
         }
 
+        fn pop_lexical_parent(analysis: &mut Analysis) {
+            if matches!(analysis.drive, Some(Drive::Root | Drive::Windows(_)))
+                || analysis.parts.last().is_some_and(|p| p != "..")
+            {
+                analysis.parts.pop();
+            } else {
+                analysis.parts.push("..".to_string());
+            }
+        }
+
         let mut components = TypedPath::derive(self.raw.trim()).components().enumerate().peekable();
         while let Some((i, component)) = components.next() {
             match component {
@@ -336,11 +347,15 @@ impl StrictPath {
                     let mapped = match prefix.kind() {
                         WindowsPrefix::Verbatim(id) => match mode {
                             AnalysisMode::Normal => correct_windows_slashes!(r"\\?\", None::<&str>, id),
-                            AnalysisMode::Glob => correct_windows_slashes!(r"\\", None::<&str>, id),
+                            AnalysisMode::Glob | AnalysisMode::Lexical => {
+                                correct_windows_slashes!(r"\\", None::<&str>, id)
+                            }
                         },
                         WindowsPrefix::VerbatimUNC(server, share) => match mode {
                             AnalysisMode::Normal => correct_windows_slashes!(r"\\?\UNC\", Some(server), share),
-                            AnalysisMode::Glob => correct_windows_slashes!(r"\\", Some(server), share),
+                            AnalysisMode::Glob | AnalysisMode::Lexical => {
+                                correct_windows_slashes!(r"\\", Some(server), share)
+                            }
                         },
                         WindowsPrefix::VerbatimDisk(id) => format!("{}:", id.to_ascii_uppercase()),
                         WindowsPrefix::DeviceNS(id) => format!(r"\\.\{id}"),
@@ -355,55 +370,75 @@ impl StrictPath {
                     }
                 }
                 Component::Unix(UComponent::CurDir) | Component::Windows(WComponent::CurDir) => {
-                    if i == 0
+                    if mode != AnalysisMode::Lexical
+                        && i == 0
                         && let Some(basis) = &self.basis
                     {
                         analysis = Self::new(basis.clone()).analyze_with_mode(mode);
                     }
                 }
                 Component::Unix(UComponent::ParentDir) | Component::Windows(WComponent::ParentDir) => {
-                    if i == 0
-                        && let Some(basis) = &self.basis
-                    {
-                        analysis = Self::new(basis.clone()).analyze_with_mode(mode);
-                    }
-                    analysis.parts.pop();
-                }
-                Component::Unix(UComponent::Normal(part)) | Component::Windows(WComponent::Normal(part)) => {
-                    if i == 0 {
-                        let mapped = match part {
-                            "~" | placeholder::HOME => CommonPath::Home.get(),
-                            placeholder::XDG_CONFIG => CommonPath::Config.get(),
-                            placeholder::XDG_DATA | placeholder::WIN_APP_DATA => CommonPath::Data.get(),
-                            placeholder::WIN_LOCAL_APP_DATA => CommonPath::DataLocal.get(),
-                            placeholder::WIN_LOCAL_APP_DATA_LOW => CommonPath::DataLocalLow.get(),
-                            placeholder::WIN_DOCUMENTS => CommonPath::Document.get(),
-                            placeholder::WIN_PUBLIC => CommonPath::Public.get(),
-                            placeholder::WIN_PROGRAM_DATA => Some("C:/ProgramData"),
-                            placeholder::WIN_DIR => Some("C:/Windows"),
-                            _ => None,
-                        };
-
-                        if let Some(mapped) = mapped {
-                            analysis = Self::new(mapped.to_string()).analyze_with_mode(mode);
-                            continue;
-                        } else if let Some(basis) = &self.basis {
+                    if mode == AnalysisMode::Lexical {
+                        pop_lexical_parent(&mut analysis);
+                    } else {
+                        if i == 0
+                            && let Some(basis) = &self.basis
+                        {
                             analysis = Self::new(basis.clone()).analyze_with_mode(mode);
                         }
+                        analysis.parts.pop();
                     }
+                }
+                Component::Unix(UComponent::Normal(part)) | Component::Windows(WComponent::Normal(part)) => {
+                    if mode != AnalysisMode::Lexical {
+                        if i == 0 {
+                            let mapped = match part {
+                                "~" | placeholder::HOME => CommonPath::Home.get(),
+                                placeholder::XDG_CONFIG => CommonPath::Config.get(),
+                                placeholder::XDG_DATA | placeholder::WIN_APP_DATA => CommonPath::Data.get(),
+                                placeholder::WIN_LOCAL_APP_DATA => CommonPath::DataLocal.get(),
+                                placeholder::WIN_LOCAL_APP_DATA_LOW => CommonPath::DataLocalLow.get(),
+                                placeholder::WIN_DOCUMENTS => CommonPath::Document.get(),
+                                placeholder::WIN_PUBLIC => CommonPath::Public.get(),
+                                placeholder::WIN_PROGRAM_DATA => Some("C:/ProgramData"),
+                                placeholder::WIN_DIR => Some("C:/Windows"),
+                                _ => None,
+                            };
 
-                    if part == placeholder::OS_USER_NAME {
-                        analysis.parts.push(crate::prelude::OS_USERNAME.to_string());
-                        continue;
+                            if let Some(mapped) = mapped {
+                                analysis = Self::new(mapped.to_string()).analyze_with_mode(mode);
+                                continue;
+                            } else if let Some(basis) = &self.basis {
+                                analysis = Self::new(basis.clone()).analyze_with_mode(mode);
+                            }
+                        }
+
+                        if part == placeholder::OS_USER_NAME {
+                            analysis.parts.push(crate::prelude::OS_USERNAME.to_string());
+                            continue;
+                        }
                     }
 
                     // On Unix, Unix-style path segments may contain a backslash.
                     // On Windows, verbatim paths can end up with internal forward slashes.
                     if part.contains(['/', '\\']) {
                         for part in part.split(['/', '\\']) {
-                            if !part.trim().is_empty() {
+                            if mode == AnalysisMode::Lexical {
+                                match part {
+                                    "" | "." => {}
+                                    ".." => pop_lexical_parent(&mut analysis),
+                                    _ if !part.trim().is_empty() => analysis.parts.push(part.to_string()),
+                                    _ => {}
+                                }
+                            } else if !part.trim().is_empty() {
                                 analysis.parts.push(part.to_string());
                             }
+                        }
+                    } else if mode == AnalysisMode::Lexical {
+                        match part {
+                            "." => {}
+                            ".." => pop_lexical_parent(&mut analysis),
+                            _ => analysis.parts.push(part.to_string()),
                         }
                     } else {
                         analysis.parts.push(part.to_string());
@@ -1148,6 +1183,13 @@ impl StrictPath {
                 ..
             } => None,
         }
+    }
+
+    /// Lexically decompose a path into its drive and normalized components,
+    /// without expanding placeholders, `~`, or `basis`.
+    pub(crate) fn lexical_parts(&self) -> (Option<Drive>, Vec<String>) {
+        let analysis = self.analyze_with_mode(AnalysisMode::Lexical);
+        (analysis.drive, analysis.parts)
     }
 
     pub fn unset_readonly(&self) -> Result<(), AnyError> {
@@ -3097,5 +3139,55 @@ mod tests {
             chunk_size: 19,
         };
         assert!(!StrictPath::readers_have_same_content(r1, r2).unwrap());
+    }
+
+    #[test]
+    fn lexical_parts_normalizes_without_expanding_placeholders_or_basis() {
+        // Absolute paths pop `..` at root and strip `.`.
+        assert_eq!(
+            (Some(Drive::Root), vec![s("foo"), s("bar")]),
+            StrictPath::new("/../foo/./baz/../bar").lexical_parts(),
+        );
+        assert_eq!(
+            (Some(Drive::Windows(s("C:"))), vec![s("Users"), s("Alice")]),
+            StrictPath::new(r"\\?\C:\Users\Bob\..\Alice").lexical_parts(),
+        );
+
+        // Relative and drive-relative paths preserve leading `..` instead of dropping it.
+        assert_eq!(
+            (None, vec![s(".."), s("foo")]),
+            StrictPath::new("../foo").lexical_parts(),
+        );
+        assert_eq!(
+            (None, vec![s(".."), s(".."), s("foo")]),
+            StrictPath::new("a/../../../foo").lexical_parts(),
+        );
+        assert_eq!((None, vec![s("bar")]), StrictPath::new("foo/../bar").lexical_parts());
+        assert_eq!(
+            (Some(Drive::WindowsRelative(s("C:"))), vec![s(".."), s("foo")]),
+            StrictPath::new("C:../foo").lexical_parts(),
+        );
+
+        // Does not expand `basis`, `~`, or manifest placeholders.
+        assert_eq!(
+            (None, vec![s(".."), s("foo")]),
+            StrictPath::relative("../foo", Some("/basis")).lexical_parts(),
+        );
+        assert_eq!(
+            (None, vec![s("foo")]),
+            StrictPath::relative("./foo", Some("/basis")).lexical_parts(),
+        );
+        assert_eq!(
+            (None, vec![s("~"), s("saves")]),
+            StrictPath::new("~/saves").lexical_parts(),
+        );
+        assert_eq!(
+            (None, vec![s("<home>"), s("saves")]),
+            StrictPath::new("<home>/saves").lexical_parts(),
+        );
+        assert_eq!(
+            (Some(Drive::Windows(s("C:"))), vec![s("Users"), s("<osUserName>")]),
+            StrictPath::new("C:/Users/<osUserName>").lexical_parts(),
+        );
     }
 }

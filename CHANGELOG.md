@@ -8,6 +8,8 @@
     (`goggame-*.info` and Linux `gameinfo`) to identify games
     even when their install folders are renamed, shortened, or localized.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/726))
+  * GUI: In the custom games editor, you can now rewrite a path using manifest-style placeholders.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/727))
 * Fixed:
   * The `<storeGameId>` placeholder was not expanded for GOG Galaxy roots.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/724))
