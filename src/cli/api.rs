@@ -279,6 +279,19 @@ pub fn process(input: Option<String>, config: &Config, manifest: Arc<Manifest>) 
                 };
 
                 let mut layout = layout.game_layout(&game);
+                match layout.edit_record(&backup, locked, comment.as_deref()) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        responses.push(Response::EditBackup(response::EditBackup {}));
+                        continue;
+                    }
+                    Err(error) => {
+                        responses.push(Response::Error(response::Error {
+                            message: TRANSLATOR.handle_error(&error),
+                        }));
+                        continue;
+                    }
+                }
                 if let Err(error) = layout.validate_id(&backup) {
                     responses.push(Response::Error(response::Error {
                         message: TRANSLATOR.handle_error(&error),

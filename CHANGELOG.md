@@ -1,6 +1,10 @@
 ## Unreleased
 
 * Added:
+  * CLI: _Experimental_:
+    You can now use `ludusavi backup --self-contained` to store each backup in its own folder,
+    which can be copied to another computer without conflicting with its existing backups.
+    For more information, see [the help documentation](/docs/help/backup-structure.md).
   * On Windows, Ludusavi now automatically discovers custom GOG and GOG Galaxy root folders
     from GOG Galaxy's configuration and the Windows registry.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/725))

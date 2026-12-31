@@ -1,3 +1,5 @@
+mod record;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Write,
@@ -647,6 +649,11 @@ enum MappingState {
     Ok,
     Missing,
     Unreadable(String),
+    /// This is a self-contained record rather than the game's main history.
+    /// It is read-only and can only be looked up by its ID.
+    Record {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -733,6 +740,9 @@ impl GameLayout {
         if let MappingState::Unreadable(why) = &self.mapping_state {
             return Err(Error::UnreadableBackupMapping { path, why: why.clone() });
         }
+        if let MappingState::Record { id } = &self.mapping_state {
+            return Err(Error::BackupRecordIsReadOnly { id: id.clone() });
+        }
 
         if let Err(e) = self.mapping.save(&path) {
             // A failed rename can still have taken effect. Neither the previous
@@ -759,6 +769,13 @@ impl GameLayout {
         locked: Option<bool>,
         comment: Option<&str>,
     ) -> Result<(), Error> {
+        if let MappingState::Record { id } = &self.mapping_state {
+            return Err(Error::BackupRecordIsReadOnly { id: id.clone() });
+        }
+        if self.edit_record(id, locked, comment)? {
+            return Ok(());
+        }
+
         // Another title can have backed up to this directory since the restore scan.
         let mut current = Self::load(self.path.clone()).map_err(|why| Error::UnreadableBackupMapping {
             path: Self::mapping_file(&self.path),
@@ -794,6 +811,11 @@ impl GameLayout {
     }
 
     pub fn verify_id(&self, id: &BackupId) -> BackupId {
+        if self.is_record() {
+            // No fallback, so that a mismatched ID finds nothing.
+            return id.clone();
+        }
+
         match id {
             BackupId::Latest => id.clone(),
             BackupId::Named(name) => {
@@ -823,6 +845,13 @@ impl GameLayout {
     }
 
     pub fn find_by_id(&self, id: &BackupId) -> Option<(&FullBackup, Option<&DifferentialBackup>)> {
+        if let MappingState::Record { id: record } = &self.mapping_state {
+            return match id {
+                BackupId::Named(id) if id == record => self.mapping.backups.front().map(|full| (full, None)),
+                _ => None,
+            };
+        }
+
         match id {
             BackupId::Latest => self.mapping.latest_backup(),
             BackupId::Named(id) => {
@@ -871,13 +900,18 @@ impl GameLayout {
         only_constructive_backups: bool,
         wine_redirect: Option<&semantic::Wine>,
     ) -> Option<ScanInfo> {
+        let id = match &self.mapping_state {
+            MappingState::Record { id } => BackupId::Named(id.clone()),
+            _ => BackupId::Latest,
+        };
+
         if self.mapping.backups.is_empty() {
             None
         } else {
             Some(ScanInfo {
                 game_name: self.mapping.name.clone(),
                 found_files: self.restorable_files(
-                    &BackupId::Latest,
+                    &id,
                     scan_kind,
                     redirects,
                     reverse_redirects_on_restore,
@@ -1914,6 +1948,9 @@ impl GameLayout {
 
     /// Handle legacy/irregular backups.
     pub fn migrate_backups(&mut self, save: bool) -> Result<(), Error> {
+        if self.is_record() {
+            return Ok(());
+        }
         self.migrate_legacy_backup(save)?;
         if self.migrate_initial_empty_backup().is_some() && save {
             self.save()?;
@@ -2484,6 +2521,7 @@ impl GameLayout {
     fn mapping_error_before_backup(&self) -> Option<Error> {
         match &self.mapping_state {
             MappingState::Ok => None,
+            MappingState::Record { id } => Some(Error::BackupRecordIsReadOnly { id: id.clone() }),
             MappingState::Unreadable(why) => Some(Error::UnreadableBackupMapping {
                 path: Self::mapping_file(&self.path),
                 why: why.clone(),
@@ -2600,6 +2638,10 @@ impl GameLayout {
         on_full: impl FnOnce(&mut FullBackup),
         on_diff: impl FnOnce(&mut DifferentialBackup),
     ) {
+        if self.is_record() {
+            return;
+        }
+
         match id {
             BackupId::Latest => {
                 if let Some(full) = self.mapping.backups.back_mut() {
@@ -2659,6 +2701,9 @@ impl GameLayout {
         let Some((full, diff)) = self.find_by_id(&backup_id) else {
             return false;
         };
+        if self.is_record() {
+            return self.check_record_content().is_ok();
+        }
         self.validate_files(
             &full.name,
             full.format(),
@@ -2823,6 +2868,9 @@ impl GameLayout {
                     .map_err(|e| format!("{}: {e}", key.render()))?;
             }
             let expected_hash = format!("{:x}", digest.finalize());
+            if self.is_record() && expected_hash != file.hash {
+                return Err(format!("Backup file does not match its record: {}", key.render()).into());
+            }
             if !file.hash.is_empty() && expected_hash != file.hash {
                 // The mapping records the hash from the backup's scan. If the file changed
                 // before it was copied, then the backup is intact, but the hash is stale.
@@ -2901,23 +2949,34 @@ impl BackupLayout {
             let folder_name = entry.file_name().to_string_lossy().into_owned();
             let game_dir = StrictPath::from(&entry);
             let mapping_file = GameLayout::mapping_file(&game_dir);
-            match IndividualMapping::try_load(&mapping_file) {
+            let mapping = IndividualMapping::try_load(&mapping_file);
+
+            // Self-contained backups don't need the shared mapping, even if it's missing or damaged.
+            let mut name = folder_name.clone();
+            if !matches!(mapping, Ok(Some(_)))
+                && let Some(record_name) = record::find_game_name(&game_dir)
+            {
+                games.entry(record_name.clone()).or_insert_with(|| game_dir.clone());
+                name = record_name;
+            }
+
+            match mapping {
                 Ok(Some(mapping)) => {
                     games.insert(mapping.name.clone(), game_dir);
                 }
                 Ok(None) => {
-                    let holds_backups = IndividualMapping::new(folder_name.clone())
+                    let holds_backups = IndividualMapping::new(folder_name)
                         .irrelevant_parents(&game_dir)
                         .into_iter()
                         .any(|x| x.is_file() || x.is_dir());
                     if holds_backups {
                         log::warn!("Found backup directory without mapping: {:?}", game_dir);
-                        invalid_games.insert(folder_name, game_dir);
+                        invalid_games.insert(name, game_dir);
                     }
                 }
                 Err(e) => {
                     log::warn!("Ignoring unloadable mapping: {:?} | {:?}", mapping_file, e);
-                    invalid_games.insert(folder_name, game_dir);
+                    invalid_games.insert(name, game_dir);
                 }
             }
         }
@@ -2972,11 +3031,55 @@ impl BackupLayout {
     }
 
     pub fn validate_game(&self, name: &str, backup_id: BackupId) -> bool {
+        if let BackupId::Named(id) = &backup_id
+            && GameLayout::is_record_id(id)
+        {
+            return match self.game_layout(name).select(&backup_id) {
+                // Selecting a record already checks all of its content.
+                Ok(layout) => layout.is_record() || layout.validate(backup_id),
+                Err(_) => false,
+            };
+        }
+
+        if backup_id == BackupId::Latest {
+            let layout = self.game_layout(name);
+            if layout.mapping_state == MappingState::Missing && !self.invalid_games.contains_key(name) {
+                return layout.has_only_intact_records();
+            }
+        }
+
         self.contains_game(name)
             && !self.invalid_games.contains_key(name)
             && self
                 .try_game_layout(name)
                 .is_some_and(|mut layout| layout.migrate_backups(false).is_ok() && layout.validate(backup_id))
+    }
+
+    /// The start of the name of each self-contained backup's folder.
+    pub const RECORD_PREFIX: &'static str = record::PREFIX;
+
+    /// Whether any of the game folders have self-contained backups.
+    /// An empty list means all games.
+    pub fn has_records(base: &StrictPath, game_folders: &[String]) -> bool {
+        let folders = |path: StrictPath| {
+            path.read_dir()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|x| x.file_type().is_ok_and(|x| x.is_dir()))
+                .map(|x| x.file_name().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        };
+        let games = if game_folders.is_empty() {
+            folders(base.clone())
+        } else {
+            game_folders.to_vec()
+        };
+        games.into_iter().any(|game| {
+            folders(base.joined(game))
+                .iter()
+                .any(|x| x.starts_with(Self::RECORD_PREFIX))
+        })
     }
 
     pub fn find_invalid_game(&self, name: &str) -> Option<String> {
@@ -3043,6 +3146,39 @@ impl BackupLayout {
         } else {
             None
         }
+    }
+
+    /// Like [`Self::latest_backup`], but for the newest self-contained record.
+    /// This is only meant for deciding whether to create another one.
+    pub fn latest_record(
+        &self,
+        name: &str,
+        redirects: &[RedirectConfig],
+        reverse_redirects_on_restore: bool,
+        toggled_paths: &ToggledPaths,
+        only_constructive: bool,
+        wine_redirect: Option<&semantic::Wine>,
+    ) -> Option<LatestBackup> {
+        let layout = self.game_layout(name);
+        let newest = layout.list_records().pop()?;
+        // Check all of its content, so that we replace a damaged record.
+        let record = layout.select(&newest.id()).ok()?;
+        Some(LatestBackup {
+            scan: record.latest_backup(
+                ScanKind::Backup,
+                redirects,
+                reverse_redirects_on_restore,
+                toggled_paths,
+                only_constructive,
+                wine_redirect,
+            )?,
+            when: *newest.when(),
+            registry_content: if cfg!(target_os = "windows") {
+                record.registry_content(&newest.id())
+            } else {
+                None
+            },
+        })
     }
 
     fn generate_total_rename(original_name: &str) -> String {

@@ -10,7 +10,7 @@ use crate::{
     prelude::{Error, app_dir},
     report,
     scan::{
-        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamIndex, SteamShortcuts,
+        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanInfo, ScanKind, SteamIndex, SteamShortcuts,
         TitleFinder, TitleMatch, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
     },
 };
@@ -129,6 +129,7 @@ impl Ludusavi {
             wine_prefix,
             include_disabled,
             skip_downgrade,
+            self_contained,
         }: parameters::BackUp,
     ) -> Result<ApiOutput, Error> {
         let mut reporter = report::Reporter::json();
@@ -168,7 +169,7 @@ impl Ludusavi {
             );
             match changes {
                 Ok(changes) => {
-                    if !changes.is_empty() {
+                    if changes.iter().any(CloudChange::can_conflict) {
                         match resolve_cloud_conflict {
                             Some(direction @ SyncDirection::Download) => {
                                 // We need to download before the new backup
@@ -221,15 +222,26 @@ impl Ludusavi {
             };
 
             let wine_ctx = prefix_candidates.for_game(name, &self.config);
-            let previous = self.layout.latest_backup(
-                name,
-                ScanKind::Backup,
-                &self.config.redirects,
-                self.config.restore.reverse_redirects,
-                &self.config.restore.toggled_paths,
-                self.config.backup.only_constructive,
-                wine_ctx.as_ref(),
-            );
+            let previous = if self_contained {
+                self.layout.latest_record(
+                    name,
+                    &self.config.redirects,
+                    self.config.restore.reverse_redirects,
+                    &self.config.restore.toggled_paths,
+                    self.config.backup.only_constructive,
+                    wine_ctx.as_ref(),
+                )
+            } else {
+                self.layout.latest_backup(
+                    name,
+                    ScanKind::Backup,
+                    &self.config.redirects,
+                    self.config.restore.reverse_redirects,
+                    &self.config.restore.toggled_paths,
+                    self.config.backup.only_constructive,
+                    wine_ctx.as_ref(),
+                )
+            };
 
             if self
                 .config
@@ -271,13 +283,15 @@ impl Ludusavi {
                 None
             } else {
                 let retention = self.config.backup_retention_for_game(name);
-                self.layout.game_layout(name).back_up(
-                    &scan_info,
-                    &chrono::Utc::now(),
-                    &self.config.backup.format,
-                    retention,
-                    self.config.backup.only_constructive,
-                )
+                let mut layout = self.layout.game_layout(name);
+                let now = chrono::Utc::now();
+                let format = &self.config.backup.format;
+                let only_constructive = self.config.backup.only_constructive;
+                if self_contained {
+                    layout.create_record(&scan_info, &now, format, only_constructive)
+                } else {
+                    layout.back_up(&scan_info, &now, format, retention, only_constructive)
+                }
             };
             log::trace!("step {i} completed");
             if !scan_info.can_report_game() {
@@ -377,7 +391,7 @@ impl Ludusavi {
             );
             match changes {
                 Ok(changes) => {
-                    if !changes.is_empty() {
+                    if changes.iter().any(CloudChange::can_conflict) {
                         match resolve_cloud_conflict {
                             Some(direction) => {
                                 match self.sync_cloud(
@@ -422,12 +436,25 @@ impl Ludusavi {
 
         let step = |i, name| {
             log::trace!("step {i} / {}: {name}", games.len());
-            let mut layout = self.layout.game_layout(name);
+            let requested = backup_id.as_ref().unwrap_or(&BackupId::Latest);
+            let mut layout = match self.layout.game_layout(name).select(requested) {
+                Ok(layout) => layout,
+                Err(error) => {
+                    log::trace!("step {i} completed (unusable backup)");
+                    return Some((
+                        self.config.display_name(name),
+                        ScanInfo::default(),
+                        None,
+                        OperationStepDecision::Processed,
+                        Some(error),
+                    ));
+                }
+            };
 
             let wine_ctx = prefix_candidates.for_game(name, &self.config);
             let scan_info = layout.scan_for_restoration(
                 name,
-                backup_id.as_ref().unwrap_or(&BackupId::Latest),
+                requested,
                 &self.config.redirects,
                 self.config.restore.reverse_redirects,
                 &self.config.restore.toggled_paths,
@@ -443,6 +470,7 @@ impl Ludusavi {
             };
 
             if let Some(backup) = &backup
+                && !layout.is_record()
                 && let Some(BackupId::Named(scanned_backup)) = scan_info.backup.as_ref().map(|x| x.id())
                 && backup != &scanned_backup
             {
@@ -520,7 +548,9 @@ impl Ludusavi {
             .par_iter()
             .map(|name| {
                 let mut layout = self.layout.game_layout(name);
-                let backups = layout.get_backups();
+                // The newest legacy backup stays last.
+                let mut backups = layout.list_records();
+                backups.extend(layout.get_backups());
                 let display_title = self.config.display_name(name);
                 let backup_dir = layout.path;
                 (name, display_title, backup_dir, backups)
@@ -553,6 +583,10 @@ impl Ludusavi {
         };
 
         let mut layout = self.layout.game_layout(&game);
+        if layout.edit_record(&backup, locked, comment.as_deref())? {
+            self.refresh();
+            return Ok(());
+        }
         layout.validate_id(&backup)?;
 
         if let Some(locked) = locked {
@@ -601,6 +635,10 @@ pub mod parameters {
         /// and you don't want to accidentally back up that old save again.
         /// (If the save file gets updated during play, it will be considered newer.)
         pub skip_downgrade: bool,
+        /// Store each new backup in its own folder that can be copied to other computers.
+        /// These are always full backups, are never deleted automatically,
+        /// and are only restored when requested by ID.
+        pub self_contained: bool,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]

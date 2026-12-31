@@ -205,6 +205,12 @@ pub enum Subcommand {
         #[clap(long)]
         differential_limit: Option<u8>,
 
+        /// Store each new backup in its own folder that can be copied to other computers.
+        /// These are always full backups, are never deleted automatically,
+        /// and are only restored when you specify `--backup`.
+        #[clap(long, conflicts_with_all(["full_limit", "differential_limit"]))]
+        self_contained: bool,
+
         /// Upload any changes to the cloud when the backup is complete.
         /// If the local and cloud backups are not in sync to begin with,
         /// then nothing will be uploaded.
@@ -1071,6 +1077,7 @@ mod tests {
                     compression_level: None,
                     full_limit: None,
                     differential_limit: None,
+                    self_contained: false,
                     cloud_sync: false,
                     no_cloud_sync: false,
                     dump_registry: false,
@@ -1136,6 +1143,7 @@ mod tests {
                     compression_level: Some(5),
                     full_limit: Some(NonZeroU8::MIN),
                     differential_limit: Some(2),
+                    self_contained: false,
                     cloud_sync: true,
                     no_cloud_sync: false,
                     dump_registry: true,
@@ -1171,6 +1179,7 @@ mod tests {
                     compression_level: None,
                     full_limit: None,
                     differential_limit: None,
+                    self_contained: false,
                     cloud_sync: false,
                     no_cloud_sync: false,
                     dump_registry: false,
@@ -1214,6 +1223,7 @@ mod tests {
                         compression_level: None,
                         full_limit: None,
                         differential_limit: None,
+                        self_contained: false,
                         cloud_sync: false,
                         no_cloud_sync: false,
                         dump_registry: false,
@@ -1250,6 +1260,7 @@ mod tests {
                     compression_level: Some(-7),
                     full_limit: None,
                     differential_limit: None,
+                    self_contained: false,
                     cloud_sync: false,
                     no_cloud_sync: false,
                     dump_registry: false,

@@ -438,6 +438,7 @@ mod tests {
             compression_level: None,
             full_limit: None,
             differential_limit: None,
+            self_contained: false,
             cloud_sync: false,
             no_cloud_sync: false,
             dump_registry: false,

@@ -33,7 +33,7 @@ use crate::{
         manifest::Manifest,
     },
     scan::{
-        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamIndex, SteamShortcuts,
+        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanInfo, ScanKind, SteamIndex, SteamShortcuts,
         TitleFinder, TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
     },
     watch, wrap,
@@ -261,6 +261,7 @@ fn run_inner(
             compression_level,
             full_limit,
             differential_limit,
+            self_contained,
             cloud_sync,
             no_cloud_sync,
             dump_registry,
@@ -346,7 +347,7 @@ fn run_inner(
                 );
                 match changes {
                     Ok(changes) => {
-                        if !changes.is_empty() {
+                        if changes.iter().any(CloudChange::can_conflict) {
                             match ui::ask_cloud_conflict(&games, gui, force && !no_force_cloud_conflict, preview)? {
                                 Some(direction @ SyncDirection::Download) => {
                                     // We need to download before the new backup
@@ -403,15 +404,26 @@ fn run_inner(
                 };
 
                 let wine_ctx = prefix_candidates.for_game(name, &config);
-                let previous = layout.latest_backup(
-                    name,
-                    ScanKind::Backup,
-                    &config.redirects,
-                    config.restore.reverse_redirects,
-                    &config.restore.toggled_paths,
-                    config.backup.only_constructive,
-                    wine_ctx.as_ref(),
-                );
+                let previous = if self_contained {
+                    layout.latest_record(
+                        name,
+                        &config.redirects,
+                        config.restore.reverse_redirects,
+                        &config.restore.toggled_paths,
+                        config.backup.only_constructive,
+                        wine_ctx.as_ref(),
+                    )
+                } else {
+                    layout.latest_backup(
+                        name,
+                        ScanKind::Backup,
+                        &config.redirects,
+                        config.restore.reverse_redirects,
+                        &config.restore.toggled_paths,
+                        config.backup.only_constructive,
+                        wine_ctx.as_ref(),
+                    )
+                };
 
                 if filter.excludes(games_specified, previous.is_some(), &game.cloud) {
                     log::trace!("[{name}] excluded by backup filter");
@@ -446,6 +458,21 @@ fn run_inner(
                 let retention = config
                     .backup_retention_for_game(name)
                     .with_limits(full_limit, differential_limit);
+                let back_up = || {
+                    let mut layout = layout.game_layout(name);
+                    let now = chrono::Utc::now();
+                    if self_contained {
+                        layout.create_record(&scan_info, &now, &backup_format(), config.backup.only_constructive)
+                    } else {
+                        layout.back_up(
+                            &scan_info,
+                            &now,
+                            &backup_format(),
+                            retention,
+                            config.backup.only_constructive,
+                        )
+                    }
+                };
                 let backup_info = if preview || ignored {
                     None
                 } else if ask_downgrade
@@ -461,23 +488,11 @@ fn run_inner(
                         &TRANSLATOR.backup_is_newer_than_current_data(),
                         &TRANSLATOR.back_up_one_game_confirm(name),
                     ) {
-                        Ok(true) => layout.game_layout(name).back_up(
-                            &scan_info,
-                            &chrono::Utc::now(),
-                            &backup_format(),
-                            retention,
-                            config.backup.only_constructive,
-                        ),
+                        Ok(true) => back_up(),
                         Ok(false) | Err(_) => None,
                     }
                 } else {
-                    layout.game_layout(name).back_up(
-                        &scan_info,
-                        &chrono::Utc::now(),
-                        &backup_format(),
-                        retention,
-                        config.backup.only_constructive,
-                    )
+                    back_up()
                 };
                 log::trace!("step {i} completed");
                 if !scan_info.can_report_game() {
@@ -663,7 +678,7 @@ fn run_inner(
                 );
                 match changes {
                     Ok(changes) => {
-                        if !changes.is_empty() {
+                        if changes.iter().any(CloudChange::can_conflict) {
                             match ui::ask_cloud_conflict(&games, gui, force && !no_force_cloud_conflict, preview)? {
                                 Some(direction) => {
                                     match sync_cloud(
@@ -718,12 +733,25 @@ fn run_inner(
 
             let step = |i, name| {
                 log::trace!("step {i} / {}: {name}", games.len());
-                let mut layout = layout.game_layout(name);
+                let requested = backup_id.as_ref().unwrap_or(&BackupId::Latest);
+                let mut layout = match layout.game_layout(name).select(requested) {
+                    Ok(layout) => layout,
+                    Err(error) => {
+                        log::trace!("step {i} completed (unusable backup)");
+                        return Some((
+                            config.display_name(name),
+                            ScanInfo::default(),
+                            None,
+                            OperationStepDecision::Processed,
+                            Some(Err(error)),
+                        ));
+                    }
+                };
 
                 let wine_ctx = prefix_candidates.for_game(name, &config);
                 let scan_info = layout.scan_for_restoration(
                     name,
-                    backup_id.as_ref().unwrap_or(&BackupId::Latest),
+                    requested,
                     &config.redirects,
                     config.restore.reverse_redirects,
                     &config.restore.toggled_paths,
@@ -739,6 +767,7 @@ fn run_inner(
                 };
 
                 if let Some(backup) = &backup
+                    && !layout.is_record()
                     && let Some(BackupId::Named(scanned_backup)) = scan_info.backup.as_ref().map(|x| x.id())
                     && backup != &scanned_backup
                 {
@@ -884,6 +913,10 @@ fn run_inner(
                 };
 
                 let mut layout = layout.game_layout(&game);
+                let locked = (lock || unlock).then_some(lock && !unlock);
+                if layout.edit_record(&backup, locked, comment.as_deref())? {
+                    return Ok(());
+                }
                 layout.validate_id(&backup)?;
 
                 if lock {
@@ -935,7 +968,9 @@ fn run_inner(
                     .progress_count(games.len() as u64)
                     .map(|name| {
                         let mut layout = layout.game_layout(name);
-                        let backups = layout.get_backups();
+                        // The newest legacy backup stays last.
+                        let mut backups = layout.list_records();
+                        backups.extend(layout.get_backups());
                         let display_title = config.display_name(name);
                         let backup_dir = layout.path;
                         (name, display_title, backup_dir, backups)
@@ -1497,6 +1532,7 @@ fn run_inner(
                         compression_level,
                         full_limit,
                         differential_limit,
+                        self_contained: false,
                         cloud_sync,
                         no_cloud_sync,
                         dump_registry: Default::default(),
@@ -1667,6 +1703,7 @@ fn run_inner(
                                 compression_level,
                                 full_limit,
                                 differential_limit,
+                                self_contained: false,
                                 cloud_sync,
                                 no_cloud_sync,
                                 dump_registry: false,

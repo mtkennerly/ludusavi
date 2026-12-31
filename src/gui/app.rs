@@ -4019,7 +4019,9 @@ impl App {
                                         self.progress.set(current, max);
                                     }
                                     crate::cloud::RcloneProcessEvent::Change(change) => {
-                                        self.operation.add_cloud_change();
+                                        if change.can_conflict() || !self.operation.integrated_checking_cloud() {
+                                            self.operation.add_cloud_change();
+                                        }
                                         if let Some(modal) = self.cloud_sync_modal_mut() {
                                             modal.add_cloud_change(change);
                                         }

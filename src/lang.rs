@@ -462,6 +462,8 @@ impl Translator {
             Error::UnableToSaveBackupMapping { path, why } => self.unable_to_save_backup_mapping(path, why),
             Error::BackupEditFailed { game, source } => self.backup_edit_failed(game, source),
             Error::MissingBackupMapping { path } => self.missing_backup_mapping(path),
+            Error::InvalidBackupRecord { path, why } => self.invalid_backup_record(path, why),
+            Error::BackupRecordIsReadOnly { id } => self.backup_record_is_read_only(id),
             Error::RestorationSourceInvalid { path } => self.restoration_source_is_invalid(path),
             Error::RegistryIssue => self.registry_issue(),
             Error::UnableToOpenDir(path) => self.unable_to_open_dir(path),
@@ -991,6 +993,18 @@ impl Translator {
         let mut args = FluentArgs::new();
         args.set(PATH, path.render());
         translate_args("missing-backup-mapping", &args)
+    }
+
+    pub fn invalid_backup_record(&self, path: &StrictPath, why: &str) -> String {
+        let mut args = FluentArgs::new();
+        args.set(PATH, path.render());
+        let message = translate_args("invalid-backup-record", &args);
+        format!("{message} ({why})")
+    }
+
+    pub fn backup_record_is_read_only(&self, id: &str) -> String {
+        let message = translate("backup-record-is-read-only");
+        format!("{message} ({id})")
     }
 
     pub fn restoration_source_is_invalid(&self, source: &StrictPath) -> String {
@@ -1906,6 +1920,13 @@ extra-blank-lines =
             },
             Error::MissingBackupMapping {
                 path: StrictPath::new("/tmp/mapping.yaml"),
+            },
+            Error::InvalidBackupRecord {
+                path: StrictPath::new("/tmp/gen-1"),
+                why: "corrupt".to_string(),
+            },
+            Error::BackupRecordIsReadOnly {
+                id: "gen-1".to_string(),
             },
             Error::RestorationSourceInvalid {
                 path: StrictPath::new("/tmp/restore"),

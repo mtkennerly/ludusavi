@@ -124,6 +124,11 @@ Options:
           Maximum number of differential backups to retain per full backup. Must be between 0 and
           255 (inclusive). When not specified, this defers to the config file
 
+      --self-contained
+          Store each new backup in its own folder that can be copied to other computers. These are
+          always full backups, are never deleted automatically, and are only restored when you
+          specify `--backup`
+
       --cloud-sync
           Upload any changes to the cloud when the backup is complete. If the local and cloud
           backups are not in sync to begin with, then nothing will be uploaded. This has no effect

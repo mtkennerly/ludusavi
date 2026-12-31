@@ -56,6 +56,18 @@ pub struct CloudChange {
     pub change: ScanChange,
 }
 
+impl CloudChange {
+    /// Self-contained backups are only ever added to the other side,
+    /// so it's not a conflict if one side doesn't have them yet.
+    pub fn can_conflict(&self) -> bool {
+        !self
+            .path
+            .split('/')
+            .nth(1)
+            .is_some_and(|x| x.starts_with(BackupLayout::RECORD_PREFIX))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum RcloneProcessEvent {
     Progress { current: f32, max: f32 },
@@ -71,10 +83,19 @@ const MAX_EVENTS_PER_CHECK: usize = 10;
 /// Rclone normally exits immediately when killed, but don't wait forever if it can't.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncPass {
+    Everything,
+    ExceptRecords,
+    OnlyRecords,
+}
+
 #[derive(Debug)]
 pub struct RcloneProcess {
     program: String,
     args: Vec<String>,
+    /// Arguments for another command to run after this one succeeds.
+    next: Option<Vec<String>>,
     child: std::process::Child,
     /// Rclone's output is read on another thread, so waiting for it never delays cancellation.
     events: mpsc::Receiver<RcloneProcessEvent>,
@@ -118,6 +139,7 @@ impl RcloneProcess {
         let mut process = Self {
             program,
             args,
+            next: None,
             child,
             events,
             stdout_reader: None,
@@ -356,6 +378,17 @@ impl RcloneProcess {
 
         if let Some(Ok(_)) = &res {
             log::debug!("Rclone succeeded");
+            if !self.kill_attempted
+                && let Some(next) = self.next.take()
+            {
+                match Self::launch(self.program.clone(), next) {
+                    Ok(process) => {
+                        *self = process;
+                        return None;
+                    }
+                    Err(e) => return Some(Err(e)),
+                }
+            }
         }
         if let Some(Err(e)) = &res {
             log::error!("Rclone failed: {e:?}");
@@ -907,19 +940,49 @@ impl Rclone {
         .find(|key| env_var(key).is_some_and(|value| !value.is_empty()))
     }
 
-    fn sync_args(
+    /// Rclone's sync mode deletes anything that's missing from the source.
+    /// That would be wrong for self-contained backups, because different computers can each add their own.
+    /// Therefore, we exclude them and then copy them separately without deleting any.
+    fn sync_passes(
         &self,
         local: &StrictPath,
         remote_path: &str,
         direction: SyncDirection,
         finality: Finality,
         game_dirs: &[String],
-    ) -> Result<Vec<String>, CommandError> {
-        self.sync_args_with_env(local, remote_path, direction, finality, game_dirs, |key| {
-            std::env::var_os(key)
-        })
+    ) -> Result<Vec<Vec<String>>, CommandError> {
+        let has_records = BackupLayout::has_records(local, game_dirs);
+        let mut passes = match (direction, has_records) {
+            (_, true) => vec![SyncPass::ExceptRecords, SyncPass::OnlyRecords],
+            // There may still be some in the cloud.
+            (SyncDirection::Upload, false) => vec![SyncPass::ExceptRecords],
+            // There's nothing to protect, so we can avoid checking the cloud twice.
+            (SyncDirection::Download, false) => vec![SyncPass::Everything],
+        };
+
+        let env_var = |key: &str| std::env::var_os(key);
+        let custom = self.args(&[]);
+        if game_dirs.is_empty()
+            && let Some(flag) = Self::conflicting_filter(&custom, env_var)
+        {
+            if has_records {
+                return Err(CommandError::Launched {
+                    program: self.app.path.raw().into(),
+                    args: vec![],
+                    raw: format!("Custom Rclone filter {flag} is incompatible with syncing self-contained backups."),
+                });
+            }
+            log::warn!("Custom Rclone filter {flag} prevents protecting self-contained backups in the cloud");
+            passes = vec![SyncPass::Everything];
+        }
+
+        passes
+            .into_iter()
+            .map(|pass| self.sync_args_with_env(local, remote_path, direction, finality, game_dirs, pass, env_var))
+            .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_args_with_env(
         &self,
         local: &StrictPath,
@@ -927,10 +990,15 @@ impl Rclone {
         direction: SyncDirection,
         finality: Finality,
         game_dirs: &[String],
+        pass: SyncPass,
         env_var: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Vec<String>, CommandError> {
         let mut args = self.args(&[
-            "sync".to_string(),
+            match pass {
+                SyncPass::Everything | SyncPass::ExceptRecords => "sync",
+                SyncPass::OnlyRecords => "copy",
+            }
+            .to_string(),
             "-v".to_string(),
             "--use-json-log".to_string(),
             "--stats=100ms".to_string(),
@@ -958,10 +1026,34 @@ impl Rclone {
             args.push("--ignore-case=false".to_string());
         }
 
-        for game_dir in game_dirs {
-            // Inclusion rules are file-based, so we have to add `**`.
-            // Rclone translates globs to regexes. Only the suffix should be a wildcard.
-            args.push(format!("--include=/{}/**", regex::escape(game_dir)));
+        // Rclone translates globs to regexes. Only the suffix should be a wildcard.
+        let games: Vec<_> = game_dirs.iter().map(|x| regex::escape(x)).collect();
+        let records = BackupLayout::RECORD_PREFIX;
+        match pass {
+            SyncPass::Everything => {
+                // Inclusion rules are file-based, so we have to add `**`.
+                args.extend(games.iter().map(|game| format!("--include=/{game}/**")));
+            }
+            // Rclone uses the first matching filter.
+            SyncPass::ExceptRecords => {
+                if game_dirs.is_empty() {
+                    args.push("--delete-excluded=false".to_string());
+                }
+                args.push(format!("--filter=- /*/{records}*/**"));
+                if !games.is_empty() {
+                    args.extend(games.iter().map(|game| format!("--filter=+ /{game}/**")));
+                    args.push("--filter=- /**".to_string());
+                }
+            }
+            SyncPass::OnlyRecords => {
+                // A lock or comment may have been edited on the other side.
+                args.push("--update".to_string());
+                if games.is_empty() {
+                    args.push(format!("--filter=+ /*/{records}*/**"));
+                }
+                args.extend(games.iter().map(|game| format!("--filter=+ /{game}/{records}*/**")));
+                args.push("--filter=- /**".to_string());
+            }
         }
 
         match direction {
@@ -986,13 +1078,18 @@ impl Rclone {
         finality: Finality,
         game_dirs: &[String],
     ) -> Result<RcloneProcess, CommandError> {
-        let args = self.sync_args(local, remote_path, direction, finality, game_dirs)?;
+        let mut passes = self
+            .sync_passes(local, remote_path, direction, finality, game_dirs)?
+            .into_iter();
+        let first = passes.next().unwrap_or_default();
         if direction == SyncDirection::Upload && !local.exists() {
             // Rclone will fail with exit code 3 if the local folder does not exist.
             _ = local.create_dirs();
         }
 
-        RcloneProcess::launch(self.app.path.raw().into(), args)
+        let mut process = RcloneProcess::launch(self.app.path.raw().into(), first)?;
+        process.next = passes.next();
+        Ok(process)
     }
 }
 
@@ -1019,6 +1116,7 @@ mod tests {
                 SyncDirection::Upload,
                 Finality::Final,
                 &[],
+                SyncPass::Everything,
                 |_| None,
             )
             .unwrap();
@@ -1028,6 +1126,88 @@ mod tests {
         let progress = args.iter().position(|x| x == "--progress").unwrap();
         let no_progress = args.iter().position(|x| x == "--progress=false").unwrap();
         assert!(progress < no_progress);
+    }
+
+    #[test]
+    fn self_contained_backups_cannot_conflict() {
+        for (path, expected) in [
+            ("Game/gen-20260101T000000Z-abc/record.yaml", false),
+            ("Game/gen-20260101T000000Z-abc/drive-0/gen-1/save", false),
+            ("Game/mapping.yaml", true),
+            ("Game/drive-0/gen-1/save", true),
+            ("gen-game/mapping.yaml", true),
+            ("file", true),
+        ] {
+            let change = CloudChange {
+                path: path.to_string(),
+                change: ScanChange::New,
+            };
+            assert_eq!(expected, change.can_conflict(), "{path}");
+        }
+    }
+
+    #[test]
+    fn sync_never_deletes_self_contained_backups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = StrictPath::from(tmp.path());
+        let commands = |arguments: &str, direction, games: &[&str]| {
+            let rclone = Rclone::new(
+                App {
+                    path: StrictPath::new("rclone"),
+                    arguments: arguments.to_string(),
+                },
+                Remote::Custom {
+                    id: "cloud".to_string(),
+                },
+            );
+            let games: Vec<_> = games.iter().map(|x| x.to_string()).collect();
+            rclone
+                .sync_passes(&local, "backups", direction, Finality::Final, &games)
+                .map(|passes| {
+                    passes
+                        .into_iter()
+                        .map(|args| {
+                            args.into_iter()
+                                .filter(|x| {
+                                    ["sync", "copy", "--update", "--delete-excluded=false"].contains(&x.as_str())
+                                        || x.starts_with("--filter")
+                                        || x.starts_with("--include")
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .collect::<Vec<_>>()
+                })
+        };
+
+        // Without any locally, there may still be some in the cloud when uploading.
+        std::fs::create_dir_all(tmp.path().join("A/drive-0")).unwrap();
+        assert_eq!(
+            vec!["sync --delete-excluded=false --filter=- /*/gen-*/**"],
+            commands("", SyncDirection::Upload, &[]).unwrap()
+        );
+        assert_eq!(vec!["sync"], commands("", SyncDirection::Download, &[]).unwrap());
+        assert!(commands("--include *.sav", SyncDirection::Upload, &[]).is_ok());
+
+        std::fs::create_dir_all(tmp.path().join("A/gen-1")).unwrap();
+        for direction in [SyncDirection::Upload, SyncDirection::Download] {
+            assert_eq!(
+                vec![
+                    "sync --delete-excluded=false --filter=- /*/gen-*/**",
+                    "copy --update --filter=+ /*/gen-*/** --filter=- /**",
+                ],
+                commands("", direction, &[]).unwrap()
+            );
+            assert_eq!(
+                vec![
+                    "sync --delete-excluded=false --filter=- /*/gen-*/** --filter=+ /A/** --filter=- /**",
+                    "copy --delete-excluded=false --update --filter=+ /A/gen-*/** --filter=- /**",
+                ],
+                commands("", direction, &["A"]).unwrap()
+            );
+            assert!(commands("--include *.sav", direction, &[]).is_err());
+        }
+        assert_eq!(1, commands("", SyncDirection::Download, &["B"]).unwrap().len());
     }
 
     #[test]
@@ -1053,6 +1233,7 @@ mod tests {
                             direction,
                             finality,
                             game_dirs,
+                            SyncPass::Everything,
                             |_| None,
                         )
                         .unwrap()
@@ -1102,6 +1283,7 @@ mod tests {
                     SyncDirection::Download,
                     Finality::Final,
                     dirs,
+                    SyncPass::Everything,
                     |_| None,
                 )
             };
@@ -1150,6 +1332,7 @@ mod tests {
                         SyncDirection::Upload,
                         Finality::Final,
                         &["Alpha".to_string()],
+                        SyncPass::Everything,
                         |_| None,
                     )
                     .unwrap()
@@ -1174,6 +1357,7 @@ mod tests {
                 SyncDirection::Upload,
                 Finality::Final,
                 &["Alpha".to_string()],
+                SyncPass::Everything,
                 |key| (key == "RCLONE_FILTER").then(|| std::ffi::OsString::from("+ /Beta/**")),
             ),
             Err(CommandError::Launched { raw, .. }) if raw.contains("RCLONE_FILTER"),
@@ -1196,6 +1380,7 @@ mod tests {
                 SyncDirection::Upload,
                 Finality::Final,
                 &["Alpha".to_string()],
+                SyncPass::Everything,
                 |_| None,
             ),
             Err(CommandError::Launched { raw, .. }) if raw.contains("-f"),
@@ -1820,6 +2005,7 @@ backups:
                 SyncDirection::Upload,
                 Finality::Preview,
                 &["Game A".to_string(), "Game [AB] {1,2}".to_string()],
+                SyncPass::Everything,
                 |_| None,
             )
             .unwrap();
@@ -1853,6 +2039,7 @@ backups:
                 SyncDirection::Download,
                 Finality::Final,
                 &[],
+                SyncPass::Everything,
                 |_| None,
             )
             .unwrap();
