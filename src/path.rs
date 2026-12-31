@@ -15,6 +15,7 @@ use crate::{
 pub enum Drive {
     Root,
     Windows(String),
+    WindowsRelative(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -170,12 +171,21 @@ impl Analysis {
     fn new(drive: Option<Drive>, parts: Vec<String>) -> Self {
         Self { drive, parts }
     }
+
+    fn format_windows_relative(id: &str, rest: &str) -> String {
+        if rest.is_empty() {
+            format!("{id}.")
+        } else {
+            format!("{id}{rest}")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnalysisMode {
     Normal,
     Glob,
+    Lexical,
 }
 
 /// This is a wrapper around paths to make it more obvious when we're
@@ -312,17 +322,40 @@ impl StrictPath {
             }};
         }
 
-        for (i, component) in TypedPath::derive(self.raw.trim()).components().enumerate() {
+        fn pop_lexical_parent(analysis: &mut Analysis) {
+            if matches!(analysis.drive, Some(Drive::Root | Drive::Windows(_)))
+                || analysis.parts.last().is_some_and(|p| p != "..")
+            {
+                analysis.parts.pop();
+            } else {
+                analysis.parts.push("..".to_string());
+            }
+        }
+
+        let mut components = TypedPath::derive(self.raw.trim()).components().enumerate().peekable();
+        while let Some((i, component)) = components.next() {
             match component {
                 Component::Windows(WComponent::Prefix(prefix)) => {
+                    if let WindowsPrefix::Disk(id) = prefix.kind()
+                        && let Some((_, next)) = components.peek()
+                        && !matches!(next, Component::Windows(WComponent::RootDir))
+                    {
+                        analysis.drive = Some(Drive::WindowsRelative(format!("{}:", id.to_ascii_uppercase())));
+                        continue;
+                    }
+
                     let mapped = match prefix.kind() {
                         WindowsPrefix::Verbatim(id) => match mode {
                             AnalysisMode::Normal => correct_windows_slashes!(r"\\?\", None::<&str>, id),
-                            AnalysisMode::Glob => correct_windows_slashes!(r"\\", None::<&str>, id),
+                            AnalysisMode::Glob | AnalysisMode::Lexical => {
+                                correct_windows_slashes!(r"\\", None::<&str>, id)
+                            }
                         },
                         WindowsPrefix::VerbatimUNC(server, share) => match mode {
                             AnalysisMode::Normal => correct_windows_slashes!(r"\\?\UNC\", Some(server), share),
-                            AnalysisMode::Glob => correct_windows_slashes!(r"\\", Some(server), share),
+                            AnalysisMode::Glob | AnalysisMode::Lexical => {
+                                correct_windows_slashes!(r"\\", Some(server), share)
+                            }
                         },
                         WindowsPrefix::VerbatimDisk(id) => format!("{}:", id.to_ascii_uppercase()),
                         WindowsPrefix::DeviceNS(id) => format!(r"\\.\{id}"),
@@ -337,55 +370,75 @@ impl StrictPath {
                     }
                 }
                 Component::Unix(UComponent::CurDir) | Component::Windows(WComponent::CurDir) => {
-                    if i == 0
+                    if mode != AnalysisMode::Lexical
+                        && i == 0
                         && let Some(basis) = &self.basis
                     {
                         analysis = Self::new(basis.clone()).analyze_with_mode(mode);
                     }
                 }
                 Component::Unix(UComponent::ParentDir) | Component::Windows(WComponent::ParentDir) => {
-                    if i == 0
-                        && let Some(basis) = &self.basis
-                    {
-                        analysis = Self::new(basis.clone()).analyze_with_mode(mode);
-                    }
-                    analysis.parts.pop();
-                }
-                Component::Unix(UComponent::Normal(part)) | Component::Windows(WComponent::Normal(part)) => {
-                    if i == 0 {
-                        let mapped = match part {
-                            "~" | placeholder::HOME => CommonPath::Home.get(),
-                            placeholder::XDG_CONFIG => CommonPath::Config.get(),
-                            placeholder::XDG_DATA | placeholder::WIN_APP_DATA => CommonPath::Data.get(),
-                            placeholder::WIN_LOCAL_APP_DATA => CommonPath::DataLocal.get(),
-                            placeholder::WIN_LOCAL_APP_DATA_LOW => CommonPath::DataLocalLow.get(),
-                            placeholder::WIN_DOCUMENTS => CommonPath::Document.get(),
-                            placeholder::WIN_PUBLIC => CommonPath::Public.get(),
-                            placeholder::WIN_PROGRAM_DATA => Some("C:/ProgramData"),
-                            placeholder::WIN_DIR => Some("C:/Windows"),
-                            _ => None,
-                        };
-
-                        if let Some(mapped) = mapped {
-                            analysis = Self::new(mapped.to_string()).analyze_with_mode(mode);
-                            continue;
-                        } else if let Some(basis) = &self.basis {
+                    if mode == AnalysisMode::Lexical {
+                        pop_lexical_parent(&mut analysis);
+                    } else {
+                        if i == 0
+                            && let Some(basis) = &self.basis
+                        {
                             analysis = Self::new(basis.clone()).analyze_with_mode(mode);
                         }
+                        analysis.parts.pop();
                     }
+                }
+                Component::Unix(UComponent::Normal(part)) | Component::Windows(WComponent::Normal(part)) => {
+                    if mode != AnalysisMode::Lexical {
+                        if i == 0 {
+                            let mapped = match part {
+                                "~" | placeholder::HOME => CommonPath::Home.get(),
+                                placeholder::XDG_CONFIG => CommonPath::Config.get(),
+                                placeholder::XDG_DATA | placeholder::WIN_APP_DATA => CommonPath::Data.get(),
+                                placeholder::WIN_LOCAL_APP_DATA => CommonPath::DataLocal.get(),
+                                placeholder::WIN_LOCAL_APP_DATA_LOW => CommonPath::DataLocalLow.get(),
+                                placeholder::WIN_DOCUMENTS => CommonPath::Document.get(),
+                                placeholder::WIN_PUBLIC => CommonPath::Public.get(),
+                                placeholder::WIN_PROGRAM_DATA => Some("C:/ProgramData"),
+                                placeholder::WIN_DIR => Some("C:/Windows"),
+                                _ => None,
+                            };
 
-                    if part == placeholder::OS_USER_NAME {
-                        analysis.parts.push(crate::prelude::OS_USERNAME.to_string());
-                        continue;
+                            if let Some(mapped) = mapped {
+                                analysis = Self::new(mapped.to_string()).analyze_with_mode(mode);
+                                continue;
+                            } else if let Some(basis) = &self.basis {
+                                analysis = Self::new(basis.clone()).analyze_with_mode(mode);
+                            }
+                        }
+
+                        if part == placeholder::OS_USER_NAME {
+                            analysis.parts.push(crate::prelude::OS_USERNAME.to_string());
+                            continue;
+                        }
                     }
 
                     // On Unix, Unix-style path segments may contain a backslash.
                     // On Windows, verbatim paths can end up with internal forward slashes.
                     if part.contains(['/', '\\']) {
                         for part in part.split(['/', '\\']) {
-                            if !part.trim().is_empty() {
+                            if mode == AnalysisMode::Lexical {
+                                match part {
+                                    "" | "." => {}
+                                    ".." => pop_lexical_parent(&mut analysis),
+                                    _ if !part.trim().is_empty() => analysis.parts.push(part.to_string()),
+                                    _ => {}
+                                }
+                            } else if !part.trim().is_empty() {
                                 analysis.parts.push(part.to_string());
                             }
+                        }
+                    } else if mode == AnalysisMode::Lexical {
+                        match part {
+                            "." => {}
+                            ".." => pop_lexical_parent(&mut analysis),
+                            _ => analysis.parts.push(part.to_string()),
                         }
                     } else {
                         analysis.parts.push(part.to_string());
@@ -413,6 +466,10 @@ impl StrictPath {
             } => {
                 format!("{}/{}", id, parts.join("/"))
             }
+            Analysis {
+                drive: Some(Drive::WindowsRelative(id)),
+                parts,
+            } => Analysis::format_windows_relative(&id, &parts.join("/")),
             Analysis { drive: None, parts } => parts.join("/"),
         }
     }
@@ -446,7 +503,7 @@ impl StrictPath {
 
         match analysis {
             Analysis {
-                drive: Some(Drive::Root),
+                drive: Some(Drive::Root | Drive::WindowsRelative(_)),
                 ..
             } => Err(StrictPathError::Unsupported),
             Analysis {
@@ -476,7 +533,7 @@ impl StrictPath {
                 parts,
             } => Ok(format!("/{}", parts.join("/"))),
             Analysis {
-                drive: Some(Drive::Windows(_)),
+                drive: Some(Drive::Windows(_) | Drive::WindowsRelative(_)),
                 ..
             } => Err(StrictPathError::Unsupported),
             Analysis { drive: None, parts } => match &self.basis {
@@ -504,6 +561,10 @@ impl StrictPath {
             } => {
                 format!("{}/{}", id, globset::escape(&parts.join("/")))
             }
+            Analysis {
+                drive: Some(Drive::WindowsRelative(id)),
+                parts,
+            } => Analysis::format_windows_relative(&id, &globset::escape(&parts.join("/"))),
             Analysis { drive: None, parts } => globset::escape(&parts.join("/")),
         }
     }
@@ -798,6 +859,13 @@ impl StrictPath {
                 parts.pop();
                 format!("{}/{}", id, parts.join("/"))
             }
+            Analysis {
+                drive: Some(Drive::WindowsRelative(id)),
+                mut parts,
+            } => {
+                parts.pop();
+                Analysis::format_windows_relative(&id, &parts.join("/"))
+            }
             Analysis { drive: None, mut parts } => {
                 parts.pop();
                 match &self.basis {
@@ -1025,24 +1093,20 @@ impl StrictPath {
     pub fn is_absolute(&self) -> bool {
         use typed_path::{
             Utf8TypedComponent as Component, Utf8TypedPath as TypedPath, Utf8UnixComponent as UComponent,
-            Utf8WindowsComponent as WComponent,
+            Utf8WindowsComponent as WComponent, Utf8WindowsPrefix as WindowsPrefix,
         };
 
-        if let Some(component) = TypedPath::derive(self.raw.trim()).components().next() {
-            match component {
-                Component::Windows(WComponent::Prefix(_) | WComponent::RootDir)
-                | Component::Unix(UComponent::RootDir) => {
-                    return true;
+        let mut components = TypedPath::derive(self.raw.trim()).components();
+        match components.next() {
+            Some(Component::Windows(WComponent::Prefix(prefix))) => match prefix.kind() {
+                WindowsPrefix::Disk(_) => {
+                    matches!(components.next(), None | Some(Component::Windows(WComponent::RootDir)))
                 }
-                Component::Windows(WComponent::CurDir | WComponent::ParentDir)
-                | Component::Unix(UComponent::CurDir | UComponent::ParentDir) => {
-                    return false;
-                }
-                Component::Windows(WComponent::Normal(_)) | Component::Unix(UComponent::Normal(_)) => {}
-            }
+                _ => true,
+            },
+            Some(Component::Windows(WComponent::RootDir) | Component::Unix(UComponent::RootDir)) => true,
+            _ => false,
         }
-
-        false
     }
 
     pub fn copy_to_path(&self, context: &str, target_file: &StrictPath) -> Result<(), std::io::Error> {
@@ -1114,8 +1178,18 @@ impl StrictPath {
                 drive: Some(Drive::Windows(id)),
                 parts,
             } => Some((id, parts.join("/"))),
-            Analysis { drive: None, .. } => None,
+            Analysis {
+                drive: None | Some(Drive::WindowsRelative(_)),
+                ..
+            } => None,
         }
+    }
+
+    /// Lexically decompose a path into its drive and normalized components,
+    /// without expanding placeholders, `~`, or `basis`.
+    pub(crate) fn lexical_parts(&self) -> (Option<Drive>, Vec<String>) {
+        let analysis = self.analyze_with_mode(AnalysisMode::Lexical);
+        (analysis.drive, analysis.parts)
     }
 
     pub fn unset_readonly(&self) -> Result<(), AnyError> {
@@ -1183,13 +1257,7 @@ impl StrictPath {
     }
 
     pub fn suffix_for(&self, other: &Self) -> Option<String> {
-        self.is_prefix_of(other).then(|| {
-            other
-                .render()
-                .replacen(&self.render(), "", 1)
-                .trim_start_matches(['/', '\\'])
-                .to_string()
-        })
+        other.tail_for(self).map(|tail| tail.join("/"))
     }
 
     pub fn tail_for(&self, prefix: &Self) -> Option<Vec<String>> {
@@ -1262,6 +1330,9 @@ impl StrictPath {
 
     pub fn glob_case_sensitive(&self, case_sensitive: bool) -> Vec<StrictPath> {
         if self.raw.trim().is_empty() {
+            return vec![];
+        }
+        if matches!(self.analyze().drive, Some(Drive::WindowsRelative(_))) {
             return vec![];
         }
 
@@ -1420,6 +1491,10 @@ impl From<Analysis> for StrictPath {
             } => {
                 format!("{}/{}", id, parts.join("/"))
             }
+            Analysis {
+                drive: Some(Drive::WindowsRelative(id)),
+                parts,
+            } => Analysis::format_windows_relative(&id, &parts.join("/")),
             Analysis { drive: None, parts } => parts.join("/"),
         };
 
@@ -2593,6 +2668,77 @@ mod tests {
         }
 
         #[test]
+        fn windows_drive_relative_paths_are_not_rooted() {
+            let path = StrictPath::new(r"d:foo\bar");
+            assert!(!path.is_absolute());
+            assert_eq!(
+                Analysis::new(
+                    Some(Drive::WindowsRelative("D:".to_string())),
+                    vec!["foo".to_string(), "bar".to_string()]
+                ),
+                path.analyze()
+            );
+            assert_eq!("D:foo/bar", path.display());
+            assert_eq!("D:foo/[[]bar[]]", StrictPath::new(r"d:foo\[bar]").globbable());
+            assert_eq!(None, path.split_drive());
+            assert_eq!(Some(StrictPath::new("D:foo")), path.parent());
+            assert_eq!(Err(StrictPathError::Unsupported), path.access_windows());
+            assert_eq!(Err(StrictPathError::Unsupported), path.access_nonwindows());
+            assert!(!StrictPath::new("D:/").is_prefix_of(&path));
+            assert!(StrictPath::new("D:foo").is_prefix_of(&path));
+            assert_eq!(Some("bar".to_string()), StrictPath::new("D:foo").suffix_for(&path));
+            assert_eq!(Some("foo/bar".to_string()), StrictPath::new("D:.").suffix_for(&path));
+
+            let with_basis = StrictPath::relative(r"D:foo\bar", Some("C:/tmp"));
+            assert_eq!(Err(StrictPathError::Unsupported), with_basis.access_windows());
+
+            let popped_empty = StrictPath::new(r"D:foo\..");
+            assert!(!popped_empty.is_absolute());
+            assert_eq!(
+                Analysis::new(Some(Drive::WindowsRelative("D:".to_string())), vec![]),
+                popped_empty.analyze()
+            );
+            assert_eq!("D:.", popped_empty.display());
+            assert_eq!("D:.", popped_empty.globbable());
+            assert_eq!(None, popped_empty.split_drive());
+            assert_eq!(None, popped_empty.parent());
+            assert_eq!(Err(StrictPathError::Unsupported), popped_empty.access_windows());
+            assert_eq!(
+                Err(StrictPathError::Unsupported),
+                StrictPath::relative(r"D:foo\..", Some("C:/tmp")).access_windows()
+            );
+
+            let dot = StrictPath::new(r"D:.\foo");
+            assert!(!dot.is_absolute());
+            assert_eq!("D:foo", dot.display());
+            assert_eq!(None, dot.split_drive());
+            assert_eq!(Err(StrictPathError::Unsupported), dot.access_windows());
+
+            let dotdot = StrictPath::new(r"D:..\foo");
+            assert!(!dotdot.is_absolute());
+            assert_eq!("D:foo", dotdot.display());
+            assert_eq!(None, dotdot.split_drive());
+            assert_eq!(Err(StrictPathError::Unsupported), dotdot.access_windows());
+
+            if let Ok(cwd) = StrictPath::cwd()
+                && let Some((drive, _)) = cwd.split_drive()
+                && !drive.is_empty()
+            {
+                assert_eq!(
+                    Vec::<StrictPath>::new(),
+                    StrictPath::new(format!("{drive}Cargo.toml")).glob_case_sensitive(false)
+                );
+            }
+
+            assert!(StrictPath::new("D:").is_absolute());
+            assert!(StrictPath::new("D:/").is_absolute());
+            assert!(StrictPath::new(r"D:\").is_absolute());
+            assert!(StrictPath::new(r"\\server\share").is_absolute());
+            assert!(StrictPath::new(r"\\?\C:\foo").is_absolute());
+            assert!(StrictPath::new(r"\\?\C:/foo").is_absolute());
+        }
+
+        #[test]
         fn tilde() {
             let path = StrictPath::new("~".to_owned());
             assert_eq!(Ok(home()), path.access());
@@ -2993,5 +3139,55 @@ mod tests {
             chunk_size: 19,
         };
         assert!(!StrictPath::readers_have_same_content(r1, r2).unwrap());
+    }
+
+    #[test]
+    fn lexical_parts_normalizes_without_expanding_placeholders_or_basis() {
+        // Absolute paths pop `..` at root and strip `.`.
+        assert_eq!(
+            (Some(Drive::Root), vec![s("foo"), s("bar")]),
+            StrictPath::new("/../foo/./baz/../bar").lexical_parts(),
+        );
+        assert_eq!(
+            (Some(Drive::Windows(s("C:"))), vec![s("Users"), s("Alice")]),
+            StrictPath::new(r"\\?\C:\Users\Bob\..\Alice").lexical_parts(),
+        );
+
+        // Relative and drive-relative paths preserve leading `..` instead of dropping it.
+        assert_eq!(
+            (None, vec![s(".."), s("foo")]),
+            StrictPath::new("../foo").lexical_parts(),
+        );
+        assert_eq!(
+            (None, vec![s(".."), s(".."), s("foo")]),
+            StrictPath::new("a/../../../foo").lexical_parts(),
+        );
+        assert_eq!((None, vec![s("bar")]), StrictPath::new("foo/../bar").lexical_parts());
+        assert_eq!(
+            (Some(Drive::WindowsRelative(s("C:"))), vec![s(".."), s("foo")]),
+            StrictPath::new("C:../foo").lexical_parts(),
+        );
+
+        // Does not expand `basis`, `~`, or manifest placeholders.
+        assert_eq!(
+            (None, vec![s(".."), s("foo")]),
+            StrictPath::relative("../foo", Some("/basis")).lexical_parts(),
+        );
+        assert_eq!(
+            (None, vec![s("foo")]),
+            StrictPath::relative("./foo", Some("/basis")).lexical_parts(),
+        );
+        assert_eq!(
+            (None, vec![s("~"), s("saves")]),
+            StrictPath::new("~/saves").lexical_parts(),
+        );
+        assert_eq!(
+            (None, vec![s("<home>"), s("saves")]),
+            StrictPath::new("<home>/saves").lexical_parts(),
+        );
+        assert_eq!(
+            (Some(Drive::Windows(s("C:"))), vec![s("Users"), s("<osUserName>")]),
+            StrictPath::new("C:/Users/<osUserName>").lexical_parts(),
+        );
     }
 }

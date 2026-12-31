@@ -1,3 +1,5 @@
+pub mod placeholder;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
@@ -10,44 +12,6 @@ use crate::{
     },
     scan::layout::escape_folder_name,
 };
-
-pub mod placeholder {
-    pub const ROOT: &str = "<root>";
-    pub const GAME: &str = "<game>";
-    pub const BASE: &str = "<base>";
-    pub const HOME: &str = "<home>";
-    pub const STORE_GAME_ID: &str = "<storeGameId>";
-    pub const STORE_USER_ID: &str = "<storeUserId>";
-    pub const OS_USER_NAME: &str = "<osUserName>";
-    pub const WIN_APP_DATA: &str = "<winAppData>";
-    pub const WIN_LOCAL_APP_DATA: &str = "<winLocalAppData>";
-    pub const WIN_LOCAL_APP_DATA_LOW: &str = "<winLocalAppDataLow>";
-    pub const WIN_DOCUMENTS: &str = "<winDocuments>";
-    pub const WIN_PUBLIC: &str = "<winPublic>";
-    pub const WIN_PROGRAM_DATA: &str = "<winProgramData>";
-    pub const WIN_DIR: &str = "<winDir>";
-    pub const XDG_DATA: &str = "<xdgData>";
-    pub const XDG_CONFIG: &str = "<xdgConfig>";
-
-    pub const ALL: &[&str] = &[
-        ROOT,
-        GAME,
-        BASE,
-        HOME,
-        STORE_GAME_ID,
-        STORE_USER_ID,
-        OS_USER_NAME,
-        WIN_APP_DATA,
-        WIN_LOCAL_APP_DATA,
-        WIN_LOCAL_APP_DATA_LOW,
-        WIN_DOCUMENTS,
-        WIN_PUBLIC,
-        WIN_PROGRAM_DATA,
-        WIN_DIR,
-        XDG_DATA,
-        XDG_CONFIG,
-    ];
-}
 
 #[derive(
     Clone,
@@ -1065,32 +1029,22 @@ impl Manifest {
             .collect()
     }
 
-    pub fn resolve_alias(&self, name: &str) -> Option<String> {
-        let mut i = 0;
-        let mut lookup = name;
-        loop {
-            if i >= 100 {
-                return None;
-            }
-
+    pub fn resolve_alias(&self, name: &str) -> Option<&str> {
+        let mut lookup = self.0.get(name)?.alias.as_deref()?;
+        for _ in 1..100 {
             let game = self.0.get(lookup)?;
-            match game.alias.as_ref() {
-                Some(alias) => {
-                    lookup = alias.as_str();
-                }
-                None => {
-                    return if i == 0 { None } else { Some(lookup.to_string()) };
-                }
+            match game.alias.as_deref() {
+                Some(alias) => lookup = alias,
+                None => return Some(lookup),
             }
-
-            i += 1;
         }
+        None
     }
 
     pub fn aliases(&self) -> HashMap<String, String> {
         self.0
             .keys()
-            .filter_map(|k| self.resolve_alias(k).map(|t| (k.clone(), t)))
+            .filter_map(|k| self.resolve_alias(k).map(|t| (k.clone(), t.to_string())))
             .collect()
     }
 }
@@ -2399,8 +2353,8 @@ secondary-game:
 
         assert_eq!(None, manifest.resolve_alias("foo"));
         assert_eq!(None, manifest.resolve_alias("unknown"));
-        assert_eq!(Some(s("foo")), manifest.resolve_alias("bar"));
-        assert_eq!(Some(s("foo")), manifest.resolve_alias("baz"));
+        assert_eq!(Some("foo"), manifest.resolve_alias("bar"));
+        assert_eq!(Some("foo"), manifest.resolve_alias("baz"));
         assert_eq!(None, manifest.resolve_alias("broken"));
         assert_eq!(None, manifest.resolve_alias("self-cycle"));
         assert_eq!(None, manifest.resolve_alias("cycle-a"));

@@ -1309,7 +1309,7 @@ mod tests {
             },
         );
 
-        let title_finder = crate::scan::TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let title_finder = crate::scan::TitleFinder::new(&config, manifest.clone(), BTreeSet::new());
         let launchers = Launchers::scan(
             &[Root::new(StrictPath::from(tmp.path()), Store::Faugus)],
             &manifest,
@@ -1388,7 +1388,7 @@ mod tests {
             },
         );
 
-        let title_finder = crate::scan::TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let title_finder = crate::scan::TitleFinder::new(&config, manifest.clone(), BTreeSet::new());
         let launchers = Launchers::scan(
             &[Root::new(StrictPath::from(tmp.path()), Store::Faugus)],
             &manifest,
@@ -1659,7 +1659,7 @@ mod tests {
             );
         }
 
-        let title_finder = crate::scan::TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let title_finder = crate::scan::TitleFinder::new(&config, manifest.clone(), BTreeSet::new());
         let launchers = Launchers::scan(
             &[Root::new(StrictPath::from(tmp.path()), Store::Faugus)],
             &manifest,
@@ -1788,7 +1788,7 @@ mod tests {
             );
         }
 
-        let title_finder = crate::scan::TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let title_finder = crate::scan::TitleFinder::new(&config, manifest.clone(), BTreeSet::new());
         let launchers = Launchers::scan(
             &[Root::new(faugus_dir, Store::Faugus)],
             &manifest,

@@ -1861,9 +1861,51 @@ impl Config {
         #[cfg(not(target_os = "windows"))]
         let detected_epic = vec![];
 
+        #[cfg(target_os = "windows")]
+        let detected_gog: Vec<(String, Store)> = {
+            use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+
+            let mut excluded = vec![StrictPath::new(&pf32), StrictPath::new(&pf64)];
+            if let Some(home) = CommonPath::Home.get() {
+                excluded.push(StrictPath::new(home));
+            }
+
+            let program_data = CommonPath::WindowsProgramData.get().unwrap_or("C:/ProgramData");
+            let galaxy_config = StrictPath::new(program_data).joined("GOG.com/Galaxy/config.json");
+
+            let mut roots = vec![];
+            if let Some(galaxy_root) = detect_gog_galaxy_root_in(&galaxy_config, &excluded) {
+                roots.push(galaxy_root);
+            }
+
+            let mut game_paths = vec![];
+            let hklm = winreg::RegKey::predef(HKEY_LOCAL_MACHINE);
+            for view in [KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
+                if let Ok(games_key) = hklm.open_subkey_with_flags(r"SOFTWARE\GOG.com\Games", KEY_READ | view) {
+                    for subkey_name in games_key.enum_keys().flatten() {
+                        if let Ok(game_key) = games_key.open_subkey(subkey_name) {
+                            let is_dlc = game_key
+                                .get_value::<String, &str>("dependsOn")
+                                .is_ok_and(|value| !value.trim().is_empty());
+                            if is_dlc {
+                                continue;
+                            }
+                            if let Ok(path) = game_key.get_value::<String, &str>("path") {
+                                game_paths.push(path);
+                            }
+                        }
+                    }
+                }
+            }
+            roots.extend(detect_gog_roots_from_install_paths(&game_paths, &excluded));
+            roots
+        };
+        #[cfg(not(target_os = "windows"))]
+        let detected_gog: Vec<(String, Store)> = vec![];
+
         let mut checked = HashSet::<StrictPath>::new();
         let mut roots = vec![];
-        for (path, store) in [candidates, detected_steam, detected_epic].concat() {
+        for (path, store) in [candidates, detected_steam, detected_epic, detected_gog].concat() {
             let Ok(sp) = StrictPath::new(path).interpreted() else {
                 continue;
             };
@@ -2479,6 +2521,68 @@ fn detect_epic_roots_in(manifest_dir: &std::path::Path) -> Vec<(String, Store)> 
     }
 
     install_dirs.into_iter().map(|x| (x, Store::Epic)).collect()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_root_path(path: &StrictPath, excluded_dirs: &[StrictPath]) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let (drive, rest) = path.split_drive()?;
+    if drive.is_empty() || rest.is_empty() {
+        return None;
+    }
+
+    let rendered = path.render();
+    let rendered_lower = rendered.to_ascii_lowercase();
+    if excluded_dirs
+        .iter()
+        .any(|excluded| rendered_lower == excluded.render().to_ascii_lowercase())
+    {
+        return None;
+    }
+
+    Some(rendered)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_gog_galaxy_root_in(config_path: &StrictPath, excluded_dirs: &[StrictPath]) -> Option<(String, Store)> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GogGalaxyConfig {
+        library_path: Option<String>,
+    }
+
+    let content = config_path.read()?;
+    let config = serde_json::from_str::<GogGalaxyConfig>(&content).ok()?;
+    let path = StrictPath::new(config.library_path?);
+    let root = normalize_windows_root_path(&path, excluded_dirs)?;
+    Some((root, Store::GogGalaxy))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_gog_roots_from_install_paths(install_paths: &[String], excluded_dirs: &[StrictPath]) -> Vec<(String, Store)> {
+    let mut seen = HashSet::new();
+    let mut roots = vec![];
+
+    for raw in install_paths {
+        let install_path = StrictPath::new(raw);
+        if !install_path.is_absolute() {
+            continue;
+        }
+        let Some(parent) = install_path.parent() else {
+            continue;
+        };
+        let Some(root) = normalize_windows_root_path(&parent, excluded_dirs) else {
+            continue;
+        };
+        if seen.insert(root.to_ascii_lowercase()) {
+            roots.push((root, Store::Gog));
+        }
+    }
+
+    roots.sort_by_cached_key(|(path, _)| path.to_ascii_lowercase());
+    roots
 }
 
 #[cfg(test)]
@@ -4535,5 +4639,112 @@ customGames:
         toggled.toggle("game", &forward, None);
         assert!(!toggled.is_ignored("game", &forward, None));
         assert!(toggled.0.is_empty());
+    }
+
+    #[test]
+    fn detect_gog_roots_from_install_paths_normalizes_filters_and_deduplicates() {
+        let excluded = [
+            StrictPath::new("C:/Program Files (x86)"),
+            StrictPath::new("C:/Program Files"),
+            StrictPath::new("C:/Users/Alice"),
+        ];
+        let install_paths: Vec<String> = [
+            r"D:\GOG Games\Game 1",
+            r"d:\gog games\Game 2\",
+            r"D:\\GOG Games\\Game 2b",
+            r"E:/Offline GOG/Game 3/",
+            r"\\server\share\GOG Library\Game 4",
+            r"\\?\D:\Verbatim GOG\Game 4b",
+            r"C:\Program Files (x86)\GOG Galaxy\Games\Game 5",
+            r"C:\Users\Alice\GOG Games\Game 6",
+            r"D:\GOG Games\..\Other\Game",
+            r"D:\GOG Games\.\Game",
+            r"D:\GameDirectlyOnDrive",
+            r"\\server\share\GameDirectlyOnShare",
+            r"GOG Games\RelativeGame",
+            r".\RelativeGame",
+            r"~/GOG Games/Game",
+            r"D:DriveRelative\Game",
+            r"/unix/path/Game",
+            r"C:\Program Files (x86)\DirectGame",
+            r"C:\Program Files\DirectGame",
+            r"C:\\Program Files\\DirectGame",
+            r"C:\Users\Alice\DirectGame",
+            r"C:\Users\Alice\.\DirectGame",
+            r"C:\GOG Games\..\Users\Alice\DirectGame",
+            r"D:\GOG Games\.",
+            r"D:\GOG Games\..",
+            "",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        assert_eq!(
+            vec![
+                (r"\\server\share/GOG Library".to_string(), Store::Gog),
+                ("C:/Program Files (x86)/GOG Galaxy/Games".to_string(), Store::Gog),
+                ("C:/Users/Alice/GOG Games".to_string(), Store::Gog),
+                ("D:/GOG Games".to_string(), Store::Gog),
+                ("D:/Other".to_string(), Store::Gog),
+                ("D:/Verbatim GOG".to_string(), Store::Gog),
+                ("E:/Offline GOG".to_string(), Store::Gog),
+            ],
+            detect_gog_roots_from_install_paths(&install_paths, &excluded),
+        );
+    }
+
+    #[test]
+    fn detect_gog_galaxy_root_handles_valid_missing_malformed_and_invalid_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = StrictPath::from(tmp.path()).joined("config.json");
+        let excluded = [
+            StrictPath::new("C:/Program Files (x86)"),
+            StrictPath::new("C:/Program Files"),
+            StrictPath::new("C:/Users/Alice"),
+        ];
+
+        // Missing file.
+        assert_eq!(None, detect_gog_galaxy_root_in(&config_path, &excluded));
+
+        // Malformed, missing, null, empty, bare drive root, relative, and excluded directories.
+        for content in [
+            "{not json",
+            "{}",
+            r#"{"libraryPath":null}"#,
+            r#"{"libraryPath":"   "}"#,
+            r#"{"libraryPath":"D:"}"#,
+            r#"{"libraryPath":"D:\\"}"#,
+            r#"{"libraryPath":"D:Relative"}"#,
+            r#"{"libraryPath":"~/GOG Games"}"#,
+            r#"{"libraryPath":"C:\\Users\\Alice\\"}"#,
+            r#"{"libraryPath":"C:\\Users\\Alice\\."}"#,
+            r#"{"libraryPath":"C:\\\\Program Files\\\\"}"#,
+        ] {
+            config_path.write_with_content(content).unwrap();
+            assert_eq!(
+                None,
+                detect_gog_galaxy_root_in(&config_path, &excluded),
+                "expected None for {content}"
+            );
+        }
+
+        // Valid custom path with trailing backslash.
+        config_path
+            .write_with_content(r#"{"libraryPath":"D:\\GOG Games\\"}"#)
+            .unwrap();
+        assert_eq!(
+            Some(("D:/GOG Games".to_string(), Store::GogGalaxy)),
+            detect_gog_galaxy_root_in(&config_path, &excluded),
+        );
+
+        // Valid custom path with repeated separators is normalized cleanly.
+        config_path
+            .write_with_content(r#"{"libraryPath":"D:\\\\GOG Games\\\\Sub\\\\"}"#)
+            .unwrap();
+        assert_eq!(
+            Some(("D:/GOG Games/Sub".to_string(), Store::GogGalaxy)),
+            detect_gog_galaxy_root_in(&config_path, &excluded),
+        );
     }
 }

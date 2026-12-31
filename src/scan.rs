@@ -12,6 +12,7 @@ pub mod steam;
 pub mod title;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     sync::LazyLock,
 };
@@ -145,18 +146,59 @@ fn check_nonwindows_path(path: &str) -> &str {
     }
 }
 
-fn replace_leading_drive_c(path: &str, replacement: &str) -> String {
-    if let Some(rest) = path
-        .strip_prefix("C:/")
-        .or_else(|| path.strip_prefix("c:/"))
-        .or_else(|| path.strip_prefix(r"C:\"))
-        .or_else(|| path.strip_prefix(r"c:\"))
+trait CowStrExt<'a> {
+    fn replace_if_present(self, needle: &str, value: &str) -> Cow<'a, str>;
+    fn replace_with_if_present(self, needle: &str, value: impl FnOnce() -> String) -> Cow<'a, str>;
+    fn replace_leading_drive_c(self, replacement: &str) -> Cow<'a, str>;
+}
+
+impl<'a> CowStrExt<'a> for Cow<'a, str> {
+    fn replace_if_present(self, needle: &str, value: &str) -> Cow<'a, str> {
+        if self.contains(needle) {
+            Cow::Owned(self.replace(needle, value))
+        } else {
+            self
+        }
+    }
+
+    fn replace_with_if_present(self, needle: &str, value: impl FnOnce() -> String) -> Cow<'a, str> {
+        if self.contains(needle) {
+            Cow::Owned(self.replace(needle, &value()))
+        } else {
+            self
+        }
+    }
+
+    fn replace_leading_drive_c(self, replacement: &str) -> Cow<'a, str> {
+        if let Some(rest) = self
+            .strip_prefix("C:/")
+            .or_else(|| self.strip_prefix("c:/"))
+            .or_else(|| self.strip_prefix(r"C:\"))
+            .or_else(|| self.strip_prefix(r"c:\"))
+        {
+            Cow::Owned(format!("{replacement}/{rest}"))
+        } else if self.eq_ignore_ascii_case("C:") {
+            Cow::Owned(replacement.to_string())
+        } else {
+            self
+        }
+    }
+}
+
+fn push_unique_path(
+    paths: &mut Vec<(String, bool)>,
+    candidate: Cow<'_, str>,
+    case_sensitive: bool,
+    allow_placeholders: bool,
+) {
+    if !allow_placeholders && candidate.contains('<') {
+        return;
+    }
+    if !paths
+        .iter()
+        .any(|(existing, cs)| *cs == case_sensitive && existing == &*candidate)
     {
-        format!("{replacement}/{rest}")
-    } else if path.eq_ignore_ascii_case("C:") {
-        replacement.to_string()
-    } else {
-        path.to_string()
+        paths.push((candidate.into_owned(), case_sensitive));
     }
 }
 
@@ -172,41 +214,79 @@ pub fn parse_paths(
     steam_shortcut: Option<&SteamShortcut>,
     platform: Os,
 ) -> HashSet<(StrictPath, bool)> {
+    let manifest_dir_globbable = manifest_dir.globbable();
+    parse_paths_raw(
+        path,
+        data,
+        root,
+        install_dir,
+        full_install_dir,
+        ids,
+        None,
+        steam_shortcut,
+        platform,
+    )
+    .into_iter()
+    .map(|(p, c)| (StrictPath::relative(p, Some(manifest_dir_globbable.clone())), c))
+    .collect()
+}
+
+fn parse_paths_raw(
+    path: &str,
+    data: &GameFileEntry,
+    root: &Root,
+    install_dir: Option<impl AsRef<str>>,
+    full_install_dir: Option<&StrictPath>,
+    ids: &IdSet,
+    root_globbable: Option<&str>,
+    steam_shortcut: Option<&SteamShortcut>,
+    platform: Os,
+) -> Vec<(String, bool)> {
     use crate::resource::manifest::placeholder as p;
 
-    let mut paths = HashSet::new();
+    // Since STORE_USER_ID becomes `*`, we don't want to end up with an invalid `**`.
+    let path = Cow::Borrowed(path)
+        .replace_if_present(p::STORE_USER_ID_WILDCARD_PREFIX, p::STORE_USER_ID)
+        .replace_if_present(p::STORE_USER_ID_WILDCARD_SUFFIX, p::STORE_USER_ID);
+    let path: &str = &path;
+
+    let has_store_game_id = path.contains(p::STORE_GAME_ID);
+    let mut paths = Vec::new();
 
     macro_rules! add_path {
         ($path:expr) => {
-            paths.insert(($path, platform.is_case_sensitive()))
+            push_unique_path(&mut paths, $path, platform.is_case_sensitive(), has_store_game_id)
         };
     }
     macro_rules! add_path_insensitive {
         ($path:expr) => {
-            paths.insert(($path, false))
+            push_unique_path(&mut paths, $path, false, has_store_game_id)
         };
     }
 
-    // Since STORE_USER_ID becomes `*`, we don't want to end up with an invalid `**`.
-    let path = path
-        .replace(&format!("*{}", p::STORE_USER_ID), p::STORE_USER_ID)
-        .replace(&format!("{}*", p::STORE_USER_ID), p::STORE_USER_ID);
-
-    let install_dir = install_dir
-        .map(|x| globset::escape(x.as_ref()))
-        .unwrap_or(SKIP.to_string());
-    let full_install_dir = full_install_dir
-        .map(|x| x.globbable())
-        .unwrap_or_else(|| SKIP.to_string());
-
-    let root_globbable = if root.is_game_specific() {
-        // Pre-expansion, so still needs globbing
-        root.path().render().replace(p::GAME, &install_dir)
-    } else {
-        // Post-expansion, so no need for further globbing
-        root.path().globbable()
+    let install_dir: Cow<'_, str> = match install_dir {
+        Some(x) if path.contains(p::GAME) || path.contains(p::BASE) || root.is_game_specific() => {
+            Cow::Owned(globset::escape(x.as_ref()))
+        }
+        _ => Cow::Borrowed(SKIP),
     };
-    let manifest_dir_globbable = manifest_dir.globbable();
+    let full_install_dir: Cow<'_, str> = match full_install_dir {
+        Some(x) if path.contains(p::BASE) => Cow::Owned(x.globbable()),
+        _ => Cow::Borrowed(SKIP),
+    };
+
+    let root_globbable: Cow<'_, str> = match root_globbable {
+        Some(globbable) => Cow::Borrowed(globbable),
+        None => {
+            if root.is_game_specific() {
+                // Pre-expansion, so still needs globbing
+                Cow::Owned(root.path().render().replace(p::GAME, &install_dir))
+            } else {
+                // Post-expansion, so no need for further globbing
+                Cow::Owned(root.path().globbable())
+            }
+        }
+    };
 
     let data_dir = CommonPath::Data.get_globbable().unwrap_or(SKIP);
     let data_local_dir = CommonPath::DataLocal.get_globbable().unwrap_or(SKIP);
@@ -218,81 +298,62 @@ pub fn parse_paths(
     let saved_games_dir = CommonPath::SavedGames.get_globbable();
 
     add_path!(
-        path.replace(p::ROOT, &root_globbable)
-            .replace(p::GAME, &install_dir)
-            .replace(p::BASE, &full_install_dir)
-            .replace(p::HOME, home)
-            .replace(p::STORE_USER_ID, "*")
-            .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-            .replace(p::WIN_APP_DATA, check_windows_path(data_dir))
-            .replace(p::WIN_LOCAL_APP_DATA, check_windows_path(data_local_dir))
-            .replace(p::WIN_LOCAL_APP_DATA_LOW, check_windows_path(data_local_low_dir))
-            .replace(p::WIN_DOCUMENTS, check_windows_path(document_dir))
-            .replace(p::WIN_PUBLIC, check_windows_path(public_dir))
-            .replace(p::WIN_PROGRAM_DATA, check_windows_path("C:/ProgramData"))
-            .replace(p::WIN_DIR, check_windows_path("C:/Windows"))
-            .replace(p::XDG_DATA, check_nonwindows_path(data_dir))
-            .replace(p::XDG_CONFIG, check_nonwindows_path(config_dir))
+        Cow::Borrowed(path)
+            .replace_if_present(p::ROOT, &root_globbable)
+            .replace_if_present(p::GAME, &install_dir)
+            .replace_if_present(p::BASE, &full_install_dir)
+            .replace_if_present(p::HOME, home)
+            .replace_if_present(p::STORE_USER_ID, "*")
+            .replace_if_present(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
+            .replace_if_present(p::WIN_APP_DATA, check_windows_path(data_dir))
+            .replace_if_present(p::WIN_LOCAL_APP_DATA, check_windows_path(data_local_dir))
+            .replace_if_present(p::WIN_LOCAL_APP_DATA_LOW, check_windows_path(data_local_low_dir))
+            .replace_if_present(p::WIN_DOCUMENTS, check_windows_path(document_dir))
+            .replace_if_present(p::WIN_PUBLIC, check_windows_path(public_dir))
+            .replace_if_present(p::WIN_PROGRAM_DATA, check_windows_path("C:/ProgramData"))
+            .replace_if_present(p::WIN_DIR, check_windows_path("C:/Windows"))
+            .replace_if_present(p::XDG_DATA, check_nonwindows_path(data_dir))
+            .replace_if_present(p::XDG_CONFIG, check_nonwindows_path(config_dir))
     );
+
+    macro_rules! add_flatpak_xdg {
+        () => {
+            add_path!(
+                Cow::Borrowed(path)
+                    .replace_with_if_present(p::XDG_DATA, || format!("{}/../../data", root_globbable))
+                    .replace_with_if_present(p::XDG_CONFIG, || format!("{}/../../config", root_globbable))
+                    .replace_if_present(p::STORE_USER_ID, "*")
+                    .replace_if_present(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
+            );
+        };
+    }
 
     match root.store() {
         Store::Epic => {
             if Os::HOST == Os::Linux && root_globbable.ends_with(root::Epic::FLATPAK_SUFFIX) {
                 // Epic is installed via Flatpak.
-                add_path!(
-                    path.replace(
-                        p::XDG_DATA,
-                        check_nonwindows_path(&format!("{}/../../data", root_globbable)),
-                    )
-                    .replace(
-                        p::XDG_CONFIG,
-                        check_nonwindows_path(&format!("{}/../../config", root_globbable)),
-                    )
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                );
+                add_flatpak_xdg!();
             }
         }
         Store::Faugus => {
             if Os::HOST == Os::Linux && root_globbable.ends_with(root::Faugus::FLATPAK_SUFFIX) {
                 // Faugus is installed via Flatpak.
-                add_path!(
-                    path.replace(
-                        p::XDG_DATA,
-                        check_nonwindows_path(&format!("{}/../../data", root_globbable)),
-                    )
-                    .replace(
-                        p::XDG_CONFIG,
-                        check_nonwindows_path(&format!("{}/../../config", root_globbable)),
-                    )
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                );
+                add_flatpak_xdg!();
             }
         }
         Store::Gog => {
             if Os::HOST == Os::Linux {
                 add_path!(
-                    path.replace(p::GAME, &format!("{install_dir}/game"))
-                        .replace(p::BASE, &format!("{}/{}/game", root_globbable, install_dir))
+                    Cow::Borrowed(path)
+                        .replace_with_if_present(p::GAME, || format!("{install_dir}/game"))
+                        .replace_with_if_present(p::BASE, || format!("{}/{}/game", root_globbable, install_dir))
                 );
             }
         }
         Store::Heroic => {
             if Os::HOST == Os::Linux && root_globbable.ends_with(root::Heroic::FLATPAK_SUFFIX) {
                 // Heroic is installed via Flatpak.
-                add_path!(
-                    path.replace(
-                        p::XDG_DATA,
-                        check_nonwindows_path(&format!("{}/../../data", root_globbable)),
-                    )
-                    .replace(
-                        p::XDG_CONFIG,
-                        check_nonwindows_path(&format!("{}/../../config", root_globbable)),
-                    )
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                );
+                add_flatpak_xdg!();
             }
         }
         Store::Lutris => {
@@ -301,18 +362,7 @@ pub fn parse_paths(
                     || root_globbable.ends_with(root::Lutris::FLATPAK_SUFFIX_CONFIG))
             {
                 // Lutris is installed via Flatpak.
-                add_path!(
-                    path.replace(
-                        p::XDG_DATA,
-                        check_nonwindows_path(&format!("{}/../../data", root_globbable)),
-                    )
-                    .replace(
-                        p::XDG_CONFIG,
-                        check_nonwindows_path(&format!("{}/../../config", root_globbable)),
-                    )
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                );
+                add_flatpak_xdg!();
             }
         }
         Store::Steam => {
@@ -320,66 +370,73 @@ pub fn parse_paths(
                 && let Some(start_dir) = &steam_shortcut.start_dir
                 && start_dir.interpret().is_ok()
             {
-                add_path!(path.replace(p::BASE, &start_dir.globbable()));
+                add_path!(Cow::Borrowed(path).replace_with_if_present(p::BASE, || start_dir.globbable()));
             }
 
             if Os::HOST == Os::Linux {
                 if root_globbable.ends_with(root::Steam::FLATPAK_SUFFIX) {
                     // Steam is installed via Flatpak.
                     add_path!(
-                        path.replace(p::STORE_USER_ID, "*")
-                            .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                            .replace(p::XDG_DATA, &format!("{}/../../.local/share", root_globbable))
-                            .replace(p::XDG_CONFIG, &format!("{}/../../.config", root_globbable))
+                        Cow::Borrowed(path)
+                            .replace_if_present(p::STORE_USER_ID, "*")
+                            .replace_if_present(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
+                            .replace_with_if_present(p::XDG_DATA, || format!("{}/../../.local/share", root_globbable))
+                            .replace_with_if_present(p::XDG_CONFIG, || format!("{}/../../.config", root_globbable))
                     );
                 }
 
                 for id in ids.steam(steam_shortcut.map(|x| x.id)) {
                     let prefix = format!("{}/{}/drive_c", root_globbable, steam::compatdata_subpath(id));
-                    let path2 = replace_leading_drive_c(&path, &prefix)
-                        .replace(p::ROOT, &root_globbable)
-                        .replace(p::GAME, &install_dir)
-                        .replace(p::BASE, &full_install_dir)
-                        .replace(p::HOME, &format!("{prefix}/users/steamuser"))
-                        .replace(p::STORE_USER_ID, "*")
-                        .replace(p::OS_USER_NAME, "steamuser")
-                        .replace(p::WIN_PUBLIC, &format!("{prefix}/users/Public"))
-                        .replace(p::WIN_PROGRAM_DATA, &format!("{prefix}/ProgramData"))
-                        .replace(p::WIN_DIR, &format!("{prefix}/windows"))
-                        .replace(p::XDG_DATA, check_nonwindows_path(data_dir))
-                        .replace(p::XDG_CONFIG, check_nonwindows_path(config_dir));
+                    let path2 = Cow::Borrowed(path)
+                        .replace_leading_drive_c(&prefix)
+                        .replace_if_present(p::ROOT, &root_globbable)
+                        .replace_if_present(p::GAME, &install_dir)
+                        .replace_if_present(p::BASE, &full_install_dir)
+                        .replace_with_if_present(p::HOME, || format!("{prefix}/users/steamuser"))
+                        .replace_if_present(p::STORE_USER_ID, "*")
+                        .replace_if_present(p::OS_USER_NAME, "steamuser")
+                        .replace_with_if_present(p::WIN_PUBLIC, || format!("{prefix}/users/Public"))
+                        .replace_with_if_present(p::WIN_PROGRAM_DATA, || format!("{prefix}/ProgramData"))
+                        .replace_with_if_present(p::WIN_DIR, || format!("{prefix}/windows"))
+                        .replace_if_present(p::XDG_DATA, check_nonwindows_path(data_dir))
+                        .replace_if_present(p::XDG_CONFIG, check_nonwindows_path(config_dir));
+
                     add_path_insensitive!(
-                        path2
-                            .replace(p::WIN_DOCUMENTS, &format!("{prefix}/users/steamuser/Documents"))
-                            .replace(p::WIN_APP_DATA, &format!("{prefix}/users/steamuser/AppData/Roaming"))
-                            .replace(
-                                p::WIN_LOCAL_APP_DATA,
-                                &format!("{prefix}/users/steamuser/AppData/Local")
-                            )
-                            .replace(
-                                p::WIN_LOCAL_APP_DATA_LOW,
-                                &format!("{prefix}/users/steamuser/AppData/LocalLow")
-                            )
+                        Cow::Borrowed(&*path2)
+                            .replace_with_if_present(p::WIN_DOCUMENTS, || format!("{prefix}/users/steamuser/Documents"))
+                            .replace_with_if_present(p::WIN_APP_DATA, || {
+                                format!("{prefix}/users/steamuser/AppData/Roaming")
+                            })
+                            .replace_with_if_present(p::WIN_LOCAL_APP_DATA, || {
+                                format!("{prefix}/users/steamuser/AppData/Local")
+                            })
+                            .replace_with_if_present(p::WIN_LOCAL_APP_DATA_LOW, || {
+                                format!("{prefix}/users/steamuser/AppData/LocalLow")
+                            })
                     );
                     add_path_insensitive!(
                         path2
-                            .replace(p::WIN_DOCUMENTS, &format!("{prefix}/users/steamuser/My Documents"))
-                            .replace(p::WIN_APP_DATA, &format!("{prefix}/users/steamuser/Application Data"))
-                            .replace(
-                                p::WIN_LOCAL_APP_DATA,
-                                &format!("{prefix}/users/steamuser/Local Settings/Application Data"),
-                            )
+                            .replace_with_if_present(p::WIN_DOCUMENTS, || {
+                                format!("{prefix}/users/steamuser/My Documents")
+                            })
+                            .replace_with_if_present(p::WIN_APP_DATA, || {
+                                format!("{prefix}/users/steamuser/Application Data")
+                            })
+                            .replace_with_if_present(p::WIN_LOCAL_APP_DATA, || {
+                                format!("{prefix}/users/steamuser/Local Settings/Application Data")
+                            })
                     );
 
                     if data.when.iter().any(|x| x.store == Some(Store::Uplay)) {
                         let ubisoft = format!("{prefix}/Program Files (x86)/Ubisoft/Ubisoft Game Launcher");
                         add_path!(
-                            replace_leading_drive_c(&path, &prefix)
-                                .replace(p::ROOT, &ubisoft)
-                                .replace(p::GAME, &install_dir)
-                                .replace(p::BASE, &format!("{}/{}", ubisoft, install_dir))
-                                .replace(p::STORE_USER_ID, "*")
-                                .replace(p::OS_USER_NAME, "steamuser")
+                            Cow::Borrowed(path)
+                                .replace_leading_drive_c(&prefix)
+                                .replace_if_present(p::ROOT, &ubisoft)
+                                .replace_if_present(p::GAME, &install_dir)
+                                .replace_with_if_present(p::BASE, || format!("{}/{}", ubisoft, install_dir))
+                                .replace_if_present(p::STORE_USER_ID, "*")
+                                .replace_if_present(p::OS_USER_NAME, "steamuser")
                         );
                     }
                 }
@@ -387,95 +444,100 @@ pub fn parse_paths(
         }
         Store::OtherHome => {
             add_path!(
-                path.replace(p::ROOT, &root_globbable)
-                    .replace(p::GAME, &install_dir)
-                    .replace(p::BASE, &format!("{}/{}", root_globbable, install_dir))
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                    .replace(p::WIN_APP_DATA, check_windows_path("<home>/AppData/Roaming"))
-                    .replace(p::WIN_LOCAL_APP_DATA, check_windows_path("<home>/AppData/Local"))
-                    .replace(p::WIN_LOCAL_APP_DATA_LOW, check_windows_path("<home>/AppData/LocalLow"))
-                    .replace(p::WIN_DOCUMENTS, check_windows_path("<home>/Documents"))
-                    .replace(p::WIN_PUBLIC, check_windows_path(public_dir))
-                    .replace(p::WIN_PROGRAM_DATA, check_windows_path("C:/ProgramData"))
-                    .replace(p::WIN_DIR, check_windows_path("C:/Windows"))
-                    .replace(p::XDG_DATA, check_nonwindows_path("<home>/.local/share"))
-                    .replace(p::XDG_CONFIG, check_nonwindows_path("<home>/.config"))
-                    .replace(p::HOME, &root_globbable)
+                Cow::Borrowed(path)
+                    .replace_if_present(p::ROOT, &root_globbable)
+                    .replace_if_present(p::GAME, &install_dir)
+                    .replace_with_if_present(p::BASE, || format!("{}/{}", root_globbable, install_dir))
+                    .replace_if_present(p::STORE_USER_ID, "*")
+                    .replace_if_present(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
+                    .replace_if_present(p::WIN_APP_DATA, check_windows_path("<home>/AppData/Roaming"))
+                    .replace_if_present(p::WIN_LOCAL_APP_DATA, check_windows_path("<home>/AppData/Local"))
+                    .replace_if_present(p::WIN_LOCAL_APP_DATA_LOW, check_windows_path("<home>/AppData/LocalLow"))
+                    .replace_if_present(p::WIN_DOCUMENTS, check_windows_path("<home>/Documents"))
+                    .replace_if_present(p::WIN_PUBLIC, check_windows_path(public_dir))
+                    .replace_if_present(p::WIN_PROGRAM_DATA, check_windows_path("C:/ProgramData"))
+                    .replace_if_present(p::WIN_DIR, check_windows_path("C:/Windows"))
+                    .replace_if_present(p::XDG_DATA, check_nonwindows_path("<home>/.local/share"))
+                    .replace_if_present(p::XDG_CONFIG, check_nonwindows_path("<home>/.config"))
+                    .replace_if_present(p::HOME, &root_globbable)
             );
         }
         Store::OtherWine => {
             let prefix = format!("{}/drive_*", root_globbable);
             let drive_c = format!("{}/drive_c", root_globbable);
-            let path2 = replace_leading_drive_c(&path, &drive_c)
-                .replace(p::ROOT, &root_globbable)
-                .replace(p::GAME, &install_dir)
-                .replace(p::BASE, &format!("{}/{}", root_globbable, install_dir))
-                .replace(p::HOME, &format!("{prefix}/users/*"))
-                .replace(p::STORE_USER_ID, "*")
-                .replace(p::OS_USER_NAME, "*")
-                .replace(p::WIN_PUBLIC, &format!("{prefix}/users/Public"))
-                .replace(p::WIN_PROGRAM_DATA, &format!("{prefix}/ProgramData"))
-                .replace(p::WIN_DIR, &format!("{prefix}/windows"))
-                .replace(p::XDG_DATA, check_nonwindows_path(data_dir))
-                .replace(p::XDG_CONFIG, check_nonwindows_path(config_dir));
+            let path2 = Cow::Borrowed(path)
+                .replace_leading_drive_c(&drive_c)
+                .replace_if_present(p::ROOT, &root_globbable)
+                .replace_if_present(p::GAME, &install_dir)
+                .replace_with_if_present(p::BASE, || format!("{}/{}", root_globbable, install_dir))
+                .replace_with_if_present(p::HOME, || format!("{prefix}/users/*"))
+                .replace_if_present(p::STORE_USER_ID, "*")
+                .replace_if_present(p::OS_USER_NAME, "*")
+                .replace_with_if_present(p::WIN_PUBLIC, || format!("{prefix}/users/Public"))
+                .replace_with_if_present(p::WIN_PROGRAM_DATA, || format!("{prefix}/ProgramData"))
+                .replace_with_if_present(p::WIN_DIR, || format!("{prefix}/windows"))
+                .replace_if_present(p::XDG_DATA, check_nonwindows_path(data_dir))
+                .replace_if_present(p::XDG_CONFIG, check_nonwindows_path(config_dir));
 
             add_path_insensitive!(
-                path2
-                    .replace(p::WIN_DOCUMENTS, &format!("{prefix}/users/*/Documents"))
-                    .replace(p::WIN_APP_DATA, &format!("{prefix}/users/*/AppData/Roaming"))
-                    .replace(p::WIN_LOCAL_APP_DATA, &format!("{prefix}/users/*/AppData/Local"))
-                    .replace(p::WIN_LOCAL_APP_DATA_LOW, &format!("{prefix}/users/*/AppData/LocalLow"))
+                Cow::Borrowed(&*path2)
+                    .replace_with_if_present(p::WIN_DOCUMENTS, || format!("{prefix}/users/*/Documents"))
+                    .replace_with_if_present(p::WIN_APP_DATA, || format!("{prefix}/users/*/AppData/Roaming"))
+                    .replace_with_if_present(p::WIN_LOCAL_APP_DATA, || format!("{prefix}/users/*/AppData/Local"))
+                    .replace_with_if_present(p::WIN_LOCAL_APP_DATA_LOW, || {
+                        format!("{prefix}/users/*/AppData/LocalLow")
+                    })
             );
             add_path_insensitive!(
                 path2
-                    .replace(p::WIN_DOCUMENTS, &format!("{prefix}/users/*/My Documents"))
-                    .replace(p::WIN_APP_DATA, &format!("{prefix}/users/*/Application Data"))
-                    .replace(
-                        p::WIN_LOCAL_APP_DATA,
-                        &format!("{prefix}/users/*/Local Settings/Application Data"),
-                    )
+                    .replace_with_if_present(p::WIN_DOCUMENTS, || format!("{prefix}/users/*/My Documents"))
+                    .replace_with_if_present(p::WIN_APP_DATA, || format!("{prefix}/users/*/Application Data"))
+                    .replace_with_if_present(p::WIN_LOCAL_APP_DATA, || {
+                        format!("{prefix}/users/*/Local Settings/Application Data")
+                    })
             );
         }
         Store::OtherWindows => {
             add_path!(
-                path.replace(p::HOME, &format!("{}/Users/*", root_globbable))
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, "*")
-                    .replace(p::WIN_APP_DATA, &format!("{}/Users/*/AppData/Roaming", root_globbable))
-                    .replace(
-                        p::WIN_LOCAL_APP_DATA,
-                        &format!("{}/Users/*/AppData/Local", root_globbable),
-                    )
-                    .replace(
-                        p::WIN_LOCAL_APP_DATA_LOW,
-                        &format!("{}/Users/*/AppData/LocalLow", root_globbable),
-                    )
-                    .replace(p::WIN_DOCUMENTS, &format!("{}/Users/*/Documents", root_globbable))
-                    .replace(p::WIN_PUBLIC, &format!("{}/Users/Public", root_globbable))
-                    .replace(p::WIN_PROGRAM_DATA, &format!("{}/ProgramData", root_globbable))
-                    .replace(p::WIN_DIR, &format!("{}/Windows", root_globbable))
+                Cow::Borrowed(path)
+                    .replace_with_if_present(p::HOME, || format!("{}/Users/*", root_globbable))
+                    .replace_if_present(p::STORE_USER_ID, "*")
+                    .replace_if_present(p::OS_USER_NAME, "*")
+                    .replace_with_if_present(p::WIN_APP_DATA, || {
+                        format!("{}/Users/*/AppData/Roaming", root_globbable)
+                    })
+                    .replace_with_if_present(p::WIN_LOCAL_APP_DATA, || {
+                        format!("{}/Users/*/AppData/Local", root_globbable)
+                    })
+                    .replace_with_if_present(p::WIN_LOCAL_APP_DATA_LOW, || {
+                        format!("{}/Users/*/AppData/LocalLow", root_globbable)
+                    })
+                    .replace_with_if_present(p::WIN_DOCUMENTS, || format!("{}/Users/*/Documents", root_globbable))
+                    .replace_with_if_present(p::WIN_PUBLIC, || format!("{}/Users/Public", root_globbable))
+                    .replace_with_if_present(p::WIN_PROGRAM_DATA, || format!("{}/ProgramData", root_globbable))
+                    .replace_with_if_present(p::WIN_DIR, || format!("{}/Windows", root_globbable))
             );
         }
         Store::OtherLinux => {
             add_path!(
-                path.replace(p::HOME, &format!("{}/home/*", root_globbable))
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, "*")
-                    .replace(p::XDG_DATA, &format!("{}/home/*/.local/share", root_globbable))
-                    .replace(p::XDG_CONFIG, &format!("{}/home/*/.config", root_globbable))
+                Cow::Borrowed(path)
+                    .replace_with_if_present(p::HOME, || format!("{}/home/*", root_globbable))
+                    .replace_if_present(p::STORE_USER_ID, "*")
+                    .replace_if_present(p::OS_USER_NAME, "*")
+                    .replace_with_if_present(p::XDG_DATA, || format!("{}/home/*/.local/share", root_globbable))
+                    .replace_with_if_present(p::XDG_CONFIG, || format!("{}/home/*/.config", root_globbable))
             );
         }
         Store::OtherMac => {
             add_path!(
-                path.replace(p::HOME, &format!("{}/Users/*", root_globbable))
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, "*")
-                    .replace(p::XDG_DATA, &format!("{}/Users/*/Library", root_globbable))
-                    .replace(
-                        p::XDG_CONFIG,
-                        &format!("{}/Users/*/Library/Preferences", root_globbable),
-                    )
+                Cow::Borrowed(path)
+                    .replace_with_if_present(p::HOME, || format!("{}/Users/*", root_globbable))
+                    .replace_if_present(p::STORE_USER_ID, "*")
+                    .replace_if_present(p::OS_USER_NAME, "*")
+                    .replace_with_if_present(p::XDG_DATA, || format!("{}/Users/*/Library", root_globbable))
+                    .replace_with_if_present(p::XDG_CONFIG, || {
+                        format!("{}/Users/*/Library/Preferences", root_globbable)
+                    })
             );
         }
         Store::Ea
@@ -489,83 +551,112 @@ pub fn parse_paths(
     }
 
     if Os::HOST == Os::Windows {
-        if let Some(saved_games_dir) = saved_games_dir {
-            add_path!(
-                path.replace(p::GAME, &install_dir)
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                    .replace("<home>/Saved Games/", &format!("{saved_games_dir}/"))
-                    .replace("<home>\\Saved Games\\", &format!("{saved_games_dir}/"))
-                    .replace(p::HOME, home)
-            );
+        if let Some(saved_games_dir) = saved_games_dir
+            && let Some(rest) = path
+                .strip_prefix(p::HOME)
+                .and_then(|rest| rest.strip_prefix(['/', '\\']))
+                .and_then(|rest| {
+                    rest.get(.."Saved Games".len())
+                        .filter(|prefix| prefix.eq_ignore_ascii_case("Saved Games"))
+                        .map(|_| &rest["Saved Games".len()..])
+                })
+                .filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+        {
+            let replaced = match rest.strip_prefix(['/', '\\']) {
+                Some(sub) => {
+                    let sub = Cow::Borrowed(sub)
+                        .replace_if_present(p::GAME, &install_dir)
+                        .replace_if_present(p::STORE_USER_ID, "*")
+                        .replace_if_present(p::OS_USER_NAME, &crate::prelude::OS_USERNAME);
+                    Cow::Owned(format!("{saved_games_dir}/{sub}"))
+                }
+                None => Cow::Borrowed(saved_games_dir),
+            };
+            add_path!(replaced);
         }
 
-        static VIRTUALIZED: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"^C:[\\/](Program Files|Program Files \(x86\)|Windows|ProgramData)[\\/]"#).unwrap()
-        });
-        let expanded: HashSet<_> = paths
-            .iter()
-            .filter_map(
-                |(p, c)| match VIRTUALIZED.replace(p, format!("{}/VirtualStore/${{1}}/", data_local_dir)) {
-                    std::borrow::Cow::Borrowed(_) => None,
-                    std::borrow::Cow::Owned(p) => Some((p, *c)),
-                },
-            )
-            .collect();
-        paths.extend(expanded);
+        if !paths.is_empty() {
+            static VIRTUALIZED: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r#"^C:[\\/](Program Files|Program Files \(x86\)|Windows|ProgramData)[\\/]"#).unwrap()
+            });
+            let virtual_prefix = format!("{data_local_dir}/VirtualStore/${{1}}/");
+            let expanded: Vec<_> = paths
+                .iter()
+                .filter_map(|(p, c)| match VIRTUALIZED.replace(p, virtual_prefix.as_str()) {
+                    Cow::Borrowed(_) => None,
+                    Cow::Owned(p) => Some((p, *c)),
+                })
+                .collect();
+            for (p, c) in expanded {
+                push_unique_path(&mut paths, Cow::Owned(p), c, has_store_game_id);
+            }
+        }
     } else {
         if Os::HOST == Os::Linux {
             // Default XDG paths, in case we're in a Flatpak context.
             add_path!(
-                path.replace(p::GAME, &install_dir)
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
-                    .replace(p::XDG_DATA, "<home>/.local/share")
-                    .replace(p::XDG_CONFIG, "<home>/.config")
-                    .replace(p::HOME, home)
+                Cow::Borrowed(path)
+                    .replace_if_present(p::GAME, &install_dir)
+                    .replace_if_present(p::STORE_USER_ID, "*")
+                    .replace_if_present(p::OS_USER_NAME, &crate::prelude::OS_USERNAME)
+                    .replace_if_present(p::XDG_DATA, "<home>/.local/share")
+                    .replace_if_present(p::XDG_CONFIG, "<home>/.config")
+                    .replace_if_present(p::HOME, home)
             );
         }
 
         if let Some(flatpak_id) = ids.flatpak.as_ref() {
             add_path!(
-                path.replace(p::HOME, home)
-                    .replace(p::STORE_USER_ID, "*")
-                    .replace(p::OS_USER_NAME, "*")
-                    .replace(p::XDG_DATA, &format!("{home}/.var/app/{flatpak_id}/data"))
-                    .replace(p::XDG_CONFIG, &format!("{home}/.var/app/{flatpak_id}/config"))
+                Cow::Borrowed(path)
+                    .replace_if_present(p::HOME, home)
+                    .replace_if_present(p::STORE_USER_ID, "*")
+                    .replace_if_present(p::OS_USER_NAME, "*")
+                    .replace_with_if_present(p::XDG_DATA, || format!("{home}/.var/app/{flatpak_id}/data"))
+                    .replace_with_if_present(p::XDG_CONFIG, || format!("{home}/.var/app/{flatpak_id}/config"))
             );
 
             if root.store() == Store::OtherHome {
                 let home = &root_globbable;
                 add_path!(
-                    path.replace(p::HOME, home)
-                        .replace(p::STORE_USER_ID, "*")
-                        .replace(p::OS_USER_NAME, "*")
-                        .replace(p::XDG_DATA, &format!("{home}/.var/app/{flatpak_id}/data"))
-                        .replace(p::XDG_CONFIG, &format!("{home}/.var/app/{flatpak_id}/config"))
+                    Cow::Borrowed(path)
+                        .replace_if_present(p::HOME, home)
+                        .replace_if_present(p::STORE_USER_ID, "*")
+                        .replace_if_present(p::OS_USER_NAME, "*")
+                        .replace_with_if_present(p::XDG_DATA, || format!("{home}/.var/app/{flatpak_id}/data"))
+                        .replace_with_if_present(p::XDG_CONFIG, || format!("{home}/.var/app/{flatpak_id}/config"))
                 );
             }
         }
     }
 
-    let paths = if path.contains(p::STORE_GAME_ID) {
-        let mut expanded = HashSet::new();
+    if has_store_game_id {
+        let mut expanded = Vec::new();
 
         for (p, c) in paths {
             match root.store() {
                 Store::Gog | Store::GogGalaxy => {
                     for id in ids.gog() {
-                        expanded.insert((p.replace(p::STORE_GAME_ID, &id.to_string()), c));
+                        push_unique_path(
+                            &mut expanded,
+                            Cow::Owned(p.replace(p::STORE_GAME_ID, &id.to_string())),
+                            c,
+                            false,
+                        );
                     }
                 }
                 Store::Lutris => {
                     if let Some(id) = ids.lutris.as_ref() {
-                        expanded.insert((p.replace(p::STORE_GAME_ID, id), c));
+                        push_unique_path(&mut expanded, Cow::Owned(p.replace(p::STORE_GAME_ID, id)), c, false);
                     }
                 }
                 Store::Steam => {
                     for id in ids.steam(steam_shortcut.map(|x| x.id)) {
-                        expanded.insert((p.replace(p::STORE_GAME_ID, &id.to_string()), c));
+                        push_unique_path(
+                            &mut expanded,
+                            Cow::Owned(p.replace(p::STORE_GAME_ID, &id.to_string())),
+                            c,
+                            false,
+                        );
                     }
                 }
                 _ => continue,
@@ -575,14 +666,7 @@ pub fn parse_paths(
         expanded
     } else {
         paths
-    };
-
-    paths
-        .into_iter()
-        // This excludes `SKIP` and any other unmatched placeholders.
-        .filter(|(p, _)| !p.contains('<'))
-        .map(|(p, c)| (StrictPath::relative(p, Some(manifest_dir_globbable.clone())), c))
-        .collect()
+    }
 }
 
 pub fn scan_game_for_backup(
@@ -618,8 +702,8 @@ pub fn scan_game_for_backup(
     let mut path_tags = HashMap::<StrictPath, BTreeSet<Tag>>::new();
 
     // Add a dummy root for checking paths without `<root>`.
-    let mut roots_to_check: Vec<Root> = vec![Root::new(SKIP, Store::Other)];
-    roots_to_check.extend(roots.iter().cloned());
+    let dummy_root = Root::new(SKIP, Store::Other);
+    let mut prefix_roots: Vec<Root> = Vec::new();
 
     let manifest_dir_globbable = manifest_dir.globbable();
     let all_ids = game.all_ids();
@@ -630,7 +714,7 @@ pub fn scan_game_for_backup(
             continue;
         }
         scan_game_for_backup_add_prefix(
-            &mut roots_to_check,
+            &mut prefix_roots,
             &mut paths_to_check,
             &StrictPath::new(wp),
             !game.registry.is_empty(),
@@ -640,14 +724,14 @@ pub fn scan_game_for_backup(
         // We can add this for Wine prefixes from the CLI because they're
         // typically going to be used for only one or a few games at a time.
         // For other Wine roots, it would trigger for every game.
-        scan_game_for_backup_add_prefix(&mut roots_to_check, &mut paths_to_check, wp, !game.registry.is_empty());
+        scan_game_for_backup_add_prefix(&mut prefix_roots, &mut paths_to_check, wp, !game.registry.is_empty());
     }
     for root in roots {
         for game_info in launchers.get_game(root, name) {
             for candidate in game_info.prefix_candidates() {
                 if game_info.prefix.as_ref() == Some(&candidate) || candidate.exists() {
                     scan_game_for_backup_add_prefix(
-                        &mut roots_to_check,
+                        &mut prefix_roots,
                         &mut paths_to_check,
                         &candidate,
                         !game.registry.is_empty(),
@@ -657,12 +741,16 @@ pub fn scan_game_for_backup(
         }
     }
 
-    for root in roots_to_check {
+    for root in std::iter::once(&dummy_root)
+        .chain(roots.iter())
+        .chain(prefix_roots.iter())
+    {
         log::trace!("[{name}] adding candidates from root: {:?}", root,);
         if root.path().raw().trim().is_empty() {
             continue;
         }
         let root_globbable = root.path().globbable();
+        let precomputed_root_globbable = (!root.is_game_specific()).then_some(root_globbable.as_str());
 
         for (raw_path, path_data) in &game.files {
             log::trace!("[{name}] parsing candidates from: {}", raw_path);
@@ -670,8 +758,19 @@ pub fn scan_game_for_backup(
                 continue;
             }
 
-            let mut candidates = HashSet::new();
-            let mut launcher_entries = launchers.get_game(&root, name).peekable();
+            let mut candidates = Vec::new();
+            let mut extend_candidates = |parsed: Vec<(String, bool)>| {
+                if candidates.is_empty() {
+                    candidates = parsed;
+                } else {
+                    for item in parsed {
+                        if !candidates.contains(&item) {
+                            candidates.push(item);
+                        }
+                    }
+                }
+            };
+            let mut launcher_entries = launchers.get_game(root, name).peekable();
 
             if launcher_entries.peek().is_none() {
                 let platform = Os::HOST;
@@ -680,14 +779,14 @@ pub fn scan_game_for_backup(
 
                 for install_dir in install_dirs {
                     log::trace!("[{name}] parsing candidates with install dir: {}", install_dir);
-                    candidates.extend(parse_paths(
+                    extend_candidates(parse_paths_raw(
                         raw_path,
                         path_data,
-                        &root,
+                        root,
                         Some(install_dir),
                         full_install_dir,
                         &all_ids,
-                        manifest_dir,
+                        precomputed_root_globbable,
                         steam_shortcut,
                         platform,
                     ));
@@ -699,14 +798,14 @@ pub fn scan_game_for_backup(
                     let full_install_dir = launcher_entry.install_dir.as_ref();
                     let install_dir = full_install_dir.and_then(|x| root.path().suffix_for(x));
 
-                    candidates.extend(parse_paths(
+                    extend_candidates(parse_paths_raw(
                         raw_path,
                         path_data,
-                        &root,
+                        root,
                         install_dir.as_ref(),
                         full_install_dir,
                         &all_ids,
-                        manifest_dir,
+                        precomputed_root_globbable,
                         steam_shortcut,
                         platform,
                     ));
@@ -714,12 +813,11 @@ pub fn scan_game_for_backup(
             }
 
             for (candidate, case_sensitive) in candidates {
-                log::trace!("[{name}] parsed candidate: {candidate:?}");
-                if root.store() == Store::Steam
-                    && !steam_index.may_have_compatdata_path(&root_globbable, candidate.raw())
-                {
+                if root.store() == Store::Steam && !steam_index.may_have_compatdata_path(&root_globbable, &candidate) {
                     continue;
                 }
+                let candidate = StrictPath::relative(candidate, Some(manifest_dir_globbable.clone()));
+                log::trace!("[{name}] parsed candidate: {candidate:?}");
                 if !path_data.tags.is_empty() {
                     path_tags
                         .entry(candidate.clone())
@@ -3348,6 +3446,8 @@ mod tests {
         let entry = GameFileEntry::default();
 
         if let Some(saved_games) = CommonPath::SavedGames.get_globbable() {
+            let home = CommonPath::Home.get_globbable().unwrap();
+
             let forward = parsed_raw(parse_paths(
                 "<home>/Saved Games/MyGame/save.dat",
                 &entry,
@@ -3359,6 +3459,7 @@ mod tests {
                 None,
                 Os::Windows,
             ));
+            assert!(forward.contains(&(format!("{home}/Saved Games/MyGame/save.dat"), false)));
             assert!(forward.contains(&(format!("{saved_games}/MyGame/save.dat"), false)));
 
             let backward = parsed_raw(parse_paths(
@@ -3372,7 +3473,54 @@ mod tests {
                 None,
                 Os::Windows,
             ));
+            assert!(backward.contains(&(format!("{home}\\Saved Games\\MyGame\\save.dat"), false)));
             assert!(backward.contains(&(format!("{saved_games}/MyGame\\save.dat"), false)));
+
+            let lowercase = parsed_raw(parse_paths(
+                "<home>/saved games/MyGame/save.dat",
+                &entry,
+                &root,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ));
+            assert!(lowercase.contains(&(format!("{home}/saved games/MyGame/save.dat"), false)));
+            assert!(lowercase.contains(&(format!("{saved_games}/MyGame/save.dat"), false)));
+
+            for (exact, expected_home) in [
+                ("<home>/Saved Games", format!("{home}/Saved Games")),
+                ("<home>\\Saved Games", format!("{home}\\Saved Games")),
+            ] {
+                let parsed = parsed_raw(parse_paths(
+                    exact,
+                    &entry,
+                    &root,
+                    Some("MyGame"),
+                    None,
+                    &ids,
+                    &manifest_dir,
+                    None,
+                    Os::Windows,
+                ));
+                assert!(parsed.contains(&(expected_home, false)));
+                assert!(parsed.contains(&(saved_games.to_string(), false)));
+            }
+
+            let sibling = parsed_raw(parse_paths(
+                "<home>/Saved Games 2/MyGame/save.dat",
+                &entry,
+                &root,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Windows,
+            ));
+            assert!(!sibling.iter().any(|(p, _)| p.starts_with(&format!("{saved_games}/"))));
         }
 
         let data_local = CommonPath::DataLocal.get_globbable().unwrap();
@@ -3477,6 +3625,7 @@ mod tests {
         let ids = game.all_ids();
 
         for (suffix, store) in [
+            (root::Epic::FLATPAK_SUFFIX, Store::Epic),
             (root::Faugus::FLATPAK_SUFFIX, Store::Faugus),
             (root::Heroic::FLATPAK_SUFFIX, Store::Heroic),
             (root::Lutris::FLATPAK_SUFFIX_DATA, Store::Lutris),
@@ -3855,6 +4004,200 @@ mod tests {
                 Os::Windows,
             ))
         );
+    }
+
+    #[test]
+    fn parse_paths_other_os_and_home_roots() {
+        let manifest_dir = StrictPath::new("/manifest");
+        let game = Game::default();
+        let ids = game.all_ids();
+        let entry = GameFileEntry::default();
+
+        let other_home = Root::new("/alt-home", Store::OtherHome);
+        assert!(
+            parsed_raw(parse_paths(
+                "<home>/save.dat",
+                &entry,
+                &other_home,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Linux,
+            ))
+            .contains(&(s("/alt-home/save.dat"), true))
+        );
+        assert!(
+            parsed_raw(parse_paths(
+                "<base>/save.dat",
+                &entry,
+                &other_home,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Linux,
+            ))
+            .contains(&(s("/alt-home/MyGame/save.dat"), true))
+        );
+        if Os::HOST == Os::Windows {
+            assert!(
+                parsed_raw(parse_paths(
+                    "<winAppData>/save.dat",
+                    &entry,
+                    &other_home,
+                    Some("MyGame"),
+                    None,
+                    &ids,
+                    &manifest_dir,
+                    None,
+                    Os::Windows,
+                ))
+                .contains(&(s("/alt-home/AppData/Roaming/save.dat"), false))
+            );
+        } else {
+            assert!(
+                parsed_raw(parse_paths(
+                    "<xdgData>/save.dat",
+                    &entry,
+                    &other_home,
+                    Some("MyGame"),
+                    None,
+                    &ids,
+                    &manifest_dir,
+                    None,
+                    Os::Linux,
+                ))
+                .contains(&(s("/alt-home/.local/share/save.dat"), true))
+            );
+        }
+
+        let cases = [
+            (
+                Store::OtherWindows,
+                "/win",
+                "<winProgramData>/save.dat",
+                "/win/ProgramData/save.dat",
+                Os::Windows,
+                false,
+            ),
+            (
+                Store::OtherLinux,
+                "/linux",
+                "<xdgData>/save.dat",
+                "/linux/home/*/.local/share/save.dat",
+                Os::Linux,
+                true,
+            ),
+            (
+                Store::OtherMac,
+                "/mac",
+                "<xdgConfig>/save.dat",
+                "/mac/Users/*/Library/Preferences/save.dat",
+                Os::Mac,
+                false,
+            ),
+        ];
+
+        for (store, root_raw, pattern, expected, platform, case_sensitive) in cases {
+            let root = Root::new(root_raw, store);
+            let out = parsed_raw(parse_paths(
+                pattern,
+                &entry,
+                &root,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                platform,
+            ));
+            assert!(
+                out.contains(&(s(expected), case_sensitive)),
+                "{store:?} {pattern} expected ({expected}, {case_sensitive}), got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_paths_raw_matches_parse_paths() {
+        let manifest_dir = StrictPath::new("/manifest");
+        let manifest_dir_globbable = manifest_dir.globbable();
+        let mut game = Game::default();
+        game.steam.id = Some(100);
+        game.id.steam_extra.insert(200);
+        let ids = game.all_ids();
+        let entry = GameFileEntry::default();
+
+        let steam_root = Root::new("/steam", Store::Steam);
+        let steam_root_globbable = steam_root.path().globbable();
+        let wine_root = Root::new("/wine", Store::OtherWine);
+        let wine_root_globbable = wine_root.path().globbable();
+        let game_specific_root = Root::new("/games/<game>", Store::Other);
+
+        let cases = [
+            (
+                &steam_root,
+                Some(steam_root_globbable.as_str()),
+                "<root>/<game>/save.dat",
+            ),
+            (&steam_root, Some(steam_root_globbable.as_str()), "C:/Saves/save.dat"),
+            (
+                &steam_root,
+                Some(steam_root_globbable.as_str()),
+                "<storeGameId>/slot.dat",
+            ),
+            (
+                &steam_root,
+                Some(steam_root_globbable.as_str()),
+                "*<storeUserId>*/save.dat",
+            ),
+            (&wine_root, Some(wine_root_globbable.as_str()), "<root>/<game>/save.dat"),
+            (
+                &wine_root,
+                Some(wine_root_globbable.as_str()),
+                "<winDocuments>/save.dat",
+            ),
+            (&game_specific_root, None, "<root>/save.dat"),
+        ];
+
+        for (root, root_globbable, pattern) in cases {
+            let expected = parse_paths(
+                pattern,
+                &entry,
+                root,
+                Some("MyGame"),
+                None,
+                &ids,
+                &manifest_dir,
+                None,
+                Os::Linux,
+            );
+            let raw = parse_paths_raw(
+                pattern,
+                &entry,
+                root,
+                Some("MyGame"),
+                None,
+                &ids,
+                root_globbable,
+                None,
+                Os::Linux,
+            );
+            let actual: HashSet<_> = raw
+                .iter()
+                .map(|(p, c)| {
+                    (
+                        StrictPath::relative(p.clone(), Some(manifest_dir_globbable.clone())),
+                        *c,
+                    )
+                })
+                .collect();
+            assert_eq!(raw.len(), actual.len(), "{root:?} {pattern} had duplicates: {raw:?}");
+            assert_eq!(expected, actual, "{root:?} {pattern}");
+        }
     }
 
     #[test]

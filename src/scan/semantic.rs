@@ -828,7 +828,7 @@ mod tests {
             },
         );
         let cfg = config();
-        let title_finder = TitleFinder::new(&cfg, &manifest, Default::default());
+        let title_finder = TitleFinder::new(&cfg, manifest.clone(), Default::default());
         let games = vec!["game".to_string()];
 
         // Steam listed first -> Steam prefix wins.
@@ -903,7 +903,7 @@ mod tests {
 
         let games = vec!["Steam Game".to_string(), "Old Name".to_string()];
         let restorables: BTreeSet<String> = games.iter().cloned().collect();
-        let title_finder = TitleFinder::new(&cfg, &manifest, restorables);
+        let title_finder = TitleFinder::new(&cfg, manifest.clone(), restorables);
 
         let candidates = PrefixCandidates::scan(&cfg, &manifest, &title_finder, &games);
         let steam_preferred = candidates
@@ -973,7 +973,7 @@ mod tests {
         let mut manifest = Manifest::default();
         manifest.0.insert("game".to_string(), Game::default());
         let cfg = config();
-        let title_finder = TitleFinder::new(&cfg, &manifest, Default::default());
+        let title_finder = TitleFinder::new(&cfg, manifest.clone(), Default::default());
         let games = vec!["game".to_string()];
 
         let launchers = Launchers::scan(&roots, &manifest, &games, &title_finder, None);

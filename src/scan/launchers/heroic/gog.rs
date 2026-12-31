@@ -164,7 +164,7 @@ mod tests {
     }
 
     fn title_finder() -> TitleFinder {
-        TitleFinder::new(&Default::default(), &manifest(), Default::default())
+        TitleFinder::new(&Default::default(), manifest(), Default::default())
     }
 
     #[test]
@@ -260,7 +260,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let finder = TitleFinder::new(&Default::default(), manifest, Default::default());
         let root = root::Heroic {
             path: StrictPath::from(tmp.path()),
         };
