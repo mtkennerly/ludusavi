@@ -7,6 +7,8 @@
 * Fixed:
   * The `<storeGameId>` placeholder was not expanded for GOG Galaxy roots.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/724))
+  * On Windows, drive-relative paths without a slash after the drive letter
+    (such as `D:foo`) were treated as full paths (`D:/foo`), but are now rejected.
 * Changed:
   * Startup, backup scans, and targeted game operations are faster due to
     lighter manifest cache validation, indexing Steam folders once per scan,
