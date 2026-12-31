@@ -270,6 +270,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let epic_v1_dir = tmp.path().join("epic-v1");
         std::fs::create_dir_all(epic_v1_dir.join("Generic Game")).unwrap();
+        let gog_dir = tmp.path().join("gog");
+        std::fs::create_dir_all(gog_dir.join("Renamed GOG")).unwrap();
+        std::fs::write(
+            gog_dir.join("Renamed GOG/goggame-100.info"),
+            r#"{"gameId":"100","rootGameId":"100","name":"Unrelated"}"#,
+        )
+        .unwrap();
+        let gog_galaxy_dir = tmp.path().join("gog-galaxy");
+        std::fs::create_dir_all(gog_galaxy_dir.join("Renamed Galaxy")).unwrap();
+        std::fs::write(
+            gog_galaxy_dir.join("Renamed Galaxy/goggame-100.info"),
+            r#"{"gameId":"100","rootGameId":"100","name":"Unrelated"}"#,
+        )
+        .unwrap();
         let empty_legendary = tmp.path().join("empty-legendary");
         std::fs::create_dir_all(&empty_legendary).unwrap();
 
@@ -290,6 +304,11 @@ mod tests {
             Generic Game:
               files:
                 <base>/file1.txt: {}
+            GOG Game:
+              gog:
+                id: 100
+              files:
+                <base>/file1.txt: {}
             "#,
         )
         .unwrap();
@@ -301,6 +320,12 @@ mod tests {
         });
         let epic_v1_root = Root::Epic(root::Epic {
             path: StrictPath::from(epic_v1_dir.as_path()),
+        });
+        let gog_root = Root::Gog(root::Gog {
+            path: StrictPath::from(gog_dir.as_path()),
+        });
+        let gog_galaxy_root = Root::GogGalaxy(root::GogGalaxy {
+            path: StrictPath::from(gog_galaxy_dir.as_path()),
         });
         let faugus_root = Root::Faugus(root::Faugus {
             path: format!("{}/tests/launchers/faugus", repo()).into(),
@@ -323,6 +348,8 @@ mod tests {
         let roots = vec![
             epic_v2_root.clone(),
             epic_v1_root.clone(),
+            gog_root.clone(),
+            gog_galaxy_root.clone(),
             faugus_root.clone(),
             heroic_root.clone(),
             legendary_root.clone(),
@@ -350,6 +377,16 @@ mod tests {
         };
         let generic_entry = LauncherGame {
             install_dir: Some(epic_v1_root.path().joined("Generic Game")),
+            prefix: None,
+            platform: None,
+        };
+        let gog_entry = LauncherGame {
+            install_dir: Some(gog_root.path().joined("Renamed GOG")),
+            prefix: None,
+            platform: None,
+        };
+        let gog_galaxy_entry = LauncherGame {
+            install_dir: Some(gog_galaxy_root.path().joined("Renamed Galaxy")),
             prefix: None,
             platform: None,
         };
@@ -392,6 +429,14 @@ mod tests {
             launchers.get_game(&epic_v1_root, "Generic Game").collect::<Vec<_>>()
         );
         assert_eq!(
+            vec![&gog_entry],
+            launchers.get_game(&gog_root, "GOG Game").collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![&gog_galaxy_entry],
+            launchers.get_game(&gog_galaxy_root, "GOG Game").collect::<Vec<_>>()
+        );
+        assert_eq!(
             vec![&faugus_exact],
             launchers.get_game(&faugus_root, "Exact Match").collect::<Vec<_>>()
         );
@@ -425,6 +470,8 @@ mod tests {
                 ("Exact Match", &epic_exact),
                 ("Fuzzy Match", &epic_fuzzy),
                 ("Generic Game", &generic_entry),
+                ("GOG Game", &gog_entry),
+                ("GOG Game", &gog_galaxy_entry),
                 ("Exact Match", &faugus_exact),
                 ("Fuzzy Match", &faugus_fuzzy),
                 ("game-1", &heroic_entry),

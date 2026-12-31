@@ -1,7 +1,6 @@
-use std::{
-    collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
-};
+use std::collections::{HashMap, HashSet};
+
+use itertools::Itertools;
 
 use crate::{
     prelude::StrictPath,
@@ -51,15 +50,52 @@ impl ParsedGameInfo {
     }
 }
 
+#[derive(Default)]
+struct DirMetadata {
+    gog_ids: Vec<u64>,
+    names: Vec<String>,
+}
+
+impl DirMetadata {
+    fn resolve(&self, title_finder: &TitleFinder) -> Option<String> {
+        self.gog_ids
+            .iter()
+            .find_map(|&id| {
+                title_finder.find_one(TitleQuery {
+                    gog_id: Some(id),
+                    ..Default::default()
+                })
+            })
+            .or_else(|| {
+                self.names
+                    .iter()
+                    .find_map(|name| title_finder.find_one_by_normalized_name(name))
+            })
+    }
+}
+
 fn parse_id_from_filename(file_name: &str) -> Option<u64> {
     let lower = file_name.to_ascii_lowercase();
     let id = lower.strip_prefix("goggame-")?.strip_suffix(".info")?;
     id.parse().ok()
 }
 
-fn read_goggame_info(path: &Path, file_name: &str) -> Option<ParsedGameInfo> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let parsed = serde_json::from_str::<GogGameInfo>(&content).ok()?;
+fn read_goggame_info(dir: &StrictPath, file_name: &str) -> Option<ParsedGameInfo> {
+    let path = dir.joined(file_name);
+    let content = match path.try_read() {
+        Ok(content) => content,
+        Err(e) => {
+            log::trace!("GOG: Failed to read {:?}: {}", path, e);
+            return None;
+        }
+    };
+    let parsed = match serde_json::from_str::<GogGameInfo>(&content) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            log::trace!("GOG: Failed to parse {:?}: {}", path, e);
+            return None;
+        }
+    };
     let game_id = parsed
         .game_id
         .and_then(|v| v.as_u64())
@@ -74,8 +110,14 @@ fn read_goggame_info(path: &Path, file_name: &str) -> Option<ParsedGameInfo> {
     })
 }
 
-fn match_gameinfo(path: &Path, title_finder: &TitleFinder) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
+fn read_gameinfo(path: &StrictPath) -> Option<ParsedGameInfo> {
+    let content = match path.try_read() {
+        Ok(content) => content,
+        Err(e) => {
+            log::trace!("GOG: Failed to read {:?}: {}", path, e);
+            return None;
+        }
+    };
     let lines: Vec<&str> = content.lines().collect();
     let name = lines
         .first()
@@ -85,42 +127,25 @@ fn match_gameinfo(path: &Path, title_finder: &TitleFinder) -> Option<String> {
     let game_id = lines.get(4).and_then(|s| s.trim().parse::<u64>().ok());
     let root_game_id = lines.get(5).and_then(|s| s.trim().parse::<u64>().ok());
 
-    let primary_id = game_id.or(root_game_id);
-    if primary_id.is_some() || name.is_some() {
-        let query = TitleQuery {
-            gog_id: primary_id,
-            names: name.into_iter().collect(),
-            normalized: true,
-            ..Default::default()
-        };
-        if let Some(title) = title_finder.find_one(query) {
-            return Some(title);
-        }
-    }
-
-    if let Some(root_id) = root_game_id
-        && root_game_id != game_id
-    {
-        return title_finder.find_one(TitleQuery {
-            gog_id: Some(root_id),
-            ..Default::default()
-        });
-    }
-
-    None
+    Some(ParsedGameInfo {
+        game_id,
+        root_game_id,
+        name,
+    })
 }
 
-fn match_dir_metadata(dir_path: &Path, title_finder: &TitleFinder) -> Option<String> {
-    let entries = std::fs::read_dir(dir_path).ok()?;
+fn read_dir_metadata(dir: &StrictPath) -> DirMetadata {
+    let Ok(entries) = dir.read_dir() else {
+        return DirMetadata::default();
+    };
 
-    let mut info_files: Vec<(String, PathBuf)> = vec![];
-    let mut gameinfo_path: Option<PathBuf> = None;
+    let mut info_files = vec![];
+    let mut gameinfo_files = vec![];
 
     for entry in entries.flatten() {
-        let path = entry.path();
         let is_file = match entry.file_type() {
             Ok(ft) if ft.is_file() => true,
-            Ok(ft) if ft.is_symlink() => path.is_file(),
+            Ok(ft) if ft.is_symlink() => entry.path().is_file(),
             _ => false,
         };
         if !is_file {
@@ -130,61 +155,48 @@ fn match_dir_metadata(dir_path: &Path, title_finder: &TitleFinder) -> Option<Str
         let file_name = entry.file_name().to_string_lossy().to_string();
         let lower = file_name.to_ascii_lowercase();
         if lower.starts_with("goggame-") && lower.ends_with(".info") {
-            info_files.push((file_name, path));
-        } else if lower == "gameinfo" && gameinfo_path.is_none() {
-            gameinfo_path = Some(path);
+            info_files.push(file_name);
+        } else if lower == "gameinfo" {
+            gameinfo_files.push(file_name);
         }
     }
 
-    info_files.sort_by(|(a, _), (b, _)| a.cmp(b));
+    info_files.sort();
+    gameinfo_files.sort_by(|a, b| (a != "gameinfo").cmp(&(b != "gameinfo")).then_with(|| a.cmp(b)));
 
-    let mut base_entries = vec![];
+    let mut base_ids = vec![];
     let mut dlc_root_ids = vec![];
-    let mut seen_dlc_root_ids = HashSet::new();
+    let mut names = vec![];
 
-    for (file_name, path) in info_files {
-        let Some(parsed) = read_goggame_info(&path, &file_name) else {
+    for file_name in info_files {
+        let Some(parsed) = read_goggame_info(dir, &file_name) else {
             continue;
         };
         if parsed.is_base() {
-            base_entries.push(parsed);
-        } else if let Some(root_id) = parsed.root_game_id
-            && seen_dlc_root_ids.insert(root_id)
-        {
-            dlc_root_ids.push(root_id);
+            base_ids.extend(parsed.game_id);
+            names.extend(parsed.name);
+        } else {
+            dlc_root_ids.extend(parsed.root_game_id);
         }
     }
 
-    for entry in base_entries {
-        if entry.game_id.is_none() && entry.name.is_none() {
-            continue;
-        }
-        let query = TitleQuery {
-            gog_id: entry.game_id,
-            names: entry.name.into_iter().collect(),
-            normalized: true,
-            ..Default::default()
-        };
-        if let Some(title) = title_finder.find_one(query) {
-            return Some(title);
-        }
+    let mut gameinfo_ids = vec![];
+    if let Some(file_name) = gameinfo_files.first()
+        && let Some(info) = read_gameinfo(&dir.joined(file_name))
+    {
+        gameinfo_ids.extend(info.game_id);
+        gameinfo_ids.extend(info.root_game_id);
+        names.extend(info.name);
     }
 
-    for root_id in dlc_root_ids {
-        let query = TitleQuery {
-            gog_id: Some(root_id),
-            ..Default::default()
-        };
-        if let Some(title) = title_finder.find_one(query) {
-            return Some(title);
-        }
-    }
+    let gog_ids = base_ids
+        .into_iter()
+        .chain(dlc_root_ids)
+        .chain(gameinfo_ids)
+        .unique()
+        .collect();
 
-    if let Some(path) = gameinfo_path {
-        return match_gameinfo(&path, title_finder);
-    }
-
-    None
+    DirMetadata { gog_ids, names }
 }
 
 pub fn scan(
@@ -196,57 +208,57 @@ pub fn scan(
     log::trace!("GOG: Scanning root for games: {root:?}");
 
     let install_parent = root.games_path();
-    let Ok(parent_std) = install_parent.as_std_path_buf() else {
-        return HashMap::new();
-    };
-    let Ok(entries) = std::fs::read_dir(parent_std) else {
-        return HashMap::new();
-    };
-
-    let mut actual_dirs: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(ft) if ft.is_dir() => Some((entry.file_name().to_string_lossy().to_string(), path)),
-                Ok(ft) if ft.is_symlink() && path.is_dir() => {
-                    Some((entry.file_name().to_string_lossy().to_string(), path))
-                }
-                _ => None,
-            }
-        })
-        .collect();
+    let mut actual_dirs = generic::read_subdirs(&install_parent);
     if actual_dirs.is_empty() {
         return HashMap::new();
     }
-    actual_dirs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    actual_dirs.sort();
 
     let mut out = HashMap::<String, HashSet<LauncherGame>>::new();
-    let mut matched_dirs = HashSet::<StrictPath>::new();
-    let mut has_unmatched_dirs = false;
+    let mut unmatched_dirs = Vec::<String>::new();
+    let mut unmatched_metadata_names = HashMap::<StrictPath, (String, Vec<String>)>::new();
 
-    for (subdir, dir_path) in actual_dirs {
-        if let Some(official_title) = match_dir_metadata(&dir_path, title_finder) {
-            let install_dir = install_parent.joined(&subdir);
+    for subdir in actual_dirs {
+        let install_dir = install_parent.joined(&subdir);
+        let metadata = read_dir_metadata(&install_dir);
+        if let Some(official_title) = metadata.resolve(title_finder) {
             log::trace!("GOG: Matched '{subdir}' -> '{official_title}'");
-            matched_dirs.insert(install_dir.clone());
             out.entry(official_title).or_default().insert(LauncherGame {
                 install_dir: Some(install_dir),
                 prefix: None,
                 platform: None,
             });
         } else {
-            has_unmatched_dirs = true;
+            if !metadata.names.is_empty() {
+                log::trace!("GOG: Unrecognized metadata in '{subdir}': {:?}", metadata.names);
+                unmatched_metadata_names.insert(install_dir, (subdir.clone(), metadata.names));
+            }
+            unmatched_dirs.push(subdir);
         }
     }
 
-    if has_unmatched_dirs {
-        for (title, mut games) in generic::scan(root, manifest, subjects) {
-            games.retain(|game| game.install_dir.as_ref().is_none_or(|dir| !matched_dirs.contains(dir)));
-            if !games.is_empty() {
+    while !unmatched_dirs.is_empty() {
+        let generic_matches = generic::scan_with_dirs(root, manifest, subjects, unmatched_dirs.clone());
+        let newly_excluded: HashSet<String> = generic_matches
+            .values()
+            .flatten()
+            .filter_map(|game| game.install_dir.as_ref())
+            .filter_map(|dir| unmatched_metadata_names.remove(dir))
+            .filter(|(_, names)| names.iter().any(|name| title_finder.recognizes_normalized_name(name)))
+            .map(|(subdir, _)| {
+                log::trace!("GOG: Skipping generic match for '{subdir}' owned by another known title");
+                subdir
+            })
+            .collect();
+
+        if newly_excluded.is_empty() {
+            for (title, games) in generic_matches {
                 out.entry(title).or_default().extend(games);
             }
+            break;
         }
+
+        unmatched_dirs.retain(|dir| !newly_excluded.contains(dir));
     }
 
     out
@@ -324,7 +336,7 @@ mod tests {
     #[test]
     fn scan_finds_nothing_when_folder_does_not_exist() {
         let manifest = make_manifest();
-        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
         let root = Root::new(format!("{}/tests/nonexistent", repo()), Store::Gog);
 
         assert_eq!(
@@ -375,7 +387,7 @@ mod tests {
         std::fs::write(filename_dir.join("goggame-400.info"), r#"{"name":"No ID In JSON"}"#).unwrap();
 
         let manifest = make_manifest();
-        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
         let root = Root::new(root_path.clone(), Store::Gog);
 
         let expected = hash_map! {
@@ -440,7 +452,7 @@ mod tests {
         .unwrap();
 
         let manifest = make_manifest();
-        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
         let root = Root::new(root_path.clone(), Store::Gog);
 
         let expected = hash_map! {
@@ -479,7 +491,7 @@ mod tests {
         std::fs::write(short_dir.join("gameinfo"), "Linux Short Game\n1.0.0\n12345\nen-US\n").unwrap();
 
         let manifest = make_manifest();
-        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
         let root = Root::new(root_path.clone(), Store::Gog);
 
         let expected = hash_map! {
@@ -541,7 +553,7 @@ mod tests {
         }
 
         let manifest = make_manifest();
-        let title_finder = TitleFinder::new(&Default::default(), &manifest, Default::default());
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
         let root_path = StrictPath::from(library_dir.as_path());
 
         let expected = hash_map! {
@@ -566,5 +578,148 @@ mod tests {
             let root = Root::new(root_path.clone(), store);
             assert_eq!(expected, scan(&root, &manifest, &subjects(&manifest), &title_finder));
         }
+    }
+
+    #[test]
+    fn scan_metadata_matched_dir_does_not_suppress_unmatched_generic_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_path = StrictPath::from(tmp.path());
+
+        // Exact folder name for "A Fun Game 2" actually belongs to "Exact Game" via metadata.
+        let metadata_dir = tmp.path().join("A Fun Game 2");
+        std::fs::create_dir_all(&metadata_dir).unwrap();
+        std::fs::write(
+            metadata_dir.join("goggame-100.info"),
+            r#"{"gameId":"100","rootGameId":"100","name":"Exact Game"}"#,
+        )
+        .unwrap();
+
+        // Unmatched folder should still fuzzy-match "A Fun Game 2" instead of being suppressed.
+        let unmatched_dir = tmp.path().join("A Fun Game");
+        std::fs::create_dir_all(&unmatched_dir).unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            Exact Game:
+              gog:
+                id: 100
+              files:
+                <base>/save.dat: {}
+            A Fun Game 2:
+              files:
+                <base>/save.dat: {}
+            "#,
+        )
+        .unwrap();
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
+        let root = Root::new(root_path.clone(), Store::Gog);
+
+        let expected = hash_map! {
+            "Exact Game".to_string(): hash_set![LauncherGame {
+                install_dir: Some(root_path.joined("A Fun Game 2")),
+                prefix: None,
+                platform: None,
+            }],
+            "A Fun Game 2".to_string(): hash_set![LauncherGame {
+                install_dir: Some(root_path.joined("A Fun Game")),
+                prefix: None,
+                platform: None,
+            }],
+        };
+
+        assert_eq!(expected, scan(&root, &manifest, &subjects(&manifest), &title_finder));
+    }
+
+    #[test]
+    fn scan_targeted_subject_filter_still_prevents_generic_claim_of_metadata_owned_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_path = StrictPath::from(tmp.path());
+
+        // Folder named "A Fun Game 2" has GOG metadata matching "Name Only Game" by normalized name only.
+        let owned_dir = tmp.path().join("A Fun Game 2");
+        std::fs::create_dir_all(&owned_dir).unwrap();
+        std::fs::write(
+            owned_dir.join("goggame-999999.info"),
+            r#"{"gameId":"999999","rootGameId":"999999","name":"name only game - Enhanced Edition"}"#,
+        )
+        .unwrap();
+
+        // Separate unmatched folder that actually belongs to "A Fun Game 2".
+        let unmatched_dir = tmp.path().join("A Fun Game");
+        std::fs::create_dir_all(&unmatched_dir).unwrap();
+
+        let manifest = Manifest::load_from_string(
+            r#"
+            Name Only Game:
+              files:
+                <base>/save.dat: {}
+            A Fun Game 2:
+              files:
+                <base>/save.dat: {}
+            "#,
+        )
+        .unwrap();
+        let target_subjects = vec!["A Fun Game 2".to_string()];
+        let title_finder =
+            TitleFinder::new(&Default::default(), manifest.clone(), Default::default()).for_subjects(&target_subjects);
+        let root = Root::new(root_path.clone(), Store::Gog);
+
+        let expected = hash_map! {
+            "A Fun Game 2".to_string(): hash_set![LauncherGame {
+                install_dir: Some(root_path.joined("A Fun Game")),
+                prefix: None,
+                platform: None,
+            }],
+        };
+
+        assert_eq!(expected, scan(&root, &manifest, &target_subjects, &title_finder));
+    }
+
+    #[test]
+    fn scan_prefers_gog_ids_over_normalized_names_across_info_and_gameinfo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_path = StrictPath::from(tmp.path());
+
+        // Earlier base .info only matches by normalized name; later base .info matches by exact gog_id.
+        let multi_base_dir = tmp.path().join("multi-base");
+        std::fs::create_dir_all(&multi_base_dir).unwrap();
+        std::fs::write(
+            multi_base_dir.join("goggame-0001.info"),
+            r#"{"gameId":"999999","rootGameId":"999999","name":"name only game - Enhanced Edition"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            multi_base_dir.join("goggame-0100.info"),
+            r#"{"gameId":"100","rootGameId":"100","name":"Unrelated"}"#,
+        )
+        .unwrap();
+
+        // Linux gameinfo has unknown game_id (line 5), known root_game_id (line 6), and a colliding title (line 1).
+        let linux_root_id_dir = tmp.path().join("linux-root-id");
+        std::fs::create_dir_all(&linux_root_id_dir).unwrap();
+        std::fs::write(
+            linux_root_id_dir.join("gameinfo"),
+            "Fuzzy Competitor\ngog-2\n20150\nen-US\n999999\n600\n664777434\n",
+        )
+        .unwrap();
+
+        let manifest = make_manifest();
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
+        let root = Root::new(root_path.clone(), Store::Gog);
+
+        let expected = hash_map! {
+            "Exact Game".to_string(): hash_set![LauncherGame {
+                install_dir: Some(root_path.joined("multi-base")),
+                prefix: None,
+                platform: None,
+            }],
+            "Linux Full Game".to_string(): hash_set![LauncherGame {
+                install_dir: Some(root_path.joined("linux-root-id")),
+                prefix: None,
+                platform: None,
+            }],
+        };
+
+        assert_eq!(expected, scan(&root, &manifest, &subjects(&manifest), &title_finder));
     }
 }

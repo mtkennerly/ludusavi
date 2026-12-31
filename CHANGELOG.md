@@ -4,6 +4,10 @@
   * On Windows, Ludusavi now automatically discovers custom GOG and GOG Galaxy root folders
     from GOG Galaxy's configuration and the Windows registry.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/725))
+  * For GOG and GOG Galaxy roots, Ludusavi now reads local game metadata
+    (`goggame-*.info` and Linux `gameinfo`) to identify games
+    even when their install folders are renamed, shortened, or localized.
+    ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/726))
 * Fixed:
   * The `<storeGameId>` placeholder was not expanded for GOG Galaxy roots.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/724))
