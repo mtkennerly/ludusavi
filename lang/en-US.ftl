@@ -57,6 +57,7 @@ button-sort = Sort
 button-download = Download
 button-upload = Upload
 button-ignore = Ignore
+button-use-placeholder = Use placeholder
 
 no-roots-are-configured = Add some roots to back up even more data.
 

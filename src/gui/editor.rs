@@ -7,7 +7,10 @@ use crate::{
     gui::{
         badge::Badge,
         button,
-        common::{BackupPhase, BrowseFileSubject, BrowseSubject, GameSelection, Message, ScrollSubject, UndoSubject},
+        common::{
+            BackupPhase, BrowseFileSubject, BrowseSubject, GameSelection, Message, ScrollSubject, UndoSubject,
+            convert_path_to_placeholder,
+        },
         icon::Icon,
         search::CustomGamesFilter,
         shortcuts::TextHistories,
@@ -21,6 +24,30 @@ use crate::{
         manifest::{Manifest, Store, placeholder},
     },
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PlaceholderMenuOption {
+    Convert(String),
+    Insert(&'static str),
+}
+
+impl std::fmt::Display for PlaceholderMenuOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Convert(label) => f.write_str(label),
+            Self::Insert(placeholder) => f.write_str(placeholder),
+        }
+    }
+}
+
+fn placeholder_menu_options(path: &str) -> Vec<PlaceholderMenuOption> {
+    let mut options = Vec::with_capacity(placeholder::ALL.len() + 1);
+    if convert_path_to_placeholder(path).is_some() {
+        options.push(PlaceholderMenuOption::Convert(TRANSLATOR.use_placeholder_button()));
+    }
+    options.extend(placeholder::ALL.iter().copied().map(PlaceholderMenuOption::Insert));
+    options
+}
 
 pub fn root<'a>(config: &Config, histories: &TextHistories, modifiers: &keyboard::Modifiers) -> Container<'a> {
     let mut content = Column::new().width(Length::Fill).spacing(5);
@@ -451,7 +478,7 @@ pub fn custom_games<'a>(
                                     x.files
                                         .iter()
                                         .enumerate()
-                                        .fold(Column::new().spacing(4), |column, (ii, _)| {
+                                        .fold(Column::new().spacing(4), |column, (ii, file)| {
                                             column.push(
                                                 Row::new()
                                                     .align_y(Alignment::Center)
@@ -470,10 +497,19 @@ pub fn custom_games<'a>(
                                                     .push(histories.input(UndoSubject::CustomGameFile(i, ii)))
                                                     .push(
                                                         crate::gui::popup_menu::PopupMenu::new(
-                                                            placeholder::ALL,
-                                                            move |placeholder| Message::InsertPlaceholder {
-                                                                subject: UndoSubject::CustomGameFile(i, ii),
-                                                                placeholder: placeholder.to_string(),
+                                                            placeholder_menu_options(file),
+                                                            move |option| match option {
+                                                                PlaceholderMenuOption::Convert(_) => {
+                                                                    Message::ConvertToPlaceholder {
+                                                                        subject: UndoSubject::CustomGameFile(i, ii),
+                                                                    }
+                                                                }
+                                                                PlaceholderMenuOption::Insert(placeholder) => {
+                                                                    Message::InsertPlaceholder {
+                                                                        subject: UndoSubject::CustomGameFile(i, ii),
+                                                                        placeholder: placeholder.to_string(),
+                                                                    }
+                                                                }
                                                             },
                                                         )
                                                         .width(70)

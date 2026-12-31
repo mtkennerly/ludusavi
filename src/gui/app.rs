@@ -14,7 +14,7 @@ use crate::{
         common::{
             AutomaticBackupOutcome, BackupPhase, BrowseFileSubject, BrowseSubject, Flags, GameAction, GameSelection,
             LastAutomaticBackup, LoadedManifest, Message, Operation, RestorePhase, Screen, ScrollSubject, UndoSubject,
-            ValidatePhase, WatchEvent, WatchStatus,
+            ValidatePhase, WatchEvent, WatchStatus, convert_path_to_placeholder,
         },
         modal::{self, CloudModalState, Modal, ModalField, ModalInputKind},
         notification::Notification,
@@ -2464,6 +2464,35 @@ impl App {
                 );
                 let cursor_position = position + iced::widget::text_input::Value::new(&placeholder).len();
 
+                self.text_histories.custom_games[game_index].files[file_index].push(&updated);
+                self.config.custom_games[game_index].files[file_index] = updated;
+                self.active_text_input = Some((subject.clone(), cursor_position));
+                self.invalidate_watch_index();
+                self.save_config();
+
+                iced::widget::operation::move_cursor_to(subject.input_id(), cursor_position)
+            }
+            Message::ConvertToPlaceholder { subject } => {
+                let (game_index, file_index) = match &subject {
+                    UndoSubject::CustomGameFile(game_index, file_index) => (*game_index, *file_index),
+                    _ => return Task::none(),
+                };
+                let Some(current) = self
+                    .config
+                    .custom_games
+                    .get(game_index)
+                    .and_then(|game| game.files.get(file_index))
+                else {
+                    return Task::none();
+                };
+                let Some(updated) = convert_path_to_placeholder(current) else {
+                    return Task::none();
+                };
+                if updated == *current {
+                    return Task::none();
+                }
+
+                let cursor_position = iced::widget::text_input::Value::new(&updated).len();
                 self.text_histories.custom_games[game_index].files[file_index].push(&updated);
                 self.config.custom_games[game_index].files[file_index] = updated;
                 self.active_text_input = Some((subject.clone(), cursor_position));
@@ -5289,6 +5318,68 @@ mod tests {
         });
         assert!(!app.pending_save.contains_key(&SaveKind::Config));
         assert_eq!(app.config.custom_games[0].files[0], "dir/<base>/save.dat/<game>.bak!");
+    }
+
+    #[test]
+    fn convert_to_placeholder_rewrites_path_supports_undo_and_ignores_invalid() {
+        use crate::gui::undoable::Action;
+
+        let base = crate::path::CommonPath::Data
+            .get()
+            .or_else(|| crate::path::CommonPath::Home.get())
+            .expect("host should have data or home directory");
+        let original = format!("{}/MyGame/save.dat", base.trim_end_matches(['/', '\\']));
+        let expected = convert_path_to_placeholder(&original).expect("host path should convert to a placeholder");
+
+        let mut app = App::default();
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGame(EditAction::Add),
+        });
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFile(0, EditAction::Add),
+        });
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFile(0, EditAction::Change(0, original.clone())),
+        });
+        app.pending_save.clear();
+        app.watch.index_dirty = false;
+
+        let subject = UndoSubject::CustomGameFile(0, 0);
+        let _ = app.update(Message::ConvertToPlaceholder {
+            subject: subject.clone(),
+        });
+        assert_eq!(app.config.custom_games[0].files[0], expected);
+        assert_eq!(app.text_histories.custom_games[0].files[0].current(), expected);
+        assert!(app.pending_save.contains_key(&SaveKind::Config));
+        assert!(app.watch.index_dirty);
+
+        // Undo restores the original absolute path.
+        let _ = app.update(Message::UndoRedo(Action::Undo, subject));
+        assert_eq!(app.config.custom_games[0].files[0], original);
+
+        // Non-matching path, non-CustomGameFile subject, and out-of-bounds indices are no-ops.
+        let _ = app.update(Message::Config {
+            event: config::Event::CustomGameFile(0, EditAction::Change(0, "/nonexistent-root/save.dat".to_string())),
+        });
+        app.pending_save.clear();
+        for msg in [
+            Message::ConvertToPlaceholder {
+                subject: UndoSubject::CustomGameFile(0, 0),
+            },
+            Message::ConvertToPlaceholder {
+                subject: UndoSubject::BackupTarget,
+            },
+            Message::ConvertToPlaceholder {
+                subject: UndoSubject::CustomGameFile(0, 5),
+            },
+            Message::ConvertToPlaceholder {
+                subject: UndoSubject::CustomGameFile(3, 0),
+            },
+        ] {
+            let _ = app.update(msg);
+        }
+        assert!(!app.pending_save.contains_key(&SaveKind::Config));
+        assert_eq!(app.config.custom_games[0].files[0], "/nonexistent-root/save.dat");
     }
 
     #[test]
