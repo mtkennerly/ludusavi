@@ -425,6 +425,7 @@ mod tests {
         assert!(!should_detach_console(Some(&wrap_cli), false));
 
         let backup_gui = Subcommand::Backup {
+            split_config: None,
             preview: false,
             path: None,
             force: false,

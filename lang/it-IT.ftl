@@ -270,6 +270,16 @@ new-version-available = Un aggiornamento dell'applicazione è disponibile: { $ve
 custom-game-will-override = Questo gioco personalizzato sovrascrive una voce del manifesto
 custom-game-will-extend = Questo gioco personalizzato estende una voce del manifesto
 operation-will-only-include-listed-games = Questo processerà solo i giochi che sono attualmente elencati
+
+game-settings = Impostazioni di gioco
+game-settings-together = Includi nei salvataggi
+game-settings-separate = Salva separatamente per ogni computer
+game-settings-exclude = Escludi dal backup
+shared-saves = Salvataggi condivisi
+machine-settings = Impostazioni di { $machine }
+machine-unavailable = Impossibile determinare il nome del computer, necessario per i backup separati.
+manual-cloud-only = Solo sincronizzazione manuale
+
 automatic-backup-enabled = Back up enabled games automatically when they close while Ludusavi is running
 automatic-backup-exit-delay = Delay after exit (seconds)
 automatic-backup-flatpak-warning = Automatic backup cannot detect games outside the Flatpak sandbox.

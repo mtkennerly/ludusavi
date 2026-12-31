@@ -1,6 +1,7 @@
 ## Unreleased
 
 * Added:
+  * CLI: `backup` and `watch` can separate config-only files by machine with `--split-config` (#218).
   * On Windows, Ludusavi now automatically discovers custom GOG and GOG Galaxy root folders
     from GOG Galaxy's configuration and the Windows registry.
     ([Contributed by beallio](https://github.com/mtkennerly/ludusavi/pull/725))

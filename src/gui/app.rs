@@ -33,7 +33,7 @@ use crate::{
     resource::{
         ResourceFile, SaveableResourceFile,
         cache::{self, Cache},
-        config::{self, Config, CustomGame, CustomGameKind, Root},
+        config::{self, Config, CustomGame, CustomGameKind, GameSettings, Root},
         manifest::{Manifest, placeholder},
     },
     scan::{
@@ -246,6 +246,7 @@ pub struct App {
     manifest: AsyncResource<LoadedManifest>,
     cache: Cache,
     operation: Operation,
+    backup_config: Option<Arc<Config>>,
     screen: Screen,
     modals: Vec<Modal>,
     backup_screen: screen::Backup,
@@ -289,6 +290,11 @@ impl App {
         }
 
         self.operation = Operation::Idle;
+        if let Some(active) = self.backup_config.take()
+            && active.backup.game_settings != self.config.backup.game_settings
+        {
+            self.clear_backup_results();
+        }
         self.operation_steps.clear();
         self.operation_steps_active = 0;
         self.close_specific_modal_alt(modal::Kind::ActiveScanGames);
@@ -463,6 +469,18 @@ impl App {
         false
     }
 
+    fn clear_backup_results(&mut self) {
+        self.backup_screen.log.clear();
+        self.backup_screen.duplicate_detector.clear();
+        self.backup_screen.previewed_games.clear();
+    }
+
+    fn backup_snapshot(&self) -> Arc<Config> {
+        self.backup_config
+            .clone()
+            .unwrap_or_else(|| Arc::new(self.config.clone()))
+    }
+
     fn cloud_sync_modal_mut(&mut self) -> Option<&mut Modal> {
         self.modals
             .iter_mut()
@@ -472,13 +490,15 @@ impl App {
 
     fn start_sync_cloud(
         &mut self,
-        local: &StrictPath,
+        target: Result<(StrictPath, String), Error>,
         direction: SyncDirection,
         finality: Finality,
         games: Option<GameSelection>,
         standalone: bool,
     ) -> Result<(), Error> {
-        let remote = crate::cloud::validate_cloud_config(&self.config, &self.config.cloud.path)?;
+        let (local, cloud) = target?;
+        let config = self.backup_config.as_deref().unwrap_or(&self.config);
+        let remote = crate::cloud::validate_cloud_config(config, &cloud)?;
 
         let games = match games {
             Some(games) => BackupLayout::new(local.clone()).cloud_game_folders(games.iter())?,
@@ -495,8 +515,8 @@ impl App {
             ));
         }
 
-        let rclone = Rclone::new(self.config.apps.rclone.clone(), remote);
-        match rclone.sync(local, &self.config.cloud.path, direction, finality, &games) {
+        let rclone = Rclone::new(config.apps.rclone.clone(), remote);
+        match rclone.sync(&local, &cloud, direction, finality, &games) {
             Ok(process) => {
                 let next_generation = self.rclone_monitor_generation.wrapping_add(1);
                 let send_result = match self.rclone_monitor_sender.as_mut() {
@@ -563,6 +583,20 @@ impl App {
                     }
                 }
 
+                if !self.config.backup.game_settings.together() && self.config.backup.path.raw().trim().is_empty() {
+                    let notification_task = self.finish_automatic_backup(true);
+                    let error = Error::CannotPrepareBackupTarget {
+                        path: self.config.backup.path.clone(),
+                    };
+                    return Task::batch([notification_task, self.show_error(error)]);
+                }
+                if self.config.backup.game_settings == GameSettings::Separate && config::MACHINE.is_none() {
+                    let notification_task = self.finish_automatic_backup(true);
+                    let error = Error::ConfigInvalid {
+                        why: TRANSLATOR.machine_unavailable(),
+                    };
+                    return Task::batch([notification_task, self.show_error(error)]);
+                }
                 let mut cleared_log = false;
                 if will_clear_log {
                     self.backup_screen.log.clear();
@@ -578,8 +612,18 @@ impl App {
                 self.operation =
                     Operation::new_backup(if preview { Finality::Preview } else { Finality::Final }, games);
                 self.operation.set_force_new_full_backups(repair);
+                // Settings stay editable. Pin both cloud phases and the intervening scan to one config.
+                self.invalidate_path_caches();
+                self.backup_config = Some(Arc::new(self.config.clone()));
 
-                if !preview && let Err(e) = prepare_backup_target(&self.config.backup.path) {
+                if !preview
+                    && let Err(e) = self
+                        .config
+                        .backup
+                        .targets()
+                        .iter()
+                        .try_for_each(|(_, path)| prepare_backup_target(path))
+                {
                     let notification_task = self.finish_automatic_backup(true);
                     self.go_idle();
                     return Task::batch([notification_task, self.show_error(e)]);
@@ -604,10 +648,10 @@ impl App {
                     return self.handle_backup(BackupPhase::Load);
                 }
 
-                let local = self.config.backup.path.clone();
+                let target = crate::cloud::target(&self.backup_snapshot(), false);
                 let games = self.operation.games();
 
-                match self.start_sync_cloud(&local, SyncDirection::Upload, Finality::Preview, games.cloned(), false) {
+                match self.start_sync_cloud(target, SyncDirection::Upload, Finality::Preview, games.cloned(), false) {
                     Ok(_) => {
                         // deferring to `transition_from_cloud_step`
                         Task::none()
@@ -637,10 +681,8 @@ impl App {
                 self.progress.start();
 
                 let mut manifest = self.manifest.get().primary.clone();
-                let config = self.config.clone();
+                let config = self.backup_snapshot();
                 let previewed_games = self.backup_screen.previewed_games.clone();
-
-                let backup_path = config.backup.path.clone();
 
                 Task::perform(
                     async move {
@@ -663,10 +705,10 @@ impl App {
                             let subjects: Vec<_> = subjects.into_iter().collect();
 
                             let roots = config.expanded_roots();
-                            let layout = BackupLayout::new(config.backup.path.clone());
+                            let layouts = config.backup.layouts();
+                            let existing = layouts.iter().flat_map(|(_, l)| l.restorable_game_set()).collect();
                             let manifest = Arc::new(manifest);
-                            let mut title_finder =
-                                TitleFinder::new(&config, Arc::clone(&manifest), layout.restorable_game_set());
+                            let mut title_finder = TitleFinder::new(&config, Arc::clone(&manifest), existing);
                             if games.is_some() || (!previewed_games.is_empty() && all_scanned) {
                                 title_finder = title_finder.for_subjects(&subjects);
                             }
@@ -678,7 +720,7 @@ impl App {
                             (
                                 subjects,
                                 manifest,
-                                layout,
+                                layouts,
                                 Arc::new(roots),
                                 steam,
                                 steam_index,
@@ -691,7 +733,7 @@ impl App {
                             (
                                 vec![],
                                 Arc::new(Manifest::default()),
-                                BackupLayout::new(backup_path),
+                                vec![],
                                 Arc::new(vec![]),
                                 SteamShortcuts::default(),
                                 Arc::new(SteamIndex::default()),
@@ -699,11 +741,11 @@ impl App {
                             )
                         })
                     },
-                    move |(subjects, manifest, layout, roots, steam, steam_index, heroic)| {
+                    move |(subjects, manifest, layouts, roots, steam, steam_index, heroic)| {
                         Message::Backup(BackupPhase::RegisterCommands {
                             subjects,
                             manifest,
-                            layout: Box::new(layout),
+                            layouts,
                             roots,
                             steam,
                             steam_index,
@@ -715,7 +757,7 @@ impl App {
             BackupPhase::RegisterCommands {
                 subjects,
                 manifest,
-                layout,
+                layouts,
                 roots,
                 steam,
                 steam_index,
@@ -754,10 +796,10 @@ impl App {
                     self.register_notify_on_single_game_scanned();
                 }
 
-                let config = std::sync::Arc::new(self.config.clone());
-                let layout = std::sync::Arc::new(*layout);
+                let config = self.backup_snapshot();
+                let layouts = Arc::new(layouts);
                 let launchers = std::sync::Arc::new(launchers);
-                let filter = std::sync::Arc::new(self.config.backup.filter.clone());
+                let filter = std::sync::Arc::new(config.backup.filter.clone());
                 let prefix_candidates = std::sync::Arc::new(semantic::PrefixCandidates::new(
                     &config, &manifest, &roots, &launchers, &steam, &subjects,
                 ));
@@ -774,25 +816,29 @@ impl App {
                     let roots = roots.clone();
                     let launchers = launchers.clone();
                     let prefix_candidates = prefix_candidates.clone();
-                    let layout = layout.clone();
+                    let layouts = layouts.clone();
                     let filter = filter.clone();
                     let steam_shortcuts = steam_shortcuts.clone();
                     let steam_index = steam_index.clone();
                     let cancel_flag = self.operation_should_cancel.clone();
+                    let title = key.clone();
                     let key_for_error = key.clone();
-                    self.operation_steps.push(OperationStep {
-                        title: key.clone(),
-                        task: Task::perform(
-                            async move {
-                                tokio::task::spawn_blocking(move || {
-                                    if key.trim().is_empty() {
-                                        return (None, None);
-                                    }
-                                    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                        return (None, None);
-                                    }
-
-                                    let wine_ctx = prefix_candidates.for_game(&key, &config);
+                    let task = Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                if key.trim().is_empty() || cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                    return (None, None, false);
+                                }
+                                let wine_ctx = prefix_candidates.for_game(&key, &config);
+                                let mut syncable = false;
+                                let mut scan: Option<crate::scan::ScanInfo> = None;
+                                let mut backup: Option<crate::scan::BackupInfo> = None;
+                                // The cloud filter applies to the whole game, including a new partition.
+                                let existing = layouts.len() > 1
+                                    && filter.excludes(games_specified, false, &game.cloud)
+                                    && layouts.iter().any(|(_, layout)| layout.game_layout(&key).has_backups());
+                                let now = chrono::Utc::now();
+                                for (partition, layout) in layouts.iter() {
                                     let previous = layout.latest_backup(
                                         &key,
                                         SCAN_KIND,
@@ -803,12 +849,12 @@ impl App {
                                         wine_ctx.as_ref(),
                                     );
 
-                                    if filter.excludes(games_specified, previous.is_some(), &game.cloud) {
+                                    if filter.excludes(games_specified, existing || previous.is_some(), &game.cloud) {
                                         log::trace!("[{key}] excluded by backup filter");
-                                        return (None, None);
+                                        continue;
                                     }
 
-                                    let scan_info = scan_game_for_backup(
+                                    let mut scan_info = scan_game_for_backup(
                                         &game,
                                         &key,
                                         &roots,
@@ -825,17 +871,15 @@ impl App {
                                         config.backup.only_constructive,
                                         &steam_index,
                                     );
-                                    if !config.is_game_enabled_for_backup(&key) && !single {
-                                        return (Some(scan_info), None);
-                                    }
-
-                                    let backup_info = if !preview {
+                                    partition.filter(&mut scan_info);
+                                    let backup_info = if !preview && (single || config.is_game_enabled_for_backup(&key))
+                                    {
                                         let retention = config
                                             .backup_retention_for_game(&key)
                                             .with_force_new_full(force_new_full);
                                         layout.game_layout(&key).back_up(
                                             &scan_info,
-                                            &chrono::Utc::now(),
+                                            &now,
                                             &config.backup.format,
                                             retention,
                                             config.backup.only_constructive,
@@ -843,19 +887,42 @@ impl App {
                                     } else {
                                         None
                                     };
-                                    (Some(scan_info), backup_info)
-                                })
-                                .await
-                                .unwrap_or_else(|error| {
-                                    log::error!("[{key_for_error}] Backup task failed: {error}");
-                                    (None, None)
-                                })
-                            },
-                            move |(scan_info, backup_info)| {
-                                Message::Backup(BackupPhase::GameScanned { scan_info, backup_info })
-                            },
-                        ),
-                    });
+                                    if *partition != crate::scan::Partition::Settings {
+                                        syncable = backup_info
+                                            .as_ref()
+                                            .is_some_and(|info| scan_info.needs_cloud_sync(info));
+                                    }
+                                    // The GUI has one row per game. Keep failures from either history.
+                                    if let Some(combined) = &mut scan {
+                                        combined.has_backups |= scan_info.has_backups;
+                                        combined.found_files.extend(scan_info.found_files);
+                                    } else {
+                                        scan = Some(scan_info);
+                                    }
+                                    if let Some(info) = backup_info {
+                                        let combined = backup.get_or_insert_default();
+                                        combined.failed_files.extend(info.failed_files);
+                                        combined.failed_registry.extend(info.failed_registry);
+                                        combined.discarded |= info.discarded;
+                                    }
+                                }
+                                (scan, backup, syncable)
+                            })
+                            .await
+                            .unwrap_or_else(|error| {
+                                log::error!("[{key_for_error}] Backup task failed: {error}");
+                                (None, None, false)
+                            })
+                        },
+                        move |(scan_info, backup_info, syncable)| {
+                            Message::Backup(BackupPhase::GameScanned {
+                                scan_info,
+                                backup_info,
+                                syncable,
+                            })
+                        },
+                    );
+                    self.operation_steps.push(OperationStep { title, task });
                 }
 
                 self.operation_steps_active = 100.min(self.operation_steps.len());
@@ -867,7 +934,11 @@ impl App {
                 }
                 Task::batch(tasks)
             }
-            BackupPhase::GameScanned { scan_info, backup_info } => {
+            BackupPhase::GameScanned {
+                scan_info,
+                backup_info,
+                syncable,
+            } => {
                 self.progress.step();
                 let full = self.operation.full();
 
@@ -899,7 +970,7 @@ impl App {
                     }
                     if scan_info.can_report_game() {
                         if let Some(backup_info) = backup_info.as_ref() {
-                            if scan_info.needs_cloud_sync(backup_info) {
+                            if syncable {
                                 self.operation.add_syncable_game(scan_info.game_name.clone());
                             }
                             // Reload the displayed history even if publication could not be confirmed.
@@ -967,14 +1038,14 @@ impl App {
                     return self.handle_backup(BackupPhase::Done);
                 }
 
-                let local = self.config.backup.path.clone();
+                let target = crate::cloud::target(&self.backup_snapshot(), false);
                 let games = GameSelection::group(self.operation.syncable_games().cloned().unwrap_or_default());
 
                 if games.is_empty() {
                     return self.handle_backup(BackupPhase::Done);
                 }
 
-                match self.start_sync_cloud(&local, SyncDirection::Upload, Finality::Final, Some(games), false) {
+                match self.start_sync_cloud(target, SyncDirection::Upload, Finality::Final, Some(games), false) {
                     Ok(_) => {
                         // deferring to `transition_from_cloud_step`
                         Task::none()
@@ -1099,6 +1170,9 @@ impl App {
                 ])
             }
             RestorePhase::CloudCheck => {
+                let Some(cloud) = crate::cloud::restore_remote(&self.config, &self.config.restore.path) else {
+                    return self.handle_restore(RestorePhase::Load);
+                };
                 if self.operation.preview()
                     || !self.config.cloud.synchronize
                     || crate::cloud::validate_cloud_config(&self.config, &self.config.cloud.path).is_err()
@@ -1109,7 +1183,13 @@ impl App {
                 let local = self.config.restore.path.clone();
                 let games = self.operation.games();
 
-                match self.start_sync_cloud(&local, SyncDirection::Upload, Finality::Preview, games.cloned(), false) {
+                match self.start_sync_cloud(
+                    Ok((local, cloud)),
+                    SyncDirection::Upload,
+                    Finality::Preview,
+                    games.cloned(),
+                    false,
+                ) {
                     Ok(_) => {
                         // waiting for background thread
                         Task::none()
@@ -1683,8 +1763,12 @@ impl App {
                                 manifest.incorporate_extensions(&config);
                                 let manifest = Arc::new(manifest);
                                 let roots = config.expanded_roots();
-                                let layout = BackupLayout::new(config.backup.path.clone());
-                                let existing_backups = layout.restorable_game_set();
+                                let existing_backups: BTreeSet<_> = config
+                                    .backup
+                                    .layouts()
+                                    .iter()
+                                    .flat_map(|(_, l)| l.restorable_game_set())
+                                    .collect();
                                 let title_finder =
                                     TitleFinder::new(&config, Arc::clone(&manifest), existing_backups.clone());
                                 let subjects: Vec<_> = manifest.processable_titles().cloned().collect();
@@ -2472,6 +2556,14 @@ impl App {
 
                 iced::widget::operation::move_cursor_to(subject.input_id(), cursor_position)
             }
+            Message::SelectRestoreSource(path) => {
+                if !self.operation.idle() || self.pending_save.keys().any(|k| matches!(k, SaveKind::Backup(_))) {
+                    return Task::none();
+                }
+                self.restore_screen.log.clear();
+                self.restore_screen.duplicate_detector.clear();
+                self.update(config::Event::RestoreSource(path.raw().to_owned()).into())
+            }
             Message::ConvertToPlaceholder { subject } => {
                 let (game_index, file_index) = match &subject {
                     UndoSubject::CustomGameFile(game_index, file_index) => (*game_index, *file_index),
@@ -3079,6 +3171,17 @@ impl App {
                         self.config.backup.only_constructive = value;
                         for entry in &mut self.backup_screen.log.entries {
                             entry.scan_info.only_constructive_backups = value;
+                        }
+                    }
+                    config::Event::GameSettings(mode) => {
+                        if mode == GameSettings::Separate && config::MACHINE.is_none() {
+                            return self.show_error(Error::ConfigInvalid {
+                                why: TRANSLATOR.machine_unavailable(),
+                            });
+                        }
+                        self.config.backup.game_settings = mode;
+                        if self.backup_config.is_none() {
+                            self.clear_backup_results();
                         }
                     }
                     config::Event::WatchEnabled(enabled) => {
@@ -3974,12 +4077,15 @@ impl App {
                 self.save_config();
                 self.show_error(Error::UnableToConfigureCloud(error))
             }
-            Message::ConfirmSynchronizeCloud { direction } => {
-                let local = self.config.backup.path.clone();
-
+            Message::ConfirmSynchronizeCloud { direction } | Message::ConfirmSettingsCloud(direction) => {
+                let settings = matches!(message, Message::ConfirmSettingsCloud(_));
+                let (local, cloud) = match crate::cloud::target(&self.config, settings) {
+                    Ok(target) => target,
+                    Err(error) => return self.show_error(error),
+                };
                 self.show_modal(Modal::ConfirmCloudSync {
                     local: local.render(),
-                    cloud: self.config.cloud.path.clone(),
+                    cloud,
                     direction,
                     changes: vec![],
                     page: 0,
@@ -3988,15 +4094,32 @@ impl App {
             }
             Message::SynchronizeCloud { direction, finality } => {
                 self.flush_backup_saves(None);
-                let local = self.config.backup.path.clone();
-
-                if let Err(e) = self.start_sync_cloud(&local, direction, finality, None, true) {
+                // Use only the pair the user confirmed, including when repeating a preview.
+                let Some(Modal::ConfirmCloudSync {
+                    local,
+                    cloud,
+                    direction: confirmed,
+                    ..
+                }) = self.modals.last()
+                else {
+                    return Task::none();
+                };
+                let Some((local, cloud)) = [false, true]
+                    .into_iter()
+                    .filter_map(|settings| crate::cloud::target(&self.config, settings).ok())
+                    .find(|(path, remote)| *confirmed == direction && path.render() == *local && remote == cloud)
+                else {
+                    return self.show_error(Error::CloudPathInvalid);
+                };
+                if let Err(e) =
+                    self.start_sync_cloud(Ok((local.clone(), cloud.clone())), direction, finality, None, true)
+                {
                     return self.show_error(e);
                 }
 
                 self.show_modal(Modal::ConfirmCloudSync {
                     local: local.render(),
-                    cloud: self.config.cloud.path.clone(),
+                    cloud,
                     direction,
                     changes: vec![],
                     page: 0,
@@ -4340,6 +4463,108 @@ mod tests {
     };
 
     #[test]
+    fn split_config_uses_separate_histories_and_explicit_restore_sources() {
+        use iced::futures::StreamExt;
+        use iced_runtime::{Action, task::into_stream};
+
+        let temp = tempfile::tempdir().unwrap();
+        let slot = StrictPath::from(temp.path().join("slot"));
+        let prefs = StrictPath::from(temp.path().join("prefs"));
+        slot.write_with_content("first").unwrap();
+        prefs.write_with_content("low").unwrap();
+        // Scans report resolved paths, which look different on Windows and Mac.
+        let slot = slot.interpreted().unwrap().rendered();
+        let prefs = prefs.interpreted().unwrap().rendered();
+        let mut app = App::default();
+        let root = StrictPath::from(temp.path().join("backups"));
+        app.config.backup.path = root.clone();
+        app.config.roots.clear();
+        app.config.backup.retention.full = NonZeroU8::new(3).unwrap();
+        let manifest = Manifest::load_from_string(
+            &serde_json::json!({
+                "Example": {"files": {
+                    (slot.render()): {"tags": ["save"]},
+                    (prefs.render()): {"tags": ["config"]}
+                }}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(app.config.backup.game_settings.together());
+        let _ = app.update(config::Event::GameSettings(GameSettings::Separate).into());
+        let saves = root.joined("saves");
+        let settings = root.joined(format!("config/machine-{}", config::MACHINE.as_deref().unwrap()));
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let run = |app: &mut App, preview| {
+            app.operation = Operation::new_backup(if preview { Finality::Preview } else { Finality::Final }, None);
+            let task = app.handle_backup(BackupPhase::RegisterCommands {
+                subjects: vec!["Example".into()],
+                manifest: Arc::new(manifest.clone()),
+                layouts: app.config.backup.layouts(),
+                roots: Arc::new(app.config.expanded_roots()),
+                steam: Default::default(),
+                steam_index: Default::default(),
+                launchers: Default::default(),
+            });
+            let mut stream = into_stream(task).unwrap();
+            let Some(Action::Output(Message::Backup(BackupPhase::GameScanned {
+                scan_info,
+                backup_info,
+                syncable,
+            }))) = runtime.block_on(stream.next())
+            else {
+                panic!("expected game scan")
+            };
+            let scan = scan_info.unwrap();
+            assert_eq!(syncable, !preview && scan.found_files[&slot].change != ScanChange::Same);
+            let files = scan.found_files;
+            assert!(files.contains_key(&slot));
+            assert_eq!(
+                app.config.backup.game_settings != GameSettings::Exclude,
+                files.contains_key(&prefs)
+            );
+            assert_eq!(!preview, backup_info.is_some_and(|x| x.successful()));
+            app.operation = Default::default();
+        };
+        run(&mut app, true);
+        assert!(!root.exists());
+        run(&mut app, false);
+        prefs.write_with_content("high").unwrap();
+        run(&mut app, false);
+        let mapping = settings.joined("Example/mapping.yaml");
+        let before = mapping.try_read().unwrap();
+        let _ = app.update(config::Event::GameSettings(GameSettings::Exclude).into());
+        assert_eq!(
+            vec![(crate::scan::Partition::Saves, saves.clone())],
+            app.config.backup.targets()
+        );
+        prefs.write_with_content("ultra").unwrap();
+        slot.write_with_content("second").unwrap();
+        run(&mut app, true);
+        run(&mut app, false);
+        assert_eq!(before, mapping.try_read().unwrap());
+        for (path, count, filename) in [(saves, 2, "slot"), (settings, 2, "prefs")] {
+            let game = BackupLayout::new(path.clone()).game_layout("Example");
+            assert_eq!(count, game.restorable_backups_flattened().len());
+            let files = game.restorable_files(
+                &BackupId::Latest,
+                ScanKind::Backup,
+                &[],
+                false,
+                &Default::default(),
+                None,
+            );
+            assert_eq!(1, files.len());
+            assert!(files.keys().next().unwrap().render().ends_with(filename));
+            let _ = app.update(Message::SelectRestoreSource(path.clone()));
+            assert_eq!(path, app.config.restore.path);
+            assert!(app.operation.idle());
+        }
+        let _ = app.update(config::Event::GameSettings(GameSettings::Together).into());
+        assert_eq!(vec![(crate::scan::Partition::All, root)], app.config.backup.targets());
+    }
+
+    #[test]
     fn clearing_duplicates_filter_restores_visible_games_after_disabling_all_matches() {
         for scan_kind in [ScanKind::Backup, ScanKind::Restore] {
             let mut app = App::default();
@@ -4502,6 +4727,7 @@ mod tests {
             assert_eq!(old_id == latest, initial_limit == 1);
             assert_eq!(latest == BackupId::Named(".".into()), next_limit == 1);
             let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+                syncable: false,
                 scan_info: Some(scan),
                 backup_info: Some(info),
             }));
@@ -4710,6 +4936,7 @@ mod tests {
         };
 
         let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+            syncable: false,
             scan_info: Some(scan),
             backup_info: Some(failure),
         }));
@@ -4839,6 +5066,7 @@ mod tests {
         };
         // Scanning without creating a new backup keeps the restore entry intact.
         let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+            syncable: false,
             scan_info: Some(scan_info.clone()),
             backup_info: None,
         }));
@@ -4846,6 +5074,7 @@ mod tests {
 
         // Creating a new backup invalidates the cached restore entry and records completion.
         let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+            syncable: false,
             scan_info: Some(scan_info),
             backup_info: Some(Default::default()),
         }));
@@ -4868,6 +5097,7 @@ mod tests {
             ..Default::default()
         });
         let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+            syncable: false,
             scan_info: Some(ScanInfo {
                 game_name: game.clone(),
                 has_backups: true,
@@ -4955,6 +5185,7 @@ mod tests {
             ..Default::default()
         });
         let _ = app.update(Message::Backup(BackupPhase::GameScanned {
+            syncable: false,
             scan_info: Some(make_scan(&healthy_game)),
             backup_info: Some(BackupInfo::default()),
         }));
@@ -6114,6 +6345,72 @@ mod tests {
     }
 
     #[test]
+    fn automatic_backup_is_finished_if_split_folders_have_no_root() {
+        let mut app = App::default();
+        app.config.backup.game_settings = GameSettings::Exclude;
+        app.config.backup.path = StrictPath::new("");
+        app.watch.active_backup = Some(ActiveAutomaticBackup {
+            requested_games: vec!["Game".into()],
+            ..Default::default()
+        });
+        let _ = app.handle_backup(BackupPhase::Start {
+            preview: false,
+            repair: false,
+            jump: false,
+            games: Some(GameSelection::single("Game".into())),
+        });
+        assert!(app.watch.active_backup.is_none());
+        assert!(app.watch.last_backup.is_some());
+        assert!(app.operation.idle());
+    }
+
+    #[test]
+    fn backup_keeps_its_cloud_target_while_preferences_change() {
+        let mut app = App::default();
+        app.config.backup.game_settings = GameSettings::Exclude;
+        let _ = app.handle_backup(BackupPhase::Start {
+            preview: true,
+            repair: false,
+            jump: false,
+            games: None,
+        });
+        let target = crate::cloud::target(&app.backup_snapshot(), false).unwrap();
+        assert_eq!(target.0, app.config.backup.path.joined("saves"));
+        let _ = app.update(config::Event::GameSettings(GameSettings::Together).into());
+        assert!(app.config.backup.game_settings.together());
+        app.config.cloud.path = "changed".into();
+        assert_eq!(target, crate::cloud::target(&app.backup_snapshot(), false).unwrap());
+        app.go_idle();
+        assert!(app.backup_config.is_none());
+        assert_eq!(app.backup_snapshot().cloud.path, "changed");
+    }
+
+    #[test]
+    fn settings_confirmation_uses_only_this_machine_and_rejects_stale_destinations() {
+        let mut app = App::default();
+        app.config.backup.game_settings = GameSettings::Separate;
+        let _ = app.update(Message::ConfirmSettingsCloud(SyncDirection::Upload));
+        let Some(Modal::ConfirmCloudSync { local, cloud, .. }) = app.modals.last() else {
+            panic!()
+        };
+        let name = config::MACHINE.as_deref().unwrap();
+        assert!(local.ends_with(&format!("config/machine-{name}")));
+        assert!(cloud.ends_with(&format!("-settings/machine-{name}")));
+        app.config.backup.game_settings = GameSettings::Exclude;
+        let _ = app.update(Message::SynchronizeCloud {
+            direction: SyncDirection::Upload,
+            finality: Finality::Final,
+        });
+        assert!(matches!(
+            app.modals.last(),
+            Some(Modal::Error {
+                variant: Error::CloudPathInvalid
+            })
+        ));
+        assert!(app.operation.idle());
+    }
+
+    #[test]
     fn empty_cloud_selection_cannot_start_a_sync() {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = App::default();
@@ -6124,7 +6421,7 @@ mod tests {
         assert_eq!(
             Err(Error::NoSaveDataFound),
             app.start_sync_cloud(
-                &StrictPath::from(tmp.path()),
+                Ok((StrictPath::from(tmp.path()), app.config.cloud.path.clone())),
                 SyncDirection::Upload,
                 Finality::Preview,
                 Some(GameSelection::group(HashSet::new())),
@@ -7647,7 +7944,7 @@ mod tests {
         app.rclone_monitor_sender = None;
 
         let result = app.start_sync_cloud(
-            &StrictPath::new("/tmp"),
+            Ok((StrictPath::new("/tmp"), app.config.cloud.path.clone())),
             SyncDirection::Upload,
             Finality::Preview,
             None,
