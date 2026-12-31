@@ -1,6 +1,7 @@
 mod epic;
 mod faugus;
 mod generic;
+mod gog;
 pub mod heroic;
 mod legendary;
 mod lutris;
@@ -115,6 +116,9 @@ impl Launchers {
             let found = match root {
                 Root::Epic(inner) if epic::is_v2(inner) => Some(epic::scan(inner, title_finder)),
                 Root::Faugus(inner) => Some(faugus::scan(inner, title_finder)),
+                Root::Gog(_) | Root::GogGalaxy(_) => {
+                    generic_input.map(|(manifest, subjects)| gog::scan(root, manifest, subjects, title_finder))
+                }
                 Root::Heroic(inner) => Some(heroic::scan(inner, title_finder, legendary.as_ref())),
                 Root::Legendary(inner) if !prefixes_only => Some(legendary::scan(inner, title_finder)),
                 Root::Lutris(inner) => Some(lutris::scan(inner, title_finder)),
@@ -507,6 +511,10 @@ mod tests {
         std::fs::create_dir_all(epic_v1_dir.join("Generic Game")).unwrap();
         let steam_dir = tmp.path().join("steam");
         std::fs::create_dir_all(steam_dir.join("steamapps/common/Generic Game")).unwrap();
+        let gog_dir = tmp.path().join("gog");
+        std::fs::create_dir_all(gog_dir.join("Generic Game")).unwrap();
+        let gog_galaxy_dir = tmp.path().join("gog-galaxy");
+        std::fs::create_dir_all(gog_galaxy_dir.join("Generic Game")).unwrap();
         let empty_legendary = tmp.path().join("empty-legendary");
         std::fs::create_dir_all(&empty_legendary).unwrap();
 
@@ -541,6 +549,12 @@ mod tests {
         let steam_root = Root::Steam(root::Steam {
             path: StrictPath::from(steam_dir.as_path()),
         });
+        let gog_root = Root::Gog(root::Gog {
+            path: StrictPath::from(gog_dir.as_path()),
+        });
+        let gog_galaxy_root = Root::GogGalaxy(root::GogGalaxy {
+            path: StrictPath::from(gog_galaxy_dir.as_path()),
+        });
         let faugus_root = Root::Faugus(root::Faugus {
             path: format!("{}/tests/launchers/faugus", repo()).into(),
         });
@@ -563,6 +577,8 @@ mod tests {
             epic_v2_root.clone(),
             epic_v1_root.clone(),
             steam_root.clone(),
+            gog_root.clone(),
+            gog_galaxy_root.clone(),
             faugus_root.clone(),
             heroic_root.clone(),
             legendary_root.clone(),
@@ -607,6 +623,8 @@ mod tests {
         assert!(launchers.get_game(&faugus_root, "Fuzzy Match").next().is_none());
         assert!(launchers.get_game(&epic_v1_root, "Generic Game").next().is_none());
         assert!(launchers.get_game(&steam_root, "Generic Game").next().is_none());
+        assert!(launchers.get_game(&gog_root, "Generic Game").next().is_none());
+        assert!(launchers.get_game(&gog_galaxy_root, "Generic Game").next().is_none());
         assert!(launchers.get_game(&legendary_root, "game-1").next().is_none());
         assert!(launchers.get_game(&game_specific_root, "windows-game").next().is_none());
     }
