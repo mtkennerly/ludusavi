@@ -54,6 +54,7 @@ pub fn scan(root: &root::Legendary, title_finder: &TitleFinder) -> HashMap<Strin
             platform: Some(game.platform.as_str())
                 .filter(|x| !x.trim().is_empty())
                 .map(Os::from),
+            store: None,
         });
     }
 
@@ -131,6 +132,7 @@ mod tests {
                     install_dir: Some(StrictPath::new("/games/game-1".to_string())),
                     prefix: None,
                     platform: Some(Os::Windows),
+                    store: None,
                 }],
             },
             games,
@@ -163,6 +165,7 @@ mod tests {
                     install_dir: None,
                     prefix: None,
                     platform: None,
+                    store: None,
                 }],
             },
             scan(&root, &title_finder()),

@@ -195,6 +195,7 @@ fn scan_spec(
             install_dir,
             prefix,
             platform,
+            store: None,
         };
 
         out.entry(title)
@@ -257,11 +258,13 @@ mod tests {
                     install_dir: Some(StrictPath::new("/exact".to_string())),
                     prefix: Some(root.path.joined("compat/compatdata/exact/pfx")),
                     platform: Some(Os::Windows),
+                    store: None,
                 }],
                 "Fuzzy Match".to_string(): hash_set![LauncherGame {
                     install_dir: Some(StrictPath::new("/fuzzy".to_string())),
                     prefix: None,
                     platform: None,
+                    store: None,
                 }],
             },
             games,
@@ -382,6 +385,7 @@ mod tests {
                     install_dir: Some(StrictPath::new("/known")),
                     prefix: None,
                     platform: Some(Os::Windows),
+                    store: None,
                 }],
             },
             scan_spec(&root_path, library, catalog, &title_finder()),
@@ -448,11 +452,13 @@ mod tests {
                     install_dir: None,
                     prefix: None,
                     platform: Some(Os::Windows),
+                    store: None,
                 }],
                 "Fuzzy Match".to_string(): hash_set![LauncherGame {
                     install_dir: Some(StrictPath::new("/fuzzy")),
                     prefix: None,
                     platform: None,
+                    store: None,
                 }],
             },
             scan(&root, &title_finder()),

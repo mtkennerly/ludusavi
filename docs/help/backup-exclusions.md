@@ -18,7 +18,8 @@ If Ludusavi finds an installed copy of the game in your roots, then it also
 checks which store that copy came from. The game is only skipped if every
 installed copy is from a selected store where the game has cloud support.
 For example, if a game supports Steam Cloud, but you installed it from GOG,
-then the exclusion for Steam does not apply.
+then the exclusion for Steam does not apply. For Heroic, this looks at the store
+where Heroic got the game, such as Epic or GOG.
 
 Some games sync through Ubisoft Connect or the EA app even if you bought them
 from another store. Ludusavi can't tell which ones do, so the exclusions for

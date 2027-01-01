@@ -134,6 +134,7 @@ fn scan_spec(spec: library::Data, title_finder: &TitleFinder) -> HashMap<String,
             install_dir,
             prefix,
             platform,
+            store: None,
         };
 
         out.entry(title)
@@ -196,11 +197,13 @@ mod tests {
                     install_dir: Some(StrictPath::new("/path/to/game".to_string())),
                     prefix: Some(StrictPath::new("/home/user/Faugus/game-title".to_string())),
                     platform: Some(Os::Windows),
+                    store: None,
                 }],
                 "Fuzzy Match".to_string(): hash_set![LauncherGame {
                     install_dir: None,
                     prefix: None,
                     platform: Some(Os::HOST),
+                    store: None,
                 }],
             },
             games,
@@ -220,6 +223,7 @@ mod tests {
                 install_dir: Some(StrictPath::new("/install")),
                 prefix: None,
                 platform: Some(Os::HOST),
+                store: None,
             },
             scan_spec(spec, &title_finder())["Exact Match"].iter().next().unwrap(),
         );
@@ -238,6 +242,7 @@ mod tests {
                 install_dir: Some(StrictPath::new("/prefix/install")),
                 prefix: Some(StrictPath::new("/prefix")),
                 platform: Some(Os::Windows),
+                store: None,
             },
             scan_spec(spec, &title_finder())["Exact Match"].iter().next().unwrap(),
         );
@@ -285,6 +290,7 @@ mod tests {
                     install_dir: Some(StrictPath::new("/install")),
                     prefix: None,
                     platform: Some(Os::HOST),
+                    store: None,
                 }],
             },
             scan_spec(spec, &title_finder()),
@@ -305,6 +311,7 @@ mod tests {
                     install_dir: None,
                     prefix: None,
                     platform: Some(Os::HOST),
+                    store: None,
                 }],
             },
             scan_spec(spec, &title_finder()),
@@ -334,11 +341,13 @@ mod tests {
                     install_dir: None,
                     prefix: Some(StrictPath::new("/home/user/Faugus/my-game")),
                     platform: Some(Os::Windows),
+                    store: None,
                 }],
                 "Fuzzy Match".to_string(): hash_set![LauncherGame {
                     install_dir: Some(StrictPath::new("/games/fuzzy")),
                     prefix: None,
                     platform: Some(Os::HOST),
+                    store: None,
                 }],
             },
             scan_spec(spec, &title_finder()),

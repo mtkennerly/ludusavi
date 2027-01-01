@@ -227,6 +227,7 @@ pub fn scan(
                 install_dir: Some(install_dir),
                 prefix: None,
                 platform: None,
+                store: None,
             });
         } else {
             if !metadata.names.is_empty() {
@@ -395,26 +396,31 @@ mod tests {
                 install_dir: Some(root_path.joined("Renamed Folder 1")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
             "Extra Id Game".to_string(): hash_set![LauncherGame {
                 install_dir: Some(root_path.joined("Renamed Folder 2")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
             "Name Only Game".to_string(): hash_set![LauncherGame {
                 install_dir: Some(root_path.joined("Renamed Folder 3")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
             "Numeric Id Game".to_string(): hash_set![LauncherGame {
                 install_dir: Some(root_path.joined("Renamed Folder 4")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
             "Filename Fallback Game".to_string(): hash_set![LauncherGame {
                 install_dir: Some(root_path.joined("Renamed Folder 5")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
         };
 
@@ -461,11 +467,13 @@ mod tests {
                     install_dir: Some(root_path.joined("Game With Base And DLC")),
                     prefix: None,
                     platform: None,
+                    store: None,
                 },
                 LauncherGame {
                     install_dir: Some(root_path.joined("Game With Malformed Base")),
                     prefix: None,
                     platform: None,
+                    store: None,
                 },
             ],
         };
@@ -499,11 +507,13 @@ mod tests {
                 install_dir: Some(root_path.joined("linux-full")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
             "Linux Short Game".to_string(): hash_set![LauncherGame {
                 install_dir: Some(root_path.joined("linux-short")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
         };
 
@@ -561,16 +571,19 @@ mod tests {
                 install_dir: Some(root_path.joined("Fuzzy Competitor")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
             "Extra Id Game".to_string(): hash_set![LauncherGame {
                 install_dir: Some(root_path.joined("Linked Extra")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
             "Generic Fallback".to_string(): hash_set![LauncherGame {
                 install_dir: Some(root_path.joined("Generic Fallback")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
         };
 
@@ -619,11 +632,13 @@ mod tests {
                 install_dir: Some(root_path.joined("A Fun Game 2")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
             "A Fun Game 2".to_string(): hash_set![LauncherGame {
                 install_dir: Some(root_path.joined("A Fun Game")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
         };
 
@@ -669,6 +684,7 @@ mod tests {
                 install_dir: Some(root_path.joined("A Fun Game")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
         };
 
@@ -712,11 +728,13 @@ mod tests {
                 install_dir: Some(root_path.joined("multi-base")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
             "Linux Full Game".to_string(): hash_set![LauncherGame {
                 install_dir: Some(root_path.joined("linux-root-id")),
                 prefix: None,
                 platform: None,
+                store: None,
             }],
         };
 
