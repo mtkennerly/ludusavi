@@ -429,7 +429,11 @@ impl Index {
                     continue;
                 }
                 let has_backup = existing_backups.contains(game_name);
-                if config.backup.filter.excludes(false, has_backup, &game.cloud) {
+                if config
+                    .backup
+                    .filter
+                    .excludes(false, has_backup, &game.cloud, || launchers.installed_stores(game_name))
+                {
                     log::trace!("[{game_name}] skipped from watch index: excluded by cloud filter");
                     continue;
                 }
@@ -1190,6 +1194,47 @@ mod tests {
         assert_eq!(index.match_steam_id(100), Some("Steam Only No Files"));
         assert_eq!(index.match_steam_id(200), Some("Other OS Only"));
         assert_eq!(index.match_steam_id(300), Some("Cloud Filtered"));
+    }
+
+    #[test]
+    fn index_cloud_filter_checks_which_store_a_game_is_installed_from() {
+        use crate::resource::manifest::CloudMetadata;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("Cloud Game")).unwrap();
+
+        let mut manifest = Manifest::default();
+        manifest.0.insert(
+            "Cloud Game".to_string(),
+            Game {
+                files: BTreeMap::from([("<base>/save.dat".to_string(), GameFileEntry::default())]),
+                cloud: CloudMetadata {
+                    gog: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let mut config = Config::default();
+        config.backup.filter.cloud.exclude = true;
+        config.backup.filter.cloud.gog = true;
+
+        for (store, watched) in [(Store::Gog, false), (Store::Uplay, true)] {
+            let roots = vec![Root::new(StrictPath::from(tmp.path()), store)];
+            let launchers = Launchers::scan_dirs(&roots, &manifest, &["Cloud Game".to_string()]);
+            let index = Index::build(
+                &config,
+                &manifest,
+                &roots,
+                &launchers,
+                &SteamShortcuts::default(),
+                &BTreeSet::new(),
+                None,
+                false,
+            );
+            assert_eq!(watched, index.contains("Cloud Game"), "{store:?}");
+        }
     }
 
     #[test]

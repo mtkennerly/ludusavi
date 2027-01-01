@@ -235,7 +235,9 @@ impl Ludusavi {
                 .config
                 .backup
                 .filter
-                .excludes(games_specified, previous.is_some(), &game.cloud)
+                .excludes(games_specified, previous.is_some(), &game.cloud, || {
+                    launchers.installed_stores(name)
+                })
             {
                 log::trace!("[{name}] excluded by backup filter");
                 return None;
@@ -673,8 +675,8 @@ mod tests {
     use crate::{
         report::ApiGame,
         resource::{
-            config::Retention,
-            manifest::{CloudMetadata, Game, GameFileEntry, SteamMetadata},
+            config::{Retention, Root},
+            manifest::{CloudMetadata, Game, GameFileEntry, SteamMetadata, Store},
         },
         scan::ScanChange,
         testing::s,
@@ -949,6 +951,35 @@ mod tests {
         })
         .unwrap();
         assert_eq!(b"older-v2", read_file(&save_disabled).as_slice());
+    }
+
+    #[test]
+    fn back_up_cloud_filter_checks_which_store_a_game_is_installed_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        write_file(&root.joined("Cloud Game/save.txt"), b"v1");
+
+        let mut game = game_with_file(&root.joined("Cloud Game/save.txt"));
+        game.cloud.gog = true;
+        let mut config = make_config(root.joined("backups"));
+        config.backup.filter.cloud.exclude = true;
+        config.backup.filter.cloud.gog = true;
+
+        for (stores, included) in [
+            (vec![Store::Gog], false),
+            (vec![Store::Other], true),
+            (vec![Store::Gog, Store::Other], false),
+        ] {
+            config.roots = stores.iter().map(|store| Root::new(root.clone(), *store)).collect();
+            let mut api = Ludusavi::new(config.clone(), make_manifest(vec![("Cloud Game", game.clone())]));
+            let out = api
+                .back_up(parameters::BackUp {
+                    finality: Finality::Preview,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(included, out.games.contains_key("Cloud Game"), "{stores:?}");
+        }
     }
 
     #[test]

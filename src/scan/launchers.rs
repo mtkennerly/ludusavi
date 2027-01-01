@@ -12,7 +12,7 @@ use crate::{
     prelude::StrictPath,
     resource::{
         config::Root,
-        manifest::{Manifest, Os},
+        manifest::{Manifest, Os, Store},
     },
     scan::TitleFinder,
 };
@@ -82,6 +82,35 @@ impl Launchers {
                 .iter()
                 .flat_map(|(name, entries)| entries.iter().map(move |entry| (name.as_str(), entry)))
         })
+    }
+
+    /// Stores of the copies that are currently installed.
+    /// A launcher may also list games that only have a leftover prefix, so those don't count.
+    pub fn installed_stores(&self, game: &str) -> BTreeSet<Store> {
+        let copies: Vec<_> = self
+            .games
+            .iter()
+            .flat_map(|(root, by_game)| {
+                by_game
+                    .get(game)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| Some((root.store(), entry.install_dir.as_ref()?)))
+            })
+            .collect();
+
+        // An "other" root may contain the same copy that we already found for a specific store.
+        let is_duplicate = |dir: &StrictPath| {
+            copies
+                .iter()
+                .any(|(store, other)| *store != Store::Other && other.equivalent(dir))
+        };
+
+        copies
+            .iter()
+            .filter(|(store, dir)| *store != Store::Other || !is_duplicate(dir))
+            .map(|(store, _)| *store)
+            .collect()
     }
 
     pub fn scan(
@@ -159,6 +188,7 @@ impl Launchers {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use velcro::{btree_set, hash_map};
 
     use super::*;
     use crate::{
@@ -170,6 +200,14 @@ mod tests {
         LauncherGame {
             install_dir: None,
             prefix: Some(prefix),
+            platform: None,
+        }
+    }
+
+    fn game_with_install_dir(install_dir: StrictPath) -> LauncherGame {
+        LauncherGame {
+            install_dir: Some(install_dir),
+            prefix: None,
             platform: None,
         }
     }
@@ -263,6 +301,64 @@ mod tests {
                 &StrictPath::new("/home/user/.var/app/com.epicgames.eglv2"),
             ),
         );
+    }
+
+    #[test]
+    fn installed_stores_ignores_entries_without_install_dir() {
+        let installed = game_with_install_dir(StrictPath::new("/games/foo"));
+        let uninstalled = game_with_prefix(StrictPath::new("/prefixes/foo"));
+
+        let launchers = Launchers {
+            games: hash_map! {
+                Root::new("/steam", Store::Steam): hash_map! {
+                    "both".to_string(): btree_set! { installed.clone() },
+                    "steam".to_string(): btree_set! { installed.clone() },
+                },
+                Root::new("/gog", Store::Gog): hash_map! {
+                    "both".to_string(): btree_set! { installed.clone(), uninstalled.clone() },
+                    "steam".to_string(): btree_set! { uninstalled.clone() },
+                    "neither".to_string(): btree_set! { uninstalled.clone() },
+                },
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(
+            btree_set! { Store::Gog, Store::Steam },
+            launchers.installed_stores("both")
+        );
+        assert_eq!(btree_set! { Store::Steam }, launchers.installed_stores("steam"));
+        assert_eq!(BTreeSet::new(), launchers.installed_stores("neither"));
+        assert_eq!(BTreeSet::new(), launchers.installed_stores("unknown"));
+    }
+
+    #[test]
+    fn installed_stores_ignores_other_root_with_same_install_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let installed = |dir: &str| btree_set! { game_with_install_dir(root.joined(dir)) };
+
+        let launchers = Launchers {
+            games: hash_map! {
+                Root::new(root.clone(), Store::Gog): hash_map! {
+                    "same".to_string(): installed("foo"),
+                    "separate".to_string(): installed("foo"),
+                },
+                Root::new(root.clone(), Store::Other): hash_map! {
+                    "same".to_string(): installed("foo"),
+                    "separate".to_string(): installed("bar"),
+                    "other".to_string(): installed("foo"),
+                },
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(btree_set! { Store::Gog }, launchers.installed_stores("same"));
+        assert_eq!(
+            btree_set! { Store::Gog, Store::Other },
+            launchers.installed_stores("separate")
+        );
+        assert_eq!(btree_set! { Store::Other }, launchers.installed_stores("other"));
     }
 
     #[test]

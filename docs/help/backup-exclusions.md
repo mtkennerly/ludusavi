@@ -12,15 +12,31 @@ Ludusavi can skip games that have cloud save support on selected stores.
 You can configure this on the "other" screen.
 
 For example, if you enable cloud exclusions for Steam, then Ludusavi will skip
-games whose manifest says they support Steam Cloud. This can apply even if you
-installed the game through another launcher, because the cloud metadata belongs
-to the game itself, not just to your installed copy.
+games whose manifest says they support Steam Cloud.
 
-This can be confusing when a game is installed and its saves are valid, but it
-does not appear in a full backup preview. For example:
+If Ludusavi finds an installed copy of the game in your roots, then it also
+checks which store that copy came from. The game is only skipped if every
+installed copy is from a selected store where the game has cloud support.
+For example, if a game supports Steam Cloud, but you installed it from GOG,
+then the exclusion for Steam does not apply.
 
-* You install a Windows game through Heroic.
-* Ludusavi detects the game and can find its save files.
+Some games sync through Ubisoft Connect or the EA app even if you bought them
+from another store. Ludusavi can't tell which ones do, so the exclusions for
+those two also apply to copies from EA, Epic, Microsoft, and Steam.
+
+If a copy is from any other launcher, such as Lutris, and Ludusavi can find its
+install folder, then the game is not skipped.
+
+If Ludusavi does not find an installed copy, then it can't tell which store the
+saves came from, so it skips the game if any selected store has cloud support.
+Non-Steam games that you've added to Steam don't count as installed copies,
+unless you also have a root for the folder where they're installed.
+
+This can be confusing when a game's saves are valid, but it does not appear in a
+full backup preview. For example:
+
+* You uninstall a game that you had installed from GOG, but keep its saves.
+* Ludusavi can still find its save files.
 * The game also has Steam Cloud metadata in Ludusavi's manifest.
 * Steam cloud exclusions are enabled.
 * The game has no previous Ludusavi backup yet.

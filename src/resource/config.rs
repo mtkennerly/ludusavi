@@ -733,7 +733,9 @@ pub struct CloudFilter {
 }
 
 impl CloudFilter {
-    pub fn excludes(&self, info: &CloudMetadata) -> bool {
+    /// If the game is installed, then this only excludes it when every copy can sync with an excluded store.
+    /// Otherwise, we can't tell which store the saves came from, so any excluded store is enough.
+    pub fn excludes(&self, info: &CloudMetadata, installed: impl FnOnce() -> BTreeSet<Store>) -> bool {
         let CloudFilter {
             exclude,
             epic,
@@ -747,11 +749,34 @@ impl CloudFilter {
             return false;
         }
 
-        (*epic && info.epic)
-            || (*gog && info.gog)
-            || (*origin && info.origin)
-            || (*steam && info.steam)
-            || (*uplay && info.uplay)
+        let epic = *epic && info.epic;
+        let gog = *gog && info.gog;
+        let origin = *origin && info.origin;
+        let steam = *steam && info.steam;
+        let uplay = *uplay && info.uplay;
+
+        if !(epic || gog || origin || steam || uplay) {
+            return false;
+        }
+
+        // Some games sync through the EA app or Ubisoft Connect even if you get them from another store.
+        installed().iter().all(|store| match store {
+            Store::Epic | Store::Legendary => epic || origin || uplay,
+            Store::Gog | Store::GogGalaxy => gog,
+            Store::Ea | Store::Origin | Store::Microsoft => origin || uplay,
+            Store::Steam => steam || origin || uplay,
+            Store::Uplay => uplay,
+            Store::Faugus
+            | Store::Heroic
+            | Store::Lutris
+            | Store::Prime
+            | Store::OtherHome
+            | Store::OtherWine
+            | Store::OtherWindows
+            | Store::OtherLinux
+            | Store::OtherMac
+            | Store::Other => false,
+        })
     }
 }
 
@@ -849,8 +874,14 @@ impl BackupFilter {
             .any(|x| x.is_prefix_of(item) || x.interpret() == interpreted)
     }
 
-    pub fn excludes(&self, explicit: bool, has_backup: bool, info: &CloudMetadata) -> bool {
-        !explicit && self.cloud.excludes(info) && !has_backup
+    pub fn excludes(
+        &self,
+        explicit: bool,
+        has_backup: bool,
+        info: &CloudMetadata,
+        installed: impl FnOnce() -> BTreeSet<Store>,
+    ) -> bool {
+        !explicit && !has_backup && self.cloud.excludes(info, installed)
     }
 }
 
@@ -3960,6 +3991,7 @@ customGames:
             steam: true,
             uplay: true,
         };
+        let not_installed = BTreeSet::new;
 
         // When `exclude` is false, nothing is excluded even if all store flags are true.
         let inactive = CloudFilter {
@@ -3970,9 +4002,10 @@ customGames:
             steam: true,
             uplay: true,
         };
-        assert!(!inactive.excludes(&all_cloud));
+        assert!(!inactive.excludes(&all_cloud, || unreachable!()));
 
         // Individual store flags match only their own store.
+        // If the game is installed, then only copies that can sync with that store are excluded.
         let cases = [
             (
                 CloudFilter {
@@ -3988,6 +4021,7 @@ customGames:
                     steam: true,
                     ..Default::default()
                 },
+                &[Store::Epic, Store::Legendary] as &[Store],
             ),
             (
                 CloudFilter {
@@ -4003,6 +4037,7 @@ customGames:
                     epic: true,
                     ..Default::default()
                 },
+                &[Store::Gog, Store::GogGalaxy],
             ),
             (
                 CloudFilter {
@@ -4018,6 +4053,14 @@ customGames:
                     gog: true,
                     ..Default::default()
                 },
+                &[
+                    Store::Ea,
+                    Store::Epic,
+                    Store::Legendary,
+                    Store::Microsoft,
+                    Store::Origin,
+                    Store::Steam,
+                ],
             ),
             (
                 CloudFilter {
@@ -4033,6 +4076,7 @@ customGames:
                     uplay: true,
                     ..Default::default()
                 },
+                &[Store::Steam],
             ),
             (
                 CloudFilter {
@@ -4048,13 +4092,64 @@ customGames:
                     origin: true,
                     ..Default::default()
                 },
+                &[
+                    Store::Ea,
+                    Store::Epic,
+                    Store::Legendary,
+                    Store::Microsoft,
+                    Store::Origin,
+                    Store::Steam,
+                    Store::Uplay,
+                ],
             ),
         ];
-        for (filter, matching, non_matching) in cases {
-            assert!(filter.excludes(&matching));
-            assert!(!filter.excludes(&non_matching));
-            assert!(!filter.excludes(&CloudMetadata::default()));
+        for (filter, matching, non_matching, stores) in cases {
+            assert!(filter.excludes(&matching, not_installed));
+            assert!(!filter.excludes(&non_matching, not_installed));
+            assert!(!filter.excludes(&CloudMetadata::default(), not_installed));
+
+            for store in Store::ALL {
+                let installed = || btree_set! { *store };
+                assert_eq!(
+                    stores.contains(store),
+                    filter.excludes(&all_cloud, installed),
+                    "{filter:?}, {store:?}"
+                );
+                assert!(!filter.excludes(&non_matching, installed), "{filter:?}, {store:?}");
+            }
         }
+
+        // With several installed copies, all of them must be excluded.
+        let gog_and_steam = CloudFilter {
+            exclude: true,
+            gog: true,
+            steam: true,
+            ..Default::default()
+        };
+        let gog_cloud = CloudMetadata {
+            gog: true,
+            ..Default::default()
+        };
+        assert!(gog_and_steam.excludes(&all_cloud, || btree_set! { Store::Gog, Store::Steam }));
+        assert!(!gog_and_steam.excludes(&all_cloud, || btree_set! { Store::Gog, Store::Steam, Store::Epic }));
+        assert!(!gog_and_steam.excludes(&gog_cloud, || btree_set! { Store::Gog, Store::Steam }));
+
+        // Copies from Steam may sync through Ubisoft Connect instead of Steam Cloud.
+        let steam_and_uplay = CloudFilter {
+            exclude: true,
+            steam: true,
+            uplay: true,
+            ..Default::default()
+        };
+        let uplay_cloud = CloudMetadata {
+            uplay: true,
+            ..Default::default()
+        };
+        assert!(steam_and_uplay.excludes(&uplay_cloud, || btree_set! { Store::Steam }));
+        assert!(!gog_and_steam.excludes(&uplay_cloud, || btree_set! { Store::Steam }));
+
+        // We only look for installed copies when it can make a difference.
+        assert!(!gog_and_steam.excludes(&uplay_cloud, || unreachable!()));
 
         // BackupFilter::excludes honors `explicit` and `has_backup` overrides.
         let backup_filter = BackupFilter {
@@ -4069,10 +4164,11 @@ customGames:
             steam: true,
             ..Default::default()
         };
-        assert!(backup_filter.excludes(false, false, &steam_cloud));
-        assert!(!backup_filter.excludes(true, false, &steam_cloud));
-        assert!(!backup_filter.excludes(false, true, &steam_cloud));
-        assert!(!backup_filter.excludes(false, false, &CloudMetadata::default()));
+        assert!(backup_filter.excludes(false, false, &steam_cloud, not_installed));
+        assert!(!backup_filter.excludes(true, false, &steam_cloud, || unreachable!()));
+        assert!(!backup_filter.excludes(false, true, &steam_cloud, || unreachable!()));
+        assert!(!backup_filter.excludes(false, false, &CloudMetadata::default(), not_installed));
+        assert!(!backup_filter.excludes(false, false, &steam_cloud, || btree_set! { Store::Gog }));
     }
 
     #[test]
