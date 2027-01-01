@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     prelude::{ENV_DEBUG, StrictPath},
-    resource::{config::root, manifest::Os},
+    resource::{
+        config::root,
+        manifest::{Os, Store},
+    },
     scan::{
         TitleFinder,
         launchers::{LauncherGame, heroic::find_prefix},
@@ -62,6 +65,7 @@ pub fn scan(root: &root::Heroic, title_finder: &TitleFinder) -> HashMap<String, 
             install_dir: game.install.install_path.filter(|x| !x.raw().trim().is_empty()),
             prefix,
             platform: platform.map(Os::from),
+            store: Some(Store::Prime),
         });
     }
 
@@ -99,7 +103,7 @@ mod tests {
     use crate::{
         resource::{
             ResourceFile,
-            manifest::{Manifest, Os},
+            manifest::{Manifest, Os, Store},
         },
         testing::repo,
     };
@@ -131,6 +135,7 @@ mod tests {
                     install_dir: Some(StrictPath::new("/games/game-1".to_string())),
                     prefix: Some(StrictPath::new("/prefixes/game-1".to_string())),
                     platform: Some(Os::Windows),
+                    store: Some(Store::Prime),
                 }],
             },
             games,
@@ -158,6 +163,7 @@ mod tests {
                     install_dir: None,
                     prefix: None,
                     platform: None,
+                    store: Some(Store::Prime),
                 }],
             },
             games,

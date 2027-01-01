@@ -4,7 +4,10 @@ use crate::prelude::StrictPath;
 
 use crate::{
     prelude::ENV_DEBUG,
-    resource::{config::root, manifest::Os},
+    resource::{
+        config::root,
+        manifest::{Os, Store},
+    },
     scan::{
         TitleFinder,
         launchers::{LauncherGame, heroic::find_prefix, legendary as legendary_standalone},
@@ -68,6 +71,7 @@ pub fn scan(
                 .map(StrictPath::new),
             prefix,
             platform: platform.map(Os::from),
+            store: Some(Store::Epic),
         });
     }
 
@@ -105,6 +109,7 @@ pub fn scan(
             install_dir: None,
             prefix,
             platform: None,
+            store: Some(Store::Epic),
         });
     }
 
@@ -168,7 +173,7 @@ mod tests {
     use crate::{
         resource::{
             ResourceFile,
-            manifest::{Manifest, Os},
+            manifest::{Manifest, Os, Store},
         },
         testing::repo,
     };
@@ -204,6 +209,7 @@ mod tests {
                     install_dir: Some(StrictPath::new("/games/game-1".to_string())),
                     prefix: Some(StrictPath::new("/prefixes/game-1".to_string())),
                     platform: Some(Os::Windows),
+                    store: Some(Store::Epic),
                 }],
             },
             games,
@@ -223,11 +229,13 @@ mod tests {
                     install_dir: Some(StrictPath::new("/games/game-1".to_string())),
                     prefix: None,
                     platform: Some(Os::Windows),
+                    store: Some(Store::Epic),
                 }],
                 "game-2".to_string(): hash_set![LauncherGame {
                     install_dir: None,
                     prefix: Some(StrictPath::new("/prefixes/game-2".to_string())),
                     platform: None,
+                    store: Some(Store::Epic),
                 }]
             },
             games,
@@ -276,11 +284,13 @@ mod tests {
                     install_dir: Some(StrictPath::new("/games/game-1".to_string())),
                     prefix: None,
                     platform: Some(Os::Windows),
+                    store: Some(Store::Epic),
                 }],
                 "game-2".to_string(): hash_set![LauncherGame {
                     install_dir: None,
                     prefix: None,
                     platform: None,
+                    store: Some(Store::Epic),
                 }],
             },
             games,
@@ -316,6 +326,7 @@ mod tests {
                     install_dir: None,
                     prefix: None,
                     platform: None,
+                    store: Some(Store::Epic),
                 }],
             },
             scan(&root, &title_finder(), Some(&legendary_dir)),

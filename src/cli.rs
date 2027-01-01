@@ -413,7 +413,9 @@ fn run_inner(
                     wine_ctx.as_ref(),
                 );
 
-                if filter.excludes(games_specified, previous.is_some(), &game.cloud) {
+                if filter.excludes(games_specified, previous.is_some(), &game.cloud, || {
+                    launchers.installed_stores(name)
+                }) {
                     log::trace!("[{name}] excluded by backup filter");
                     return None;
                 }
@@ -1589,7 +1591,7 @@ fn run_inner(
                 }
                 let launchers = Launchers::scan(&roots, manifest, &subjects, &title_finder, None);
                 let shortcuts = SteamShortcuts::scan(&title_finder);
-                watch::Index::build(
+                let index = watch::Index::build(
                     config,
                     manifest,
                     &roots,
@@ -1598,10 +1600,11 @@ fn run_inner(
                     &existing_backups,
                     only_games.as_ref(),
                     include_disabled,
-                )
+                );
+                (index, launchers)
             };
 
-            let mut index = build_index(&config, &manifest);
+            let (mut index, mut launchers) = build_index(&config, &manifest);
             let mut last_index_refresh = Instant::now();
             log::info!("Watching {} games for automatic backup", index.watched_game_count());
 
@@ -1626,7 +1629,7 @@ fn run_inner(
 
                 if last_index_refresh.elapsed() >= watch::INDEX_REFRESH_INTERVAL {
                     log::debug!("Refreshing automatic backup watch index");
-                    index = build_index(&config, &manifest);
+                    (index, launchers) = build_index(&config, &manifest);
                     last_index_refresh = Instant::now();
                 }
 
@@ -1640,7 +1643,11 @@ fn run_inner(
 
                         if !games_specified && let Some(meta) = manifest.0.get(&game) {
                             let has_backup = layout.game_layout(&game).has_backups();
-                            if config.backup.filter.excludes(false, has_backup, &meta.cloud) {
+                            if config
+                                .backup
+                                .filter
+                                .excludes(false, has_backup, &meta.cloud, || launchers.installed_stores(&game))
+                            {
                                 log::debug!("Skipping automatic backup for cloud-filtered game: {game}");
                                 continue;
                             }

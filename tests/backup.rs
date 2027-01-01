@@ -61,3 +61,65 @@ fn invalid_config_is_not_reset_without_confirmation() {
     assert_eq!(invalid, fs::read_to_string(path).unwrap());
     assert!(!config.path().join("cache.yaml").exists());
 }
+
+#[test]
+fn cloud_filter_checks_which_store_a_game_is_installed_from() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = |tail: &str| tmp.path().join(tail).to_string_lossy().replace('\\', "/");
+
+    // Steam and GOG each have one installed game.
+    // The other game only has leftover saves outside of any root.
+    for file in [
+        "steam/steamapps/common/Installed From Steam/save.dat",
+        "gog/Installed From GOG/save.dat",
+        "saves/Not Installed/save.dat",
+    ] {
+        let file = tmp.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "save").unwrap();
+    }
+    fs::write(
+        tmp.path().join("manifest.yaml"),
+        serde_json::json!({
+            "Installed From Steam": { "files": { "<base>/save.dat": {} }, "cloud": { "gog": true } },
+            "Installed From GOG": { "files": { "<base>/save.dat": {} }, "cloud": { "gog": true } },
+            "Not Installed": { "files": { path("saves/Not Installed/save.dat"): {} }, "cloud": { "gog": true } },
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let preview = |exclude: bool| {
+        fs::write(
+            tmp.path().join("config.yaml"),
+            serde_json::json!({
+                "roots": [
+                    { "store": "steam", "path": path("steam") },
+                    { "store": "gog", "path": path("gog") },
+                ],
+                "backup": { "filter": { "cloud": { "exclude": exclude, "gog": true } } },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ludusavi"))
+            .env("HOME", tmp.path())
+            .arg("--config")
+            .arg(tmp.path())
+            .args(["--no-manifest-update", "backup", "--preview", "--api", "--path"])
+            .arg(tmp.path().join("backups"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut games: Vec<_> = json["games"].as_object().unwrap().keys().cloned().collect();
+        games.sort();
+        games
+    };
+
+    assert_eq!(
+        vec!["Installed From GOG", "Installed From Steam", "Not Installed"],
+        preview(false)
+    );
+    assert_eq!(vec!["Installed From Steam"], preview(true));
+}

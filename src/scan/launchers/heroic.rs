@@ -174,7 +174,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        resource::{ResourceFile, manifest::Manifest},
+        resource::{
+            ResourceFile,
+            manifest::{Manifest, Store},
+        },
         testing::repo,
     };
 
@@ -218,11 +221,13 @@ mod tests {
                     install_dir: Some(StrictPath::new("/games/game-1")),
                     prefix: None,
                     platform: Some(Os::Windows),
+                    store: Some(Store::Epic),
                 }],
                 "game-2".to_string(): hash_set![LauncherGame {
                     install_dir: None,
                     prefix: Some(StrictPath::new("/prefixes/game-2")),
                     platform: None,
+                    store: Some(Store::Epic),
                 }],
             },
             scan(&legendary_root, &title_finder(), Some(&legendary_fixture)),
@@ -238,6 +243,7 @@ mod tests {
                     install_dir: Some(StrictPath::new("/games/game-1")),
                     prefix: Some(StrictPath::new("/prefixes/game-1")),
                     platform: Some(Os::Windows),
+                    store: Some(Store::Gog),
                 }],
             },
             scan(&gog_root, &title_finder(), Some(&empty_legendary_path)),
@@ -253,6 +259,7 @@ mod tests {
                     install_dir: Some(StrictPath::new("/games/game-1")),
                     prefix: Some(StrictPath::new("/prefixes/game-1")),
                     platform: Some(Os::Windows),
+                    store: Some(Store::Prime),
                 }],
             },
             scan(&nile_root, &title_finder(), Some(&empty_legendary_path)),
@@ -268,6 +275,7 @@ mod tests {
                     install_dir: Some(StrictPath::new("/games/game-1")),
                     prefix: Some(StrictPath::new("/prefixes/game-1")),
                     platform: Some(Os::Windows),
+                    store: Some(Store::Other),
                 }],
             },
             scan(&sideload_root, &title_finder(), Some(&empty_legendary_path)),
@@ -346,25 +354,37 @@ mod tests {
 
         assert_eq!(
             hash_map! {
-                "game-1".to_string(): hash_set![LauncherGame {
-                    install_dir: Some(StrictPath::new("/games/game-1")),
-                    prefix: Some(StrictPath::new("/prefixes/game-1")),
-                    platform: Some(Os::Windows),
-                }],
+                "game-1".to_string(): hash_set![
+                    LauncherGame {
+                        install_dir: Some(StrictPath::new("/games/game-1")),
+                        prefix: Some(StrictPath::new("/prefixes/game-1")),
+                        platform: Some(Os::Windows),
+                        store: Some(Store::Epic),
+                    },
+                    LauncherGame {
+                        install_dir: Some(StrictPath::new("/games/game-1")),
+                        prefix: Some(StrictPath::new("/prefixes/game-1")),
+                        platform: Some(Os::Windows),
+                        store: Some(Store::Gog),
+                    },
+                ],
                 "game-2".to_string(): hash_set![LauncherGame {
                     install_dir: None,
                     prefix: Some(StrictPath::new("/prefixes/game-2")),
                     platform: None,
+                    store: Some(Store::Epic),
                 }],
                 "game-3".to_string(): hash_set![LauncherGame {
                     install_dir: Some(StrictPath::new("/games/game-3")),
                     prefix: None,
                     platform: Some(Os::Windows),
+                    store: Some(Store::Prime),
                 }],
                 "game-4".to_string(): hash_set![LauncherGame {
                     install_dir: Some(StrictPath::new("/games/game-4")),
                     prefix: None,
                     platform: Some(Os::Linux),
+                    store: Some(Store::Other),
                 }],
             },
             scan(&root, &title_finder(), Some(&legendary_fixture)),

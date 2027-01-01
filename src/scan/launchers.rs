@@ -12,7 +12,7 @@ use crate::{
     prelude::StrictPath,
     resource::{
         config::Root,
-        manifest::{Manifest, Os},
+        manifest::{Manifest, Os, Store},
     },
     scan::TitleFinder,
 };
@@ -28,6 +28,8 @@ pub struct LauncherGame {
     pub install_dir: Option<StrictPath>,
     pub prefix: Option<StrictPath>,
     pub platform: Option<Os>,
+    /// Store that the game came from, if that's different from the root's store.
+    pub store: Option<Store>,
 }
 
 impl LauncherGame {
@@ -47,6 +49,7 @@ impl LauncherGame {
             install_dir: self.install_dir.as_ref().map(replace),
             prefix: self.prefix.as_ref().map(replace),
             platform: self.platform,
+            store: self.store,
         }
     }
 
@@ -82,6 +85,34 @@ impl Launchers {
                 .iter()
                 .flat_map(|(name, entries)| entries.iter().map(move |entry| (name.as_str(), entry)))
         })
+    }
+
+    /// Stores of the copies that are currently installed.
+    /// A launcher may also list games that only have a leftover prefix, so those don't count.
+    pub fn installed_stores(&self, game: &str) -> BTreeSet<Store> {
+        let copies: Vec<_> = self
+            .games
+            .iter()
+            .flat_map(|(root, by_game)| {
+                by_game.get(game).into_iter().flatten().filter_map(|entry| {
+                    let store = entry.store.unwrap_or_else(|| root.store());
+                    Some((store, entry.install_dir.as_ref()?))
+                })
+            })
+            .collect();
+
+        // An "other" root may contain the same copy that we already found for a specific store.
+        let is_duplicate = |dir: &StrictPath| {
+            copies
+                .iter()
+                .any(|(store, other)| *store != Store::Other && other.equivalent(dir))
+        };
+
+        copies
+            .iter()
+            .filter(|(store, dir)| *store != Store::Other || !is_duplicate(dir))
+            .map(|(store, _)| *store)
+            .collect()
     }
 
     pub fn scan(
@@ -159,6 +190,7 @@ impl Launchers {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use velcro::{btree_set, hash_map};
 
     use super::*;
     use crate::{
@@ -171,6 +203,16 @@ mod tests {
             install_dir: None,
             prefix: Some(prefix),
             platform: None,
+            store: None,
+        }
+    }
+
+    fn game_with_install_dir(install_dir: StrictPath) -> LauncherGame {
+        LauncherGame {
+            install_dir: Some(install_dir),
+            prefix: None,
+            platform: None,
+            store: None,
         }
     }
 
@@ -218,6 +260,7 @@ mod tests {
             install_dir: Some(StrictPath::new("/home/user/games/foo")),
             prefix: Some(StrictPath::new("/home/user/prefixes/foo")),
             platform: Some(Os::Windows),
+            store: Some(Store::Gog),
         };
         let replaced = game.replace_in_paths(
             &StrictPath::new("/home/user"),
@@ -228,6 +271,7 @@ mod tests {
                 install_dir: Some(StrictPath::new("/home/user/.var/app/example/games/foo")),
                 prefix: Some(StrictPath::new("/home/user/.var/app/example/prefixes/foo")),
                 platform: Some(Os::Windows),
+                store: Some(Store::Gog),
             },
             replaced,
         );
@@ -236,6 +280,7 @@ mod tests {
             install_dir: None,
             prefix: Some(StrictPath::new("/other/prefix")),
             platform: Some(Os::Linux),
+            store: None,
         };
         assert_eq!(
             partial,
@@ -249,6 +294,7 @@ mod tests {
                 "/home/user/.var/app/com.epicgames.eglv2/data/com.epicgames.eglv2/compat/compatdata/art/pfx",
             )),
             platform: Some(Os::Windows),
+            store: None,
         };
         assert_eq!(
             LauncherGame {
@@ -257,11 +303,104 @@ mod tests {
                     "/home/user/.var/app/com.epicgames.eglv2/data/com.epicgames.eglv2/compat/compatdata/art/pfx",
                 )),
                 platform: Some(Os::Windows),
+                store: None,
             },
             already_flatpak.replace_in_paths(
                 &StrictPath::new("/home/user"),
                 &StrictPath::new("/home/user/.var/app/com.epicgames.eglv2"),
             ),
+        );
+    }
+
+    #[test]
+    fn installed_stores_ignores_entries_without_install_dir() {
+        let installed = game_with_install_dir(StrictPath::new("/games/foo"));
+        let uninstalled = game_with_prefix(StrictPath::new("/prefixes/foo"));
+
+        let launchers = Launchers {
+            games: hash_map! {
+                Root::new("/steam", Store::Steam): hash_map! {
+                    "both".to_string(): btree_set! { installed.clone() },
+                    "steam".to_string(): btree_set! { installed.clone() },
+                },
+                Root::new("/gog", Store::Gog): hash_map! {
+                    "both".to_string(): btree_set! { installed.clone(), uninstalled.clone() },
+                    "steam".to_string(): btree_set! { uninstalled.clone() },
+                    "neither".to_string(): btree_set! { uninstalled.clone() },
+                },
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(
+            btree_set! { Store::Gog, Store::Steam },
+            launchers.installed_stores("both")
+        );
+        assert_eq!(btree_set! { Store::Steam }, launchers.installed_stores("steam"));
+        assert_eq!(BTreeSet::new(), launchers.installed_stores("neither"));
+        assert_eq!(BTreeSet::new(), launchers.installed_stores("unknown"));
+    }
+
+    #[test]
+    fn installed_stores_ignores_other_root_with_same_install_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StrictPath::from(tmp.path());
+        let installed = |dir: &str| btree_set! { game_with_install_dir(root.joined(dir)) };
+
+        let launchers = Launchers {
+            games: hash_map! {
+                Root::new(root.clone(), Store::Gog): hash_map! {
+                    "same".to_string(): installed("foo"),
+                    "separate".to_string(): installed("foo"),
+                },
+                Root::new(root.clone(), Store::Other): hash_map! {
+                    "same".to_string(): installed("foo"),
+                    "separate".to_string(): installed("bar"),
+                    "other".to_string(): installed("foo"),
+                },
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(btree_set! { Store::Gog }, launchers.installed_stores("same"));
+        assert_eq!(
+            btree_set! { Store::Gog, Store::Other },
+            launchers.installed_stores("separate")
+        );
+        assert_eq!(btree_set! { Store::Other }, launchers.installed_stores("other"));
+    }
+
+    #[test]
+    fn installed_stores_uses_original_store_for_heroic_games() {
+        let manifest = Manifest::load_from_string("{ game-1: {}, game-2: {} }").unwrap();
+        let title_finder = TitleFinder::new(&Default::default(), manifest.clone(), Default::default());
+        let installed_stores = |heroic: &str, legendary: &str, game: &str| {
+            let root = Root::new(format!("{}/tests/launchers/{heroic}", repo()), Store::Heroic);
+            let legendary = StrictPath::new(format!("{}/tests/launchers/{legendary}", repo()));
+            Launchers::scan(&[root], &manifest, &[], &title_finder, Some(legendary)).installed_stores(game)
+        };
+
+        assert_eq!(
+            btree_set! { Store::Epic },
+            installed_stores("heroic-legendary", "legendary", "game-1")
+        );
+        assert_eq!(
+            btree_set! { Store::Gog },
+            installed_stores("heroic-gog-with-store-cache", "missing", "game-1")
+        );
+        assert_eq!(
+            btree_set! { Store::Prime },
+            installed_stores("heroic-nile", "missing", "game-1")
+        );
+        assert_eq!(
+            btree_set! { Store::Other },
+            installed_stores("heroic-sideload", "missing", "game-1")
+        );
+
+        // This one is in the library and has a leftover prefix, but it isn't installed.
+        assert_eq!(
+            BTreeSet::new(),
+            installed_stores("heroic-legendary", "legendary", "game-2")
         );
     }
 
@@ -369,51 +508,61 @@ mod tests {
             install_dir: Some(StrictPath::new("/exact")),
             prefix: Some(epic_v2_root.path().joined("compat/compatdata/exact/pfx")),
             platform: Some(Os::Windows),
+            store: None,
         };
         let epic_fuzzy = LauncherGame {
             install_dir: Some(StrictPath::new("/fuzzy")),
             prefix: None,
             platform: None,
+            store: None,
         };
         let generic_entry = LauncherGame {
             install_dir: Some(epic_v1_root.path().joined("Generic Game")),
             prefix: None,
             platform: None,
+            store: None,
         };
         let gog_entry = LauncherGame {
             install_dir: Some(gog_root.path().joined("Renamed GOG")),
             prefix: None,
             platform: None,
+            store: None,
         };
         let gog_galaxy_entry = LauncherGame {
             install_dir: Some(gog_galaxy_root.path().joined("Renamed Galaxy")),
             prefix: None,
             platform: None,
+            store: None,
         };
         let faugus_exact = LauncherGame {
             install_dir: Some(StrictPath::new("/path/to/game")),
             prefix: Some(StrictPath::new("/home/user/Faugus/game-title")),
             platform: Some(Os::Windows),
+            store: None,
         };
         let faugus_fuzzy = LauncherGame {
             install_dir: None,
             prefix: None,
             platform: Some(Os::HOST),
+            store: None,
         };
         let heroic_entry = LauncherGame {
             install_dir: Some(StrictPath::new("/games/game-1")),
             prefix: Some(StrictPath::new("/prefixes/game-1")),
             platform: Some(Os::Windows),
+            store: Some(Store::Gog),
         };
         let legendary_entry = LauncherGame {
             install_dir: Some(StrictPath::new("/games/game-1")),
             prefix: None,
             platform: Some(Os::Windows),
+            store: None,
         };
         let lutris_entry = LauncherGame {
             install_dir: Some(StrictPath::new("/home/deck/Games/service/windows-game/drive_c/game")),
             prefix: Some(StrictPath::new("/home/deck/Games/service/windows-game")),
             platform: Some(Os::Windows),
+            store: None,
         };
 
         assert_eq!(
@@ -540,6 +689,7 @@ mod tests {
             install_dir: Some(StrictPath::new("/games/mixed")),
             prefix: None,
             platform: None,
+            store: None,
         };
         assert_eq!(
             vec![&expected],
@@ -640,21 +790,25 @@ mod tests {
             install_dir: Some(StrictPath::new("/exact")),
             prefix: Some(epic_v2_root.path().joined("compat/compatdata/exact/pfx")),
             platform: Some(Os::Windows),
+            store: None,
         };
         let faugus_exact = LauncherGame {
             install_dir: Some(StrictPath::new("/path/to/game")),
             prefix: Some(StrictPath::new("/home/user/Faugus/game-title")),
             platform: Some(Os::Windows),
+            store: None,
         };
         let heroic_entry = LauncherGame {
             install_dir: Some(StrictPath::new("/games/game-1")),
             prefix: Some(StrictPath::new("/prefixes/game-1")),
             platform: Some(Os::Windows),
+            store: Some(Store::Gog),
         };
         let lutris_entry = LauncherGame {
             install_dir: Some(StrictPath::new("/home/deck/Games/service/windows-game/drive_c/game")),
             prefix: Some(StrictPath::new("/home/deck/Games/service/windows-game")),
             platform: Some(Os::Windows),
+            store: None,
         };
 
         assert_eq!(

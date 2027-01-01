@@ -803,7 +803,9 @@ impl App {
                                         wine_ctx.as_ref(),
                                     );
 
-                                    if filter.excludes(games_specified, previous.is_some(), &game.cloud) {
+                                    if filter.excludes(games_specified, previous.is_some(), &game.cloud, || {
+                                        launchers.installed_stores(&key)
+                                    }) {
                                         log::trace!("[{key}] excluded by backup filter");
                                         return (None, None);
                                     }
